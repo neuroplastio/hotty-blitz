@@ -641,8 +641,19 @@ fn ink_outset(style: &style::properties::ComputedValues, scale: f64) -> kurbo::I
         out.x1 = out.x1.max(reach + dx);
         out.y1 = out.y1.max(reach + dy);
     }
+    // An outline paints only in a border style: its width is `medium`
+    // (3px) whatever the style, `none` included.
     let outline = style.get_outline();
-    let ring = (outline.outline_width.0.to_f64_px() + outline.outline_offset.to_f64_px()).max(0.0);
+    let drawn = matches!(
+        outline.outline_style,
+        style::values::computed::OutlineStyle::BorderStyle(b)
+            if !matches!(b, style::values::computed::BorderStyle::None | style::values::computed::BorderStyle::Hidden)
+    );
+    let ring = if drawn {
+        (outline.outline_width.0.to_f64_px() + outline.outline_offset.to_f64_px()).max(0.0)
+    } else {
+        0.0
+    };
     kurbo::Insets {
         x0: out.x0.max(ring).max(0.0) * scale,
         y0: out.y0.max(ring).max(0.0) * scale,
