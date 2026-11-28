@@ -1856,6 +1856,7 @@ impl Surface {
 
     /// `render`'s paint, at the root's scroll in device pixels `dev`: what
     /// is damaged, or the whole frame.
+    #[allow(clippy::too_many_arguments)]
     fn paint_damage(
         &mut self,
         (w, h): (u32, u32),
