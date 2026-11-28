@@ -1,0 +1,69 @@
+From 979507fb03632f40bbcd70ad69214247cf53449b Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sat, 28 Nov 2026 17:38:15 +0100
+Subject: [PATCH 111/112] blitz-dom: restyle animations only when the time
+ moves
+
+A resolve at the time of the last one (a hit test's) marked every
+animating node for a restyle anyway, though their values are the ones
+they have: on a page with hundreds of animations each pointer move
+restyled and laid out all of them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ packages/blitz-dom/src/document.rs        | 4 ++++
+ packages/blitz-dom/src/stylo/traversal.rs | 9 +++++++--
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 6ebcc2c8a..bbf673fe5 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -410,6 +410,9 @@ pub struct BaseDocument {
+     /// Elements whose animated style moved at the last resolve
+     /// (`RecalcStyle::animated_restyled`), for [`Self::take_animated_nodes`].
+     pub(crate) pending_animated_nodes: Vec<NodeId>,
++    /// The time the last resolve sampled animations at: a resolve at the
++    /// same time again (a hit test's) has nothing of theirs to restyle.
++    pub(crate) last_animation_time: Option<f64>,
+     /// Scrollers whose offset the last resolve brought back into range
+     /// (`clamp_scroll_offsets`), for [`Self::take_clamped_scrollers`].
+     pub(crate) clamped_scrollers: Vec<NodeId>,
+@@ -610,6 +613,7 @@ impl BaseDocument {
+             pending_style_image_nodes: Vec::new(),
+             pending_placeholder_nodes: Vec::new(),
+             pending_animated_nodes: Vec::new(),
++            last_animation_time: None,
+             clamped_scrollers: Vec::new(),
+             scroll_clamp_held: false,
+             unclamped: HashSet::new(),
+diff --git a/packages/blitz-dom/src/stylo/traversal.rs b/packages/blitz-dom/src/stylo/traversal.rs
+index 0cea284d1..9ec00997b 100644
+--- a/packages/blitz-dom/src/stylo/traversal.rs
++++ b/packages/blitz-dom/src/stylo/traversal.rs
+@@ -52,7 +52,10 @@ impl crate::document::BaseDocument {
+             .flush(&guards)
+             .process_style(root, Some(&self.snapshots));
+ 
+-        // Mark actively animating nodes as dirty
++        // Mark actively animating nodes as dirty, when the time moved: at
++        // the time of the last resolve their values are the ones they have.
++        let advanced = self.last_animation_time != Some(now);
++        self.last_animation_time = Some(now);
+         let mut sets = self.animations.sets.write();
+         for (key, set) in sets.iter_mut() {
+             let node_id = NodeId::from_u64(key.node.id() as u64);
+@@ -73,7 +76,9 @@ impl crate::document::BaseDocument {
+                 continue;
+             }
+ 
+-            self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
++            if advanced {
++                self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
++            }
+ 
+             for animation in set.animations.iter_mut() {
+                 if animation.state == AnimationState::Pending && animation.started_at <= now {
+-- 
+2.56.0
+

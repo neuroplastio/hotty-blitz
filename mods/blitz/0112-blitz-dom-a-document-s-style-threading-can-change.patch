@@ -1,0 +1,35 @@
+From 034acf3f0ce60cd9f297de239276bae19b6a8110 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sat, 28 Nov 2026 17:57:55 +0100
+Subject: [PATCH 112/112] blitz-dom: a document's style threading can change
+
+DocumentConfig fixes a document's style threading when it is made. An
+embedder that renders a document on a thread of its own at times, and
+beside other documents' work at others, wants the parallel traversal in
+the first case only: set_style_threading switches it for the traversals
+that follow.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ packages/blitz-dom/src/document.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index bbf673fe5..c43bc9f25 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -670,6 +670,11 @@ impl BaseDocument {
+         doc
+     }
+ 
++    /// How the next style traversals run (see [`StyleThreading`]).
++    pub fn set_style_threading(&mut self, threading: StyleThreading) {
++        self.style_threading = threading;
++    }
++
+     /// Set the Document's networking provider
+     pub fn set_net_provider(&mut self, net_provider: Arc<dyn NetProvider>) {
+         self.net_provider = net_provider;
+-- 
+2.56.0
+
