@@ -1574,12 +1574,15 @@ impl Surface {
         }
         let (w, h) = (self.cols as u32 * m.cell_w, self.rows as u32 * m.cell_h);
         // A frame that pipes takes the last one after its resolve, which
-        // the raster thread had till then; any other takes it first.
+        // the raster thread had till then; any other takes it first. The
+        // loop cache watches inline frames: a surface pipes when it has no
+        // CSS animation for the cache to watch, or the cache is backing off.
         #[cfg(not(test))]
         let always = false;
         #[cfg(test)]
         let always = self.pipe_always;
-        let can_pipe = self.piped.is_some() && (always || self.loops.waiting(self.doc_time()));
+        let can_pipe = self.piped.is_some()
+            && (always || !self.doc.has_active_animations() || self.loops.waiting(self.doc_time()));
         if !can_pipe {
             self.reclaim();
         }

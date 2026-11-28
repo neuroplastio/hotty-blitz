@@ -38,11 +38,11 @@ pub(crate) fn piped() -> bool {
     *ON.get_or_init(|| std::env::var("HOTTY_BLITZ_PIPE").map_or(true, |v| v != "off"))
 }
 
-/// Whether a surface rendering away styles on Stylo's thread pool:
-/// `HOTTY_BLITZ_AWAY_STYLE=parallel`; sequential by default.
+/// Whether a surface rendering away styles on Stylo's thread pool: by
+/// default; `HOTTY_BLITZ_AWAY_STYLE=sequential` keeps it on its own thread.
 pub(crate) fn parallel_style() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("HOTTY_BLITZ_AWAY_STYLE").is_ok_and(|v| v == "parallel"))
+    *ON.get_or_init(|| std::env::var("HOTTY_BLITZ_AWAY_STYLE").map_or(true, |v| v != "sequential"))
 }
 
 /// A surface rendering away.
