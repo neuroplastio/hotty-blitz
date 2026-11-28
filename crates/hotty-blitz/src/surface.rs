@@ -1246,13 +1246,6 @@ impl Surface {
     /// document at a time can use in the whole process: for a surface
     /// that renders away (away.rs), so that one in the host's thread
     /// never waits for it.
-    /// Starts the document's clock at `at`, for tests comparing two
-    /// surfaces frame by frame.
-    #[cfg(test)]
-    pub(crate) fn set_started(&mut self, at: std::time::Instant) {
-        self.started = at;
-    }
-
     #[cfg(test)]
     pub(crate) fn pipes_sent(&self) -> u64 {
         self.pipe.as_ref().map_or(0, |p| p.sent)
