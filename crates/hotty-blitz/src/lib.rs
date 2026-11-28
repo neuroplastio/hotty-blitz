@@ -1480,7 +1480,12 @@ impl Host {
                     return;
                 }
                 let moving = scrolling(&self.gesture, name, now);
-                if budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b)) {
+                // A surface owed a whole frame, as a new placement is, draws
+                // here: the embedder places it from this render's frame, and
+                // one that came back later would find no placement.
+                let size = (s.cols as u32 * metrics.cell_w, s.rows as u32 * metrics.cell_h);
+                let owed = s.redeliver || (s.frame.width, s.frame.height) != size;
+                if !owed && budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b)) {
                     send.push((name.clone(), moving));
                     return;
                 }
@@ -3893,9 +3898,12 @@ mod away_tests {
         // Placed wider while away: the place waits for it.
         send(&mut h, &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "5")], b"");
         assert!(!h.away.contains_key("x"));
-        h.costs.insert("x".into(), Duration::ZERO);
-        // The frame of the old placement never goes out; the new one does.
+        // As hottyterm does for a placement it can't show from its image.
+        h.redeliver("x");
+        // Still slow, the frame of the new placement comes in this render,
+        // the one the embedder places it from; the old one never goes out.
         assert_eq!(sizes(&mut h), vec![("x".to_string(), 200, 100)]);
+        assert!(!h.away.contains_key("x"));
     }
 
     #[test]
