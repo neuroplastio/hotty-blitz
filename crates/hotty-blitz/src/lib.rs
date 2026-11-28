@@ -1420,10 +1420,23 @@ impl Host {
     /// a later call delivers its frame.
     pub fn render_dirty(&mut self, out: &mut dyn FnMut(&str, &Frame, &Damage)) {
         self.collect();
+        let metrics = self.config.metrics;
         for (name, damage) in std::mem::take(&mut self.ready) {
             let Some(s) = self.surfaces.get_mut(&name) else {
                 continue;
             };
+            // Placed again, at another size, or with other cells since it
+            // went: the frame is of the old placement, and a new one is
+            // drawn whole. Delivered, the embedder would take its size for
+            // the surface's.
+            let size = (s.cols as u32 * metrics.cell_w, s.rows as u32 * metrics.cell_h);
+            if !s.placed || (s.frame.width, s.frame.height) != size {
+                if s.placed {
+                    s.redeliver = true;
+                    s.set_dirty();
+                }
+                continue;
+            }
             finish(
                 &mut self.owed,
                 &mut self.fits,
@@ -1438,7 +1451,6 @@ impl Host {
         self.take_network();
         self.animate(std::time::Instant::now());
         self.sync_menu();
-        let metrics = self.config.metrics;
         let dark = self.config.theme.dark;
         let now = std::time::Instant::now();
         let budget = away::budget();
@@ -3830,5 +3842,79 @@ mod frame_rate_tests {
         // and so does the next one shown.
         menu(&mut h, Some("1"), serde_json::json!({"seq": ["a"]}));
         assert_eq!(shown(&h), Duration::from_nanos(8_333_333));
+    }
+}
+
+#[cfg(test)]
+mod away_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn host() -> Host {
+        Host::new(Config {
+            metrics: Metrics {
+                cell_w: 10,
+                cell_h: 20,
+                scale: 1.0,
+            },
+            ..Config::default()
+        })
+    }
+
+    /// As `hotty_host_osc` hands a command over.
+    fn send(h: &mut Host, pairs: &[(&str, &str)], payload: &[u8]) {
+        let m = Message::new(pairs.iter().copied().collect(), payload.to_vec());
+        if !h.queue_if_away(&m) {
+            h.handle(&m);
+        }
+    }
+
+    fn sizes(h: &mut Host) -> Vec<(String, u32, u32)> {
+        let mut out = Vec::new();
+        h.render_dirty(&mut |name, f, _| out.push((name.to_string(), f.width, f.height)));
+        out
+    }
+
+    #[test]
+    fn a_frame_rendered_away_before_a_new_placement_is_not_delivered() {
+        let mut h = host();
+        send(&mut h, &[("a", "doc"), ("s", "x")], b"<body style='margin:0;background:#123'><p id=p>a</p></body>");
+        send(&mut h, &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")], b"");
+        assert_eq!(sizes(&mut h), vec![("x".to_string(), 100, 100)]);
+        // Slow, and changed: its next render goes away, and paints.
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        let ops = rmp_serde::to_vec_named(&serde_json::json!({
+            "ops": [{"op": "text", "t": "p", "v": "b"}]
+        }))
+        .unwrap();
+        send(&mut h, &[("a", "delta"), ("s", "x")], &ops);
+        assert_eq!(sizes(&mut h), vec![]);
+        assert!(h.away.contains_key("x"));
+        // Placed wider while away: the place waits for it.
+        send(&mut h, &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "5")], b"");
+        assert!(!h.away.contains_key("x"));
+        h.costs.insert("x".into(), Duration::ZERO);
+        // The frame of the old placement never goes out; the new one does.
+        assert_eq!(sizes(&mut h), vec![("x".to_string(), 200, 100)]);
+    }
+
+    #[test]
+    fn a_delta_waits_for_a_surface_away_and_applies_when_it_is_back() {
+        let mut h = host();
+        send(&mut h, &[("a", "doc"), ("s", "x")], b"<body style='margin:0'><p id=p>a</p></body>");
+        send(&mut h, &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")], b"");
+        sizes(&mut h);
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        h.surfaces.get_mut("x").unwrap().set_dirty();
+        sizes(&mut h);
+        assert!(h.away.contains_key("x"));
+        let ops = rmp_serde::to_vec_named(&serde_json::json!({
+            "ops": [{"op": "text", "t": "p", "v": "b"}]
+        }))
+        .unwrap();
+        send(&mut h, &[("a", "delta"), ("s", "x")], &ops);
+        assert_eq!(h.away.get("x").map(|a| a.queued.len()), Some(1));
+        h.home_all();
+        assert_eq!(h.text_rows("x").concat().trim(), "b");
     }
 }
