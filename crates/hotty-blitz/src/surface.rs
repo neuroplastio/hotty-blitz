@@ -1329,6 +1329,20 @@ impl Surface {
     }
 
     fn resolve(&mut self) {
+        self.resolve_with(true);
+    }
+
+    /// `resolve` for input on a surface whose animations are playing: at
+    /// the time of its last frame, which is at most a frame old, so a hit
+    /// test restyles none of them (Blitz restyles animations only when the
+    /// time moves). The paint thread's next frame moves them on. A browser
+    /// hit-tests the frame it last laid out the same way.
+    fn resolve_for_input(&mut self) {
+        let playing = self.doc.has_active_animations();
+        self.resolve_with(!playing);
+    }
+
+    fn resolve_with(&mut self, advance: bool) {
         // Relative selectors can restyle an ancestor or sibling outside the
         // touched node's damage. Keep the old and new appearance correct.
         if self.doc.relative_selector_invalidation_pending() {
@@ -1344,7 +1358,7 @@ impl Surface {
         // render. So the time never lags the clock; forward only, as in
         // `advance`.
         let now = Instant::now();
-        if now > self.tick {
+        if advance && now > self.tick {
             self.tick = now;
         }
         // What an animation moves, it moves in the resolve, before the
@@ -1379,9 +1393,18 @@ impl Surface {
         // A CSS animation or transition moved a style: nothing mutated the
         // nodes it plays on, so the damage they need is said here, as a
         // delta's is where it mutates.
-        self.animated = self.doc.take_animated_nodes();
-        for &id in &self.animated {
+        let animated = self.doc.take_animated_nodes();
+        for &id in &animated {
             self.damage.touch_animated(&self.doc, id, scale);
+        }
+        if advance {
+            self.animated = animated;
+        } else {
+            // The nodes the last frame animated still say where they paint
+            // before the next one moves them.
+            self.animated.extend(animated);
+            self.animated.sort_unstable();
+            self.animated.dedup();
         }
     }
 
@@ -1390,7 +1413,7 @@ impl Surface {
     /// `pointer-events` is `none`. Where none is, the pointer passes
     /// through the surface (SPEC §9.3).
     pub fn takes_pointer(&mut self, x: f32, y: f32) -> bool {
-        self.resolve();
+        self.resolve_for_input();
         let (x, y) = self.page(x, y);
         if self.doc.hit(x, y).is_some() {
             return true;
@@ -3094,7 +3117,7 @@ impl Surface {
     }
 
     pub fn button_move(&mut self, at: &ButtonPoint) -> Vec<Event> {
-        self.resolve();
+        self.resolve_for_input();
         let Some(press) = &mut self.other_press else {
             return Vec::new();
         };
@@ -3258,7 +3281,7 @@ impl Surface {
     ) -> (Vec<Event>, Vec<Event>) {
         // Hit tests and caret snapshots both use the current layout.
         // A delta may have freed old boxes or changed which field is focused.
-        self.resolve();
+        self.resolve_for_input();
         // A press moves the caret of the field it is on, and a drag or a
         // release the focused one's (SPEC §9, `caret`).
         let also = match kind {
@@ -3471,7 +3494,7 @@ impl Surface {
         if self.detached || !self.in_window(cell) {
             return None;
         }
-        self.resolve();
+        self.resolve_for_input();
         let (px, py) = self.page(x, y);
         let hit = self.doc.hit(px, py)?.node_id;
         self.drag_start(Some(hit))?;
@@ -3514,7 +3537,7 @@ impl Surface {
         }
         let now = match self.pointer_at {
             Some((x, y)) if self.in_window(cell) => {
-                self.resolve();
+                self.resolve_for_input();
                 let (x, y) = self.page(x, y);
                 match self.doc.hit(x, y) {
                     None if passthrough => Hovered::Out,
@@ -4421,7 +4444,7 @@ impl Surface {
         if self.scroll_axes == 0 {
             return Route::Terminal;
         }
-        self.resolve();
+        self.resolve_for_input();
         let (px, py) = self.page(x, y);
         let from = self.doc.hit(px, py).map(|h| h.node_id);
         let (axis, sign) = scroll::main_axis(dx, dy);
@@ -4435,7 +4458,7 @@ impl Surface {
     /// nothing, and what a pointer last hovered stays as it was.
     pub fn wheel_scroll(&mut self, s: Scroller, x: f32, y: f32, dx: f64, dy: f64, hover: bool) {
         let pointer = std::mem::replace(&mut self.pointer_at, hover.then_some((x, y)));
-        self.resolve();
+        self.resolve_for_input();
         if !self.wheel_from.iter().any(|(w, _)| *w == s) {
             self.wheel_from.push((s, scroll::state(&self.doc, s, 3).0));
         }
