@@ -6,7 +6,7 @@ use crate::input::{Event, Key, KeyName, Mods, PointerKind};
 use crate::policy::Policy;
 use crate::scroll::{self, Route, Scroller};
 use crate::{Config, Metrics, Rect, anim, delta, edit, net, paint, trace};
-use anyrender::ImageRenderer;
+use anyrender::{ImageRenderer, PaintScene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::{
     BaseDocument, CopyStyleGetters as _, Document, DocumentConfig, EventDriver, EventHandler,
@@ -194,7 +194,7 @@ impl Renderers {
 
     /// The context for `bucket`, made if there is none; it becomes the most
     /// recently used, and one goes as `evicted` says.
-    fn get(
+    pub(crate) fn get(
         &mut self,
         bucket: (u32, u32),
         single: bool,
@@ -278,6 +278,16 @@ pub(crate) struct Surface {
     /// The previous painted frame contained a filter; start the next one on
     /// the zero-worker renderer and update the hint after its rectangles.
     last_filtered: bool,
+    /// Paint in two stages (rec.rs), set while the surface renders away:
+    /// what to call when its raster thread has a frame.
+    piped: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pipe: Option<crate::rec::Pipe>,
+    /// The frame, lent to be delivered while the surface renders away
+    /// (`lend`): taken back before its pixels are read or written.
+    lent: Option<std::sync::mpsc::Receiver<Frame>>,
+    /// Pipes whatever the loop cache does, for the tests.
+    #[cfg(test)]
+    pub pipe_always: bool,
     #[cfg(test)]
     paint_modes: Vec<bool>,
     /// What to repaint at the next render (paint.rs).
@@ -928,6 +938,11 @@ impl Surface {
             },
             scratch: Vec::new(),
             last_filtered: false,
+            piped: None,
+            pipe: None,
+            lent: None,
+            #[cfg(test)]
+            pipe_always: false,
             #[cfg(test)]
             paint_modes: Vec::new(),
             damage: paint::Tracker::full(),
@@ -1231,6 +1246,57 @@ impl Surface {
     /// document at a time can use in the whole process: for a surface
     /// that renders away (away.rs), so that one in the host's thread
     /// never waits for it.
+    #[cfg(test)]
+    pub(crate) fn pipes_sent(&self) -> u64 {
+        self.pipe.as_ref().map_or(0, |p| p.sent)
+    }
+
+    pub(crate) fn set_piped(&mut self, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        self.piped = wake;
+    }
+
+    /// Whether a frame rastered on the surface's raster thread waits to be
+    /// taken by a render.
+    pub(crate) fn pipe_done(&self) -> bool {
+        self.pipe.as_ref().is_some_and(|p| p.done())
+    }
+
+    /// Lends the frame, to be sent back on `rx`; the surface keeps its
+    /// size.
+    pub(crate) fn lend(&mut self, rx: std::sync::mpsc::Receiver<Frame>) -> Frame {
+        self.reclaim();
+        let keep = Frame {
+            width: self.frame.width,
+            height: self.frame.height,
+            rgba: Vec::new(),
+            generation: self.frame.generation,
+            timings: self.frame.timings,
+        };
+        self.lent = Some(rx);
+        std::mem::replace(&mut self.frame, keep)
+    }
+
+    /// Takes back the frame lent, waiting for it. One never sent back is
+    /// drawn again whole.
+    pub(crate) fn reclaim(&mut self) {
+        let Some(rx) = self.lent.take() else {
+            return;
+        };
+        match rx.recv() {
+            Ok(f) => self.frame = f,
+            Err(_) => {
+                self.frame.width = 0;
+                self.frame.height = 0;
+                self.damage.full = true;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn pipe_pending(&self) -> bool {
+        self.pipe.as_ref().is_some_and(|p| p.pending.is_some())
+    }
+
     pub(crate) fn set_parallel_style(&mut self, on: bool) {
         self.doc.set_style_threading(if on {
             blitz_dom::StyleThreading::Parallel
@@ -1502,12 +1568,27 @@ impl Surface {
         scrolling: bool,
         renderers: &mut Renderers,
     ) -> Option<Damage> {
+        // Only a frame rastered on the pipe to take.
+        if !self.dirty && self.pipe_pending() {
+            return self.drain();
+        }
         let (w, h) = (self.cols as u32 * m.cell_w, self.rows as u32 * m.cell_h);
+        // A frame that pipes takes the last one after its resolve, which
+        // the raster thread had till then; any other takes it first.
+        #[cfg(not(test))]
+        let always = false;
+        #[cfg(test)]
+        let always = self.pipe_always;
+        let can_pipe = self.piped.is_some() && (always || self.loops.waiting(self.doc_time()));
+        if !can_pipe {
+            self.reclaim();
+        }
+        let mut drained = if can_pipe { None } else { self.drain() };
         if w == 0 || h == 0 {
-            return None;
+            return drained;
         }
         if let Some(out) = self.render_loops(m, w, h, dark) {
-            return out;
+            return merge(drained, out);
         }
         let t0 = std::time::Instant::now();
         let s0 = trace::now();
@@ -1531,7 +1612,7 @@ impl Surface {
             // A stylesheet has not arrived yet; the `res` that brings it marks
             // this surface dirty again. The frame drawn then finds `view`.
             self.view_due = false;
-            return None;
+            return merge(drained, self.drain());
         }
         // `fit` (SPEC §5.2): the rows of the layout this frame draws, when
         // they are not the ones the program last heard. A detached surface
@@ -1573,11 +1654,158 @@ impl Surface {
         // old extents go there too, or a node would seem to have moved by
         // the part of a pixel the scroll was snapped by.
         self.track_root_scroll();
-        let out = self.paint_damage((w, h), scale, dev, redeliver, renderers, (t0, t1, s1));
+        // Piped, the frame's pixels come later, so the loop cache, which
+        // watches each frame's pixels with its document, waits: a frame
+        // pipes only while it backs off. A move of the pixels (`blit`)
+        // needs the last frame's.
+        let piped = can_pipe
+            && !redeliver
+            && self.frame.width == w
+            && self.frame.height == h
+            && self.shown_scroll == Some(dev);
+        if !piped {
+            drained = merge(drained, self.drain());
+            self.reclaim();
+        }
+        let sent = self.pipe.as_ref().map_or(0, |p| p.sent);
+        let out = self.paint_damage(
+            (w, h),
+            scale,
+            dev,
+            redeliver,
+            renderers,
+            piped,
+            (t0, t1, s1),
+        );
         self.doc.set_viewport_scroll(exact);
         self.track_root_scroll();
-        self.watch_loops(scale, w, h);
-        out
+        // A piped frame that sent nothing to raster leaves the last one
+        // to take here; one that did took it before sending.
+        if piped && self.pipe.as_ref().map_or(0, |p| p.sent) == sent {
+            drained = merge(drained, self.drain());
+        }
+        if piped {
+            self.anim_only = false;
+            self.asked_rects = None;
+            self.changed_rects = None;
+        } else {
+            self.watch_loops(scale, w, h);
+        }
+        merge(drained, out)
+    }
+
+    /// Takes the frame rastered on the pipe into `frame`: what changed.
+    fn drain(&mut self) -> Option<Damage> {
+        self.pipe.as_ref()?.pending.as_ref()?;
+        self.reclaim();
+        let pipe = self.pipe.as_mut()?;
+        let s0 = trace::now();
+        let got = pipe.wait();
+        trace::span("blitz.drain", s0, &[]);
+        let Some((p, done)) = got else {
+            // The raster thread is gone: start again, whole.
+            self.pipe = None;
+            self.damage.full = true;
+            self.dirty = true;
+            return None;
+        };
+        if !done.ok || !p.full && (self.frame.width, self.frame.height) != (p.w, p.h) {
+            pipe.spare.extend(done.tiles);
+            pipe.spare.truncate(8);
+            self.damage.full = true;
+            self.dirty = true;
+            return None;
+        }
+        if p.full {
+            self.frame.rgba.clear();
+            self.frame.rgba.resize((p.w * p.h * 4) as usize, 0);
+            self.frame.width = p.w;
+            self.frame.height = p.h;
+        }
+        let stride = p.w as usize * 4;
+        for t in &done.tiles {
+            let row = t.r.w as usize * 4;
+            let src = t.bucket.0 as usize * 4;
+            for y in 0..t.r.h as usize {
+                let dst = (t.r.y as usize + y) * stride + t.r.x as usize * 4;
+                self.frame.rgba[dst..dst + row].copy_from_slice(&t.buf[y * src..y * src + row]);
+            }
+        }
+        pipe.spare.extend(done.tiles);
+        pipe.spare.truncate(8);
+        let (t0, t1, t2) = p.times;
+        let t3 = std::time::Instant::now();
+        self.frame.timings = Timings {
+            resolve_us: (t1 - t0).as_micros() as u32,
+            paint_us: (t3 - t2).as_micros() as u32,
+            post_us: 0,
+            diff_us: (t2 - t1).as_micros() as u32,
+        };
+        self.frame.generation += 1;
+        Some(if p.full || p.redeliver {
+            Damage::Full
+        } else {
+            Damage::Rects(p.rects)
+        })
+    }
+
+    /// Records `rects` of the frame and sends them to the raster thread.
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        rects: Vec<Rect>,
+        full: bool,
+        redeliver: bool,
+        (w, h): (u32, u32),
+        scale: f64,
+        (t0, t1): (std::time::Instant, std::time::Instant),
+    ) -> Option<Damage> {
+        let mut pipe = match self.pipe.take() {
+            Some(p) => p,
+            None => crate::rec::Pipe::new(self.piped.clone()?),
+        };
+        let s0 = trace::now();
+        let doc: &mut BaseDocument = &mut self.doc;
+        let bars = paint::RootBars::new(
+            doc,
+            self.scroll_axes,
+            &self.root_bar,
+            self.root_bar.opacity(Instant::now()),
+        );
+        let mut tiles = Vec::with_capacity(rects.len());
+        let mut filtered = false;
+        for r in &rects {
+            let bucket = (r.w.div_ceil(64) * 64, r.h.div_ceil(64) * 64);
+            let mut tile = pipe.tile(*r, bucket);
+            tile.single = draw_rect(doc, &bars, &mut tile.scene, &mut pipe.ink, *r, bucket, scale, (w, h));
+            filtered |= tile.single;
+            tiles.push(tile);
+        }
+        self.last_filtered = filtered;
+        trace::span("blitz.record", s0, &[("rects", trace::Arg::U(rects.len() as u64))]);
+        // The last frame, rastered meanwhile, is taken now: the raster
+        // thread waits only for its copy.
+        self.pipe = Some(pipe);
+        let drained = self.drain();
+        let Some(mut pipe) = self.pipe.take() else {
+            // Its thread is gone; drain started again whole.
+            return drained;
+        };
+        let pending = crate::rec::Pending {
+            w,
+            h,
+            full,
+            redeliver,
+            rects,
+            times: (t0, t1, std::time::Instant::now()),
+        };
+        if pipe.send(tiles, pending) {
+            self.pipe = Some(pipe);
+        } else {
+            self.damage.full = true;
+            self.dirty = true;
+        }
+        drained
     }
 
     /// After a frame painted on the normal path: what `loops` keeps of it.
@@ -1622,6 +1850,7 @@ impl Surface {
         dev: (i64, i64),
         redeliver: bool,
         renderers: &mut Renderers,
+        piped: bool,
         (t0, t1, s1): (std::time::Instant, std::time::Instant, u64),
     ) -> Option<Damage> {
         // Why the frame is painted whole, for the trace: 1 damage said so,
@@ -1728,6 +1957,9 @@ impl Surface {
         }
         if rects.is_empty() {
             return redeliver.then_some(Damage::Full);
+        }
+        if piped {
+            return self.record(rects, full, redeliver, (w, h), scale, (t0, t1));
         }
         if full {
             self.frame.rgba.clear();
@@ -2050,52 +2282,15 @@ impl Surface {
             let (renderer, ink) = renderers.get(bucket, single);
             renderer.reset();
             let mut filtered = false;
-            if has_fixed_root_children(doc) {
-                // Blitz cancels viewport scroll for fixed boxes, so the scroll
-                // window below would misplace them: translate instead (slower:
-                // Blitz then walks everything on screen, and Window drops what
-                // falls outside).
-                renderer.render(
-                    |scene| {
-                        let mut inked = paint::Inked::new(scene, ink);
-                        {
-                            let mut window =
-                                paint::Window::new(&mut inked, r.x, r.y, r_render.w, r_render.h);
-                            paint_scene(&mut window, doc, scale, w, h, 0, 0);
-                            #[cfg(test)]
-                            assert!(fault != Some(Fault::Paint), "a fault while painting");
-                            bars.paint(&mut window, kurbo::Affine::IDENTITY);
-                        }
-                        filtered = inked.filtered;
-                        scened = trace::now();
-                    },
-                    &mut self.scratch,
-                );
-            } else {
-                // Paint the rectangle as a viewport scrolled on to its corner:
-                // the painter then culls against exactly this rectangle, so the
-                // cost is what lies inside it. The scroll is put back before
-                // anything else reads it.
-                let saved = doc.viewport_scroll();
-                doc.set_viewport_scroll(blitz_dom::Point {
-                    x: saved.x + r.x as f64 / scale,
-                    y: saved.y + r.y as f64 / scale,
-                });
-                renderer.render(
-                    |scene| {
-                        let mut scene = paint::Inked::new(scene, ink);
-                        paint_scene(&mut scene, doc, scale, r_render.w, r_render.h, 0, 0);
-                        #[cfg(test)]
-                        assert!(fault != Some(Fault::Paint), "a fault while painting");
-                        let shift = kurbo::Affine::translate((-(r.x as f64), -(r.y as f64)));
-                        bars.paint(&mut scene, shift);
-                        filtered = scene.filtered;
-                        scened = trace::now();
-                    },
-                    &mut self.scratch,
-                );
-                doc.set_viewport_scroll(saved);
-            }
+            renderer.render(
+                |scene| {
+                    filtered = draw_rect(doc, &bars, scene, ink, r, (r_render.w, r_render.h), scale, (w, h));
+                    #[cfg(test)]
+                    assert!(fault != Some(Fault::Paint), "a fault while painting");
+                    scened = trace::now();
+                },
+                &mut self.scratch,
+            );
             saw_filter |= filtered;
             if !filtered || single {
                 break;
@@ -5930,4 +6125,57 @@ pub(crate) enum Why {
     Watching = 5,
     /// Backing off after a stop (`blitz.loops.stop`).
     Waiting = 6,
+}
+
+/// Draws rectangle `r` of the document into `scene`, whose origin is the
+/// rectangle's corner and whose size is `size`, with the root's scrollbars
+/// (Blitz draws elements'): whether it holds a filter.
+#[allow(clippy::too_many_arguments)]
+fn draw_rect<S: PaintScene>(
+    doc: &mut BaseDocument,
+    bars: &paint::RootBars,
+    scene: &mut S,
+    ink: &mut paint::Ink,
+    r: Rect,
+    size: (u32, u32),
+    scale: f64,
+    (w, h): (u32, u32),
+) -> bool {
+    let mut inked = paint::Inked::new(scene, ink);
+    if has_fixed_root_children(doc) {
+        // Blitz cancels viewport scroll for fixed boxes, so the scroll
+        // window below would misplace them: translate instead (slower:
+        // Blitz then walks everything on screen, and Window drops what
+        // falls outside).
+        let mut window = paint::Window::new(&mut inked, r.x, r.y, size.0, size.1);
+        paint_scene(&mut window, doc, scale, w, h, 0, 0);
+        bars.paint(&mut window, kurbo::Affine::IDENTITY);
+    } else {
+        // Paint the rectangle as a viewport scrolled on to its corner: the
+        // painter then culls against exactly this rectangle, so the cost is
+        // what lies inside it. The scroll is put back before anything else
+        // reads it.
+        let saved = doc.viewport_scroll();
+        doc.set_viewport_scroll(blitz_dom::Point {
+            x: saved.x + r.x as f64 / scale,
+            y: saved.y + r.y as f64 / scale,
+        });
+        paint_scene(&mut inked, doc, scale, size.0, size.1, 0, 0);
+        let shift = kurbo::Affine::translate((-(r.x as f64), -(r.y as f64)));
+        bars.paint(&mut inked, shift);
+        doc.set_viewport_scroll(saved);
+    }
+    inked.filtered
+}
+
+/// Damage of two frames delivered as one.
+fn merge(a: Option<Damage>, b: Option<Damage>) -> Option<Damage> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(Damage::Rects(mut x)), Some(Damage::Rects(y))) => {
+            x.extend(y);
+            Some(Damage::Rects(x))
+        }
+        _ => Some(Damage::Full),
+    }
 }

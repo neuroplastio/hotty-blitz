@@ -33,6 +33,13 @@ pub(crate) fn budget() -> Option<Duration> {
 
 /// Whether a surface rendering away styles on Stylo's thread pool:
 /// `HOTTY_BLITZ_AWAY_STYLE=parallel`; sequential by default.
+/// Whether a surface away paints in two stages (rec.rs):
+/// `HOTTY_BLITZ_PIPE=off` turns it off.
+pub(crate) fn piped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HOTTY_BLITZ_PIPE").map_or(true, |v| v != "off"))
+}
+
 pub(crate) fn parallel_style() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("HOTTY_BLITZ_AWAY_STYLE").is_ok_and(|v| v == "parallel"))

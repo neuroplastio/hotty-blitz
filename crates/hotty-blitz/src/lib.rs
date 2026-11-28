@@ -16,6 +16,7 @@ pub mod fonts;
 pub mod input;
 mod loops;
 mod menu;
+mod rec;
 pub mod net;
 pub mod paint;
 pub mod policy;
@@ -425,12 +426,52 @@ fn finish(
     let Some(damage) = damage else {
         return;
     };
+    deliver(frame_log, name, &s.frame, s.loop_why as u64, damage, out);
+}
+
+/// What a render owes the host besides its frame: focus events, `fit`
+/// and `view`.
+fn finish_events(
+    owed: &mut Vec<Effect>,
+    fits: &mut Vec<(String, u16)>,
+    views: &mut Vec<(String, body::View)>,
+    name: &str,
+    s: &mut surface::Surface,
+) {
+    owed.extend(
+        s.focus_events
+            .drain(..)
+            .map(|e| Effect::Reply(e.encode(name))),
+    );
+    if let Some(rows) = s.fit_event.take() {
+        match fits.iter_mut().find(|(n, _)| n == name) {
+            Some(f) => f.1 = rows,
+            None => fits.push((name.to_string(), rows)),
+        }
+    }
+    if let Some(view) = s.view_event.take() {
+        match views.iter_mut().find(|(n, _)| n == name) {
+            Some(v) => v.1 = view,
+            None => views.push((name.to_string(), view)),
+        }
+    }
+}
+
+/// Hands a surface's frame to the embedder.
+fn deliver(
+    frame_log: &mut Option<FrameLog>,
+    name: &str,
+    frame: &Frame,
+    loop_why: u64,
+    damage: Damage,
+    out: &mut dyn FnMut(&str, &Frame, &Damage),
+) {
     let t = std::time::Instant::now();
     let t0 = trace::now();
-    out(name, &s.frame, &damage);
+    out(name, frame, &damage);
     if trace::on() {
         let (full, px) = match &damage {
-            Damage::Full => (1, s.frame.width as u64 * s.frame.height as u64),
+            Damage::Full => (1, frame.width as u64 * frame.height as u64),
             Damage::Rects(rs) => (0, rs.iter().map(|r| r.w as u64 * r.h as u64).sum()),
         };
         trace::span(
@@ -440,16 +481,16 @@ fn finish(
                 ("s", trace::Arg::S(name)),
                 ("full", trace::Arg::U(full)),
                 ("px", trace::Arg::U(px)),
-                ("loop", trace::Arg::U(s.loop_why as u64)),
+                ("loop", trace::Arg::U(loop_why)),
             ],
         );
     }
     if let Some(log) = frame_log {
         use std::io::Write;
         let deliver = t.elapsed();
-        let tm = s.frame.timings;
+        let tm = frame.timings;
         let px: u64 = match &damage {
-            Damage::Full => s.frame.width as u64 * s.frame.height as u64,
+            Damage::Full => frame.width as u64 * frame.height as u64,
             Damage::Rects(rs) => rs.iter().map(|r| r.w as u64 * r.h as u64).sum(),
         };
         let handle = log.handle.as_micros() as u64;
@@ -1208,6 +1249,7 @@ impl Host {
             || self.surfaces.iter().any(|(name, s)| {
                 s.placed
                     && (s.dirty
+                        || s.pipe_done()
                         || !s.unseen && s.next_frame().is_some_and(|t| t <= now)
                         || view_rest(&self.gesture, name, s, now).is_some_and(|t| t <= now)
                         || wheel_rest_at(&self.gesture, name, s, now).is_some_and(|t| t <= now))
@@ -1229,6 +1271,7 @@ impl Host {
             || !self.owed.is_empty()
             || !self.ready.is_empty()
             || self.away.values().any(|a| a.done())
+            || self.surfaces.values().any(|s| s.placed && s.pipe_done())
         {
             return Some(now);
         }
@@ -1421,6 +1464,7 @@ impl Host {
     pub fn render_dirty(&mut self, out: &mut dyn FnMut(&str, &Frame, &Damage)) {
         self.collect();
         let metrics = self.config.metrics;
+        let mut ready = Vec::new();
         for (name, damage) in std::mem::take(&mut self.ready) {
             let Some(s) = self.surfaces.get_mut(&name) else {
                 continue;
@@ -1437,16 +1481,12 @@ impl Host {
                 }
                 continue;
             }
-            finish(
-                &mut self.owed,
-                &mut self.fits,
-                &mut self.views,
-                &mut self.frame_log,
-                &name,
-                s,
-                damage,
-                out,
-            );
+            // The frame goes after the renders below: a surface that goes
+            // away again lends it, and styles its next frame meanwhile.
+            finish_events(&mut self.owed, &mut self.fits, &mut self.views, &name, s);
+            if let Some(d) = damage {
+                ready.push((name, d, s.loop_why as u64));
+            }
         }
         self.take_network();
         self.animate(std::time::Instant::now());
@@ -1476,7 +1516,7 @@ impl Host {
                     s.not_only_animation();
                     s.set_dirty();
                 }
-                if !(s.dirty && s.placed) {
+                if !((s.dirty || s.pipe_done()) && s.placed) {
                     return;
                 }
                 let moving = scrolling(&self.gesture, name, now);
@@ -1485,12 +1525,13 @@ impl Host {
                 // one that came back later would find no placement.
                 let size = (s.cols as u32 * metrics.cell_w, s.rows as u32 * metrics.cell_h);
                 let owed = s.redeliver || (s.frame.width, s.frame.height) != size;
-                if !owed && budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b)) {
+                if !owed && s.dirty && budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b)) {
                     send.push((name.clone(), moving));
                     return;
                 }
                 enter(&mut self.working, name);
                 s.set_parallel_style(false);
+                s.set_piped(None);
                 let t = std::time::Instant::now();
                 let damage = s.render(&metrics, dark, moving, &mut self.renderers);
                 let cost = t.elapsed();
@@ -1521,11 +1562,20 @@ impl Host {
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         }
+        let mut lent = HashMap::new();
         for (name, moving) in send {
             let Some(mut s) = self.surfaces.remove(&name) else {
                 continue;
             };
             s.set_parallel_style(away::parallel_style());
+            s.set_piped(away::piped().then(|| {
+                let store = self.store.clone();
+                std::sync::Arc::new(move || store.wake()) as std::sync::Arc<dyn Fn() + Send + Sync>
+            }));
+            if ready.iter().any(|(n, _, _)| *n == name) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                lent.insert(name.clone(), (s.lend(rx), tx));
+            }
             let focused = s.has_focus();
             let renderers = self.own_renderers.remove(&name).unwrap_or_default();
             let worker = self.workers.entry(name.clone()).or_insert_with(away::Worker::new);
@@ -1540,6 +1590,14 @@ impl Host {
                 self.store.clone(),
             );
             self.away.insert(name, a);
+        }
+        for (name, damage, why) in ready {
+            if let Some((frame, back)) = lent.remove(&name) {
+                deliver(&mut self.frame_log, &name, &frame, why, damage, out);
+                let _ = back.send(frame);
+            } else if let Some(s) = self.surfaces.get(&name) {
+                deliver(&mut self.frame_log, &name, &s.frame, why, damage, out);
+            }
         }
         for name in lost {
             eprintln!("hotty-blitz: surface {name} panicked and is deleted");
@@ -1566,7 +1624,10 @@ impl Host {
         };
         let t0 = trace::now();
         let moved = a.moved;
-        let (back, queued) = a.wait();
+        let (mut back, queued) = a.wait();
+        if let Some(b) = back.as_mut() {
+            b.surface.reclaim();
+        }
         trace::span("blitz.home", t0, &[("s", trace::Arg::S(name))]);
         let Some(b) = back else {
             self.lost.push(Effect::Delete {
@@ -3904,6 +3965,56 @@ mod away_tests {
         // the one the embedder places it from; the old one never goes out.
         assert_eq!(sizes(&mut h), vec![("x".to_string(), 200, 100)]);
         assert!(!h.away.contains_key("x"));
+    }
+
+    #[test]
+    fn a_piped_surface_draws_what_a_plain_one_does() {
+        let doc: &[u8] = b"<body style='margin:0;background:#123'>\
+            <p id=p style='color:#fff;font:20px sans-serif;margin:0'>a</p>\
+            <div id=d style='width:40px;height:30px;background:#f80;border-radius:8px;\
+            box-shadow:0 0 6px #0f0'></div></body>";
+        let (mut a, mut b) = (host(), host());
+        for h in [&mut a, &mut b] {
+            send(h, &[("a", "doc"), ("s", "x")], doc);
+            send(h, &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "5")], b"");
+            sizes(h);
+        }
+        // Slow: it renders away, piped.
+        b.surfaces.get_mut("x").unwrap().pipe_always = true;
+        for (text, width) in [("b", 60), ("cc dd", 90), ("e", 20), ("f", 20)] {
+            let ops = rmp_serde::to_vec_named(&serde_json::json!({"ops": [
+                {"op": "text", "t": "p", "v": text},
+                {"op": "attr", "t": "d", "k": "style", "v": format!(
+                    "width:{width}px;height:30px;background:#f80;border-radius:8px;box-shadow:0 0 6px #0f0")},
+            ]}))
+            .unwrap();
+            b.costs.insert("x".into(), Duration::from_secs(1));
+            for h in [&mut a, &mut b] {
+                send(h, &[("a", "delta"), ("s", "x")], &ops);
+                sizes(h);
+            }
+            b.home_all();
+        }
+        // Home and fast again: the frame the raster thread has is taken,
+        // and nothing is left to draw.
+        b.costs.insert("x".into(), Duration::ZERO);
+        b.home_all();
+        assert!(b.surfaces["x"].pipes_sent() > 0, "nothing piped");
+        for _ in 0..1000 {
+            let s = &b.surfaces["x"];
+            if !s.pipe_pending() && !s.dirty {
+                break;
+            }
+            if s.dirty || s.pipe_done() {
+                sizes(&mut b);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(!b.surfaces["x"].pipe_pending());
+        let (fa, fb) = (a.frame("x").unwrap(), b.frame("x").unwrap());
+        assert_eq!((fa.width, fa.height), (fb.width, fb.height));
+        assert!(fa.rgba == fb.rgba, "the piped frame differs");
     }
 
     #[test]
