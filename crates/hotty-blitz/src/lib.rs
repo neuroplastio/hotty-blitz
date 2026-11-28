@@ -4037,3 +4037,144 @@ mod away_tests {
         assert_eq!(h.text_rows("x").concat().trim(), "b");
     }
 }
+
+/// Boxes a program moves with CSS transitions (transform, width, colour,
+/// radius, opacity, box-shadow) repaint where they were and where they
+/// are, their shadows included: every frame matches a full repaint.
+#[cfg(test)]
+mod transition_damage_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn cmd(pairs: &[(&str, &str)], payload: &str) -> Message {
+        Message::new(pairs.iter().copied().collect(), payload.as_bytes().to_vec())
+    }
+
+    const CARDS: usize = 8;
+
+    const DOC: &str = "<style>
+    body { margin: 0; background: #0e1119; }
+    .card { position: absolute; left: 0; top: 0; padding: 14px 16px; border-radius: 8px; color: #fff;
+      font: 600 14px sans-serif; box-shadow: 0 6px 20px rgba(0, 0, 0, .4);
+      transition: transform .7s cubic-bezier(.2, .8, .2, 1), width .7s ease, background-color .7s ease,
+        border-radius .7s ease, opacity .7s ease, box-shadow .7s ease; }
+    .look0 { background-color: #3653d8; }
+    .look1 { background-color: #d8365f; border-radius: 22px; }
+    .look2 { background-color: #1f9e74; opacity: .7; }
+    .look3 { background-color: #c98a12; border-radius: 2px; box-shadow: 0 0 30px rgba(255, 190, 40, .5); }
+    .big { z-index: 2; }
+    </style>";
+
+    /// A small generator, so every run moves the cards the same way.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % 10_000) as f64 / 10_000.0
+        }
+    }
+
+    fn card(r: &mut Rng) -> (String, String) {
+        let big = r.next() < 0.33;
+        let style = format!(
+            "transform: translate({:.1}px, {:.1}px) scale({}); width: {:.0}px",
+            20.0 + 640.0 * r.next(),
+            20.0 + 360.0 * r.next(),
+            if big { "1.25" } else { "1.00" },
+            60.0 + 120.0 * r.next(),
+        );
+        let class = format!("card look{}{}", (r.next() * 4.0) as u32 % 4, if big { " big" } else { "" });
+        (style, class)
+    }
+
+    /// Channels that differ between `fa` and `fb`; with `DUMP`
+    /// set, both frames go there as PNGs when they differ.
+    fn off(fa: &Frame, fb: &Frame) -> usize {
+        let n = fa
+            .rgba
+            .iter()
+            .zip(&fb.rgba)
+            .filter(|(x, y)| x.abs_diff(**y) > 2)
+            .count();
+        if n > 0
+            && let Ok(dir) = std::env::var("DUMP")
+        {
+            let k = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+            for (f, what) in [(fa, "partial"), (fb, "full")] {
+                image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone())
+                    .unwrap()
+                    .save(format!("{dir}/{k:03}-{what}.png"))
+                    .unwrap();
+            }
+        }
+        n
+    }
+
+    fn delta(id: &str, k: &str, v: &str) -> Message {
+        let ops = rmp_serde::to_vec_named(&serde_json::json!({"ops": [{"op": "attr", "t": id, "k": k, "v": v}]})).unwrap();
+        Message::new([("a", "delta"), ("s", "x")].into_iter().collect(), ops)
+    }
+
+    /// Drawn here, where the test reads it, never away.
+    fn render(h: &mut Host) {
+        h.costs.clear();
+        h.render_dirty(&mut |_, _, _| {});
+    }
+
+    fn host() -> Host {
+        Host::new(Config {
+            metrics: Metrics {
+                cell_w: 10,
+                cell_h: 20,
+                scale: 1.0,
+            },
+            ..Config::default()
+        })
+    }
+
+    #[test]
+    fn transitioning_cards_repaint_where_they_were() {
+        let mut h = host();
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut html = String::from(DOC);
+        for i in 0..CARDS {
+            let (style, class) = card(&mut r);
+            html.push_str(&format!("<div id=c{i} class='{class}' style='{style}'>card {i}</div>"));
+        }
+        h.handle(&cmd(&[("a", "doc"), ("s", "x")], &html));
+        h.handle(&cmd(&[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")], ""));
+        // Ahead of the real clock, so that only this test moves time.
+        let mut t = Instant::now() + Duration::from_secs(1000);
+        h.animate(t);
+        render(&mut h);
+        let mut worst = (0, String::new());
+        for shuffle in 0..6 {
+            for i in 0..CARDS {
+                if r.next() < 0.5 {
+                    let (style, class) = card(&mut r);
+                    let id = format!("c{i}");
+                    h.handle(&delta(&id, "style", &style));
+                    h.handle(&delta(&id, "class", &class));
+                }
+            }
+            // A second at 144 Hz: the .7 s transitions run out.
+            for _ in 0..144 {
+                t += Duration::from_micros(6944);
+                h.animate(t);
+                render(&mut h);
+            }
+            let f = h.frame("x").unwrap();
+            let partial = Frame { width: f.width, height: f.height, rgba: f.rgba.clone(), generation: 0, timings: f.timings };
+            h.repaint();
+            render(&mut h);
+            let n = off(&partial, h.frame("x").unwrap());
+            if n > worst.0 {
+                worst = (n, format!("shuffle {shuffle}"));
+            }
+        }
+        assert_eq!(worst.0, 0, "{}: {} channels differ from a full repaint", worst.1, worst.0);
+    }
+}

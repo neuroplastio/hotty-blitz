@@ -607,8 +607,48 @@ pub fn extent(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) 
     if !node.is_element() {
         return extent(doc, node.parent?, scale);
     }
-    let d = layout_extent(doc, id, scale)?;
+    let mut d = layout_extent(doc, id, scale)?;
+    // What it paints past its box: shadows and an outline. Overflow
+    // leaves them out, and a box that moves leaves them behind.
+    if let Some(style) = node.primary_styles() {
+        let ink = ink_outset(&style, scale);
+        let r = doc.get_client_bounding_rect(id)?;
+        let (x, y) = (r.x * scale, r.y * scale);
+        d = d.union(DevRect {
+            x0: x - ink.x0,
+            y0: y - ink.y0,
+            x1: x + r.width * scale + ink.x1,
+            y1: y + r.height * scale + ink.y1,
+        });
+    }
     transformed(doc, id, scale, d)
+}
+
+/// How far past its border box an element paints, in device pixels, as
+/// blitz-paint measures it to cull: its outer box-shadows (spread, offset
+/// and three standard deviations of blur) and its outline.
+fn ink_outset(style: &style::properties::ComputedValues, scale: f64) -> kurbo::Insets {
+    let mut out = kurbo::Insets::ZERO;
+    for shadow in style.get_effects().box_shadow.0.iter().filter(|s| !s.inset) {
+        let (dx, dy) = (
+            shadow.base.horizontal.px() as f64,
+            shadow.base.vertical.px() as f64,
+        );
+        let blur = shadow.base.blur.px() as f64 * std::f64::consts::FRAC_1_SQRT_2;
+        let reach = shadow.spread.px() as f64 + 3.0 * blur;
+        out.x0 = out.x0.max(reach - dx);
+        out.y0 = out.y0.max(reach - dy);
+        out.x1 = out.x1.max(reach + dx);
+        out.y1 = out.y1.max(reach + dy);
+    }
+    let outline = style.get_outline();
+    let ring = (outline.outline_width.0.to_f64_px() + outline.outline_offset.to_f64_px()).max(0.0);
+    kurbo::Insets {
+        x0: out.x0.max(ring).max(0.0) * scale,
+        y0: out.y0.max(ring).max(0.0) * scale,
+        x1: out.x1.max(ring).max(0.0) * scale,
+        y1: out.y1.max(ring).max(0.0) * scale,
+    }
 }
 
 /// What `extent` measures before any CSS transform maps it: where layout
