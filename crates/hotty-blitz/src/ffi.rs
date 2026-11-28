@@ -140,7 +140,28 @@ pub struct HottyHost {
 /// costs the surface whose document the host was working in (`Host::recover`;
 /// all of them when it was in none), not the host: the other surfaces keep
 /// drawing and taking commands. Only a panic while recovering disables it.
+/// What a call waits for of the surfaces rendering away (away.rs).
+enum Home<'a> {
+    /// All of them: the call may look at any surface.
+    All,
+    /// The one it names.
+    Named(&'a str),
+    /// The one that has the keyboard.
+    Focused,
+    /// None: the call looks at no surface away.
+    None,
+}
+
 fn guard<R>(h: *mut HottyHost, default: R, f: impl FnOnce(&mut HottyHost) -> R) -> R {
+    guard_at(h, default, Home::All, f)
+}
+
+fn guard_at<R>(
+    h: *mut HottyHost,
+    default: R,
+    home: Home,
+    f: impl FnOnce(&mut HottyHost) -> R,
+) -> R {
     let Some(host) = (unsafe { h.as_mut() }) else {
         return default;
     };
@@ -148,6 +169,12 @@ fn guard<R>(h: *mut HottyHost, default: R, f: impl FnOnce(&mut HottyHost) -> R) 
         return default;
     }
     host.host.leave();
+    match home {
+        Home::All => host.host.home_all(),
+        Home::Named(name) => host.host.home(name),
+        Home::Focused => host.host.home_focused(),
+        Home::None => {}
+    }
     // The stamps a call made go out after it, whole (gov R-22).
     struct Flush;
     impl Drop for Flush {
@@ -351,7 +378,10 @@ pub unsafe extern "C" fn hotty_host_new(cfg: *const HottyConfig) -> *mut HottyHo
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_free(h: *mut HottyHost) {
     if !h.is_null() {
-        drop(unsafe { Box::from_raw(h) });
+        let mut host = unsafe { Box::from_raw(h) };
+        // No render away calls the waker after this returns.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.host.home_all()));
+        drop(host);
     }
 }
 
@@ -393,7 +423,7 @@ pub unsafe extern "C" fn hotty_host_osc(
         unsafe { std::slice::from_raw_parts(body, len) }
     };
     let fx = unsafe { fx.as_ref() };
-    guard(h, (), |h| {
+    guard_at(h, (), Home::None, |h| {
         let t0 = trace::now();
         let mut framed = Vec::with_capacity(len + 12);
         framed.extend_from_slice(b"\x1b]");
@@ -402,8 +432,15 @@ pub unsafe extern "C" fn hotty_host_osc(
         framed.extend_from_slice(body);
         framed.extend_from_slice(b"\x1b\\");
         if let Fed::Complete(c) = h.decoder.feed(&framed) {
-            let effects = h.host.handle(&c);
-            run_effects(effects, fx);
+            // A delta to a surface rendering away waits for it there;
+            // a command that names no surface may touch any.
+            if c.get("s").is_none() && c.action() != "q" {
+                h.host.home_all();
+            }
+            if !h.host.queue_if_away(&c) {
+                let effects = h.host.handle(&c);
+                run_effects(effects, fx);
+            }
         }
         trace::span("blitz.osc", t0, &[("n", Arg::U(len as u64))]);
     })
@@ -430,7 +467,7 @@ pub unsafe extern "C" fn hotty_host_has_dirty(h: *const HottyHost) -> bool {
 /// `h` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_next_frame(h: *mut HottyHost) -> i64 {
-    guard(h, -1, |h| match h.host.next_frame() {
+    guard_at(h, -1, Home::None, |h| match h.host.next_frame() {
         None => -1,
         Some(t) => {
             let left = t.saturating_duration_since(std::time::Instant::now());
@@ -450,7 +487,7 @@ pub unsafe extern "C" fn hotty_host_redeliver(h: *mut HottyHost, surface: *const
     let Some(surface) = (unsafe { name(surface) }) else {
         return;
     };
-    guard(h, (), |h| h.host.redeliver(surface))
+    guard_at(h, (), Home::Named(surface), |h| h.host.redeliver(surface))
 }
 
 /// Renders every placed surface whose document changed.
@@ -460,7 +497,7 @@ pub unsafe extern "C" fn hotty_host_redeliver(h: *mut HottyHost, surface: *const
 /// for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_render(h: *mut HottyHost, ctx: *mut c_void, cb: HottyFrameFn) {
-    guard(h, (), |h| {
+    guard_at(h, (), Home::None, |h| {
         let t0 = trace::now();
         h.host.render_dirty(&mut |name, frame, damage| {
             let Ok(name) = CString::new(name) else { return };
@@ -499,7 +536,7 @@ pub unsafe extern "C" fn hotty_host_render(h: *mut HottyHost, ctx: *mut c_void, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_events(h: *mut HottyHost, fx: *const HottyEffects) {
     let fx = unsafe { fx.as_ref() };
-    guard(h, (), |h| run_effects(h.host.take_events(), fx))
+    guard_at(h, (), Home::None, |h| run_effects(h.host.take_events(), fx))
 }
 
 fn rect(r: crate::Rect) -> HottyRect {
@@ -542,7 +579,7 @@ pub unsafe extern "C" fn hotty_host_unplaced(
         return;
     };
     let fx = unsafe { fx.as_ref() };
-    guard(h, (), |h| run_effects(h.host.unplaced(surface), fx))
+    guard_at(h, (), Home::Named(surface), |h| run_effects(h.host.unplaced(surface), fx))
 }
 
 unsafe fn name<'a>(s: *const c_char) -> Option<&'a str> {
@@ -599,7 +636,13 @@ pub unsafe extern "C" fn hotty_host_pointer(
         3 => PointerKind::Leave,
         _ => PointerKind::Move,
     };
-    guard(h, false, |h| {
+    guard_at(h, false, Home::None, |h| {
+        // A move over a surface rendering away waits for it there, the
+        // latest one only: the pointer's thread doesn't wait for the render.
+        if kind == PointerKind::Move && h.host.move_if_away(surface, x, y, mods(mod_bits), count) {
+            return true;
+        }
+        h.host.home(surface);
         let t0 = trace::now();
         let out = h
             .host
@@ -646,7 +689,7 @@ pub unsafe extern "C" fn hotty_host_button(
         2 | 5 => PointerKind::Up,
         _ => return false,
     };
-    guard(h, false, |h| {
+    guard_at(h, false, Home::Named(surface), |h| {
         let t0 = trace::now();
         let out = h
             .host
@@ -689,7 +732,7 @@ pub unsafe extern "C" fn hotty_host_menu_key(
         return false;
     };
     let fx = unsafe { fx.as_ref() };
-    guard(h, false, |h| {
+    guard_at(h, false, Home::Named(surface), |h| {
         let effects = h.host.menu_key(surface, shift_f10);
         let taken = !effects.is_empty();
         run_effects(effects, fx);
@@ -724,7 +767,7 @@ pub unsafe extern "C" fn hotty_host_wheel(
 ) -> bool {
     let surface = unsafe { name(surface) }.unwrap_or("");
     let fx = unsafe { fx.as_ref() };
-    guard(h, false, |h| {
+    guard_at(h, false, Home::Named(surface), |h| {
         let t0 = trace::now();
         let out = h.host.wheel(surface, x, y, dx, dy, mods(mod_bits));
         run_effects(out.effects, fx);
@@ -776,7 +819,7 @@ pub unsafe extern "C" fn hotty_host_touch(
         4 => TouchPhase::LongPress,
         _ => return 0,
     };
-    guard(h, 0, |h| {
+    guard_at(h, 0, Home::Named(surface), |h| {
         let out = h.host.touch(surface, phase, x, y, mods(mod_bits));
         run_effects(out.effects, fx);
         match out.touch {
@@ -954,7 +997,7 @@ pub unsafe extern "C" fn hotty_host_key_pressed(
     if physical.is_empty() && other.is_empty() {
         return false;
     }
-    guard(h, false, |h| {
+    guard_at(h, false, Home::Focused, |h| {
         let Some(surface) = h.host.focused_surface().map(str::to_string) else {
             return false;
         };
@@ -993,7 +1036,7 @@ pub unsafe extern "C" fn hotty_host_key_bytes(
         return false;
     }
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    guard(h, false, |h| {
+    guard_at(h, false, Home::Focused, |h| {
         let Some(surface) = h.host.focused_surface().map(str::to_string) else {
             return false;
         };
@@ -1024,7 +1067,7 @@ pub unsafe extern "C" fn hotty_host_blur(
         return;
     };
     let fx = unsafe { fx.as_ref() };
-    guard(h, (), |h| run_effects(h.host.blur(surface), fx))
+    guard_at(h, (), Home::Named(surface), |h| run_effects(h.host.blur(surface), fx))
 }
 
 /// The surface holding the keyboard, or null. Valid until the next call.
@@ -1033,7 +1076,7 @@ pub unsafe extern "C" fn hotty_host_blur(
 /// `h` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_focused(h: *mut HottyHost) -> *const c_char {
-    guard(h, std::ptr::null(), |h| {
+    guard_at(h, std::ptr::null(), Home::Focused, |h| {
         h.focused = h.host.focused_surface().and_then(|s| CString::new(s).ok());
         h.focused.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())
     })
@@ -1053,7 +1096,11 @@ pub unsafe extern "C" fn hotty_host_cursor(
     let Some(surface) = (unsafe { name(surface) }) else {
         return std::ptr::null();
     };
-    guard(h, std::ptr::null(), |h| {
+    guard_at(h, std::ptr::null(), Home::None, |h| {
+        // Away (away.rs): the shape it had.
+        if h.host.is_away(surface) {
+            return h.cursor.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        }
         h.cursor = h.host.cursor(surface).and_then(|c| CString::new(c).ok());
         h.cursor.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())
     })
@@ -1074,7 +1121,11 @@ pub unsafe extern "C" fn hotty_host_hyperlink(
     let Some(surface) = (unsafe { name(surface) }) else {
         return std::ptr::null();
     };
-    guard(h, std::ptr::null(), |h| {
+    guard_at(h, std::ptr::null(), Home::None, |h| {
+        // Away (away.rs): the link it had.
+        if h.host.is_away(surface) {
+            return h.hyperlink.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        }
         h.hyperlink = h.host.hyperlink(surface).and_then(|u| CString::new(u).ok());
         h.hyperlink
             .as_ref()
@@ -1092,7 +1143,7 @@ pub unsafe extern "C" fn hotty_host_hyperlink(
 /// `h` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_selected_text(h: *mut HottyHost) -> *const c_char {
-    guard(h, std::ptr::null(), |h| {
+    guard_at(h, std::ptr::null(), Home::Focused, |h| {
         h.selected = h
             .host
             .selected_text()
@@ -1147,7 +1198,7 @@ pub unsafe extern "C" fn hotty_host_copy_key(
     else {
         return 0;
     };
-    guard(h, 0, |h| match h.host.copy_key(physical, other) {
+    guard_at(h, 0, Home::Focused, |h| match h.host.copy_key(physical, other) {
         CopyKey::None => 0,
         CopyKey::Other => 2,
         CopyKey::Copy(t) => {
@@ -1182,7 +1233,7 @@ pub unsafe extern "C" fn hotty_host_paste(
     } else {
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(text, len) }).into_owned()
     };
-    guard(h, false, |h| match h.host.paste(&text) {
+    guard_at(h, false, Home::Focused, |h| match h.host.paste(&text) {
         Some(effects) => {
             run_effects(effects, fx);
             true
@@ -1249,7 +1300,7 @@ pub unsafe extern "C" fn hotty_host_set_waker(
     wake: Option<extern "C" fn(ctx: *mut c_void)>,
     ctx: *mut c_void,
 ) {
-    guard(h, (), |h| match wake {
+    guard_at(h, (), Home::None, |h| match wake {
         Some(wake) => {
             let ctx = WakeCtx(ctx);
             h.host.set_waker(move || wake(ctx.ptr()));
@@ -1332,7 +1383,7 @@ pub unsafe extern "C" fn hotty_host_set_seen(
     let Some(surface) = (unsafe { name(surface) }) else {
         return;
     };
-    guard(h, (), |h| h.host.set_seen(surface, seen))
+    guard_at(h, (), Home::Named(surface), |h| h.host.set_seen(surface, seen))
 }
 
 /// Whether the surface takes the pointer at device pixel (`x`, `y`) of the
@@ -1351,7 +1402,13 @@ pub unsafe extern "C" fn hotty_host_takes_pointer(
     let Some(surface) = (unsafe { name(surface) }) else {
         return false;
     };
-    guard(h, true, |h| h.host.takes_pointer(surface, x, y))
+    guard_at(h, true, Home::None, |h| {
+        // Away (away.rs): it takes the pointer, as most of a surface does.
+        h.host.is_away(surface) || {
+            h.host.home(surface);
+            h.host.takes_pointer(surface, x, y)
+        }
+    })
 }
 
 /// How the host reads keys (SPEC §10.2, §10.4–§10.6), from the terminal's
@@ -1445,7 +1502,7 @@ pub unsafe extern "C" fn hotty_host_edit_command(
     else {
         return std::ptr::null();
     };
-    guard(h, std::ptr::null(), |h| {
+    guard_at(h, std::ptr::null(), Home::Focused, |h| {
         h.host
             .edit_command(physical, other)
             .and_then(|a| NAMES.iter().find(|n| n.to_bytes() == a.as_bytes()))
@@ -1466,7 +1523,7 @@ pub unsafe extern "C" fn hotty_host_command_key_sent(
     let Some((key, _)) = (unsafe { press(key, len, std::ptr::null(), 0) }) else {
         return;
     };
-    guard(h, (), |h| h.host.command_key_sent(key))
+    guard_at(h, (), Home::Focused, |h| h.host.command_key_sent(key))
 }
 
 /// Sends the program in the cells the edit command `name` (SPEC §10.6),
@@ -1521,7 +1578,7 @@ pub unsafe extern "C" fn hotty_host_cells_key(
     else {
         return;
     };
-    guard(h, (), |h| h.host.cells_key(physical, other))
+    guard_at(h, (), Home::Focused, |h| h.host.cells_key(physical, other))
 }
 
 /// The terminal's screen changed, or is told for the first time (SPEC

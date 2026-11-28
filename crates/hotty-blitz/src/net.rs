@@ -450,6 +450,14 @@ impl Store {
         }
     }
 
+    /// Calls the waker, if there is one: a surface's render away ended.
+    pub(crate) fn wake(&self) {
+        // Under the lock, as for a fetch.
+        if let Some(wake) = self.waker.lock().unwrap().as_ref() {
+            wake();
+        }
+    }
+
     /// Whether a document got something from the network that it has not
     /// drawn yet.
     pub fn has_delivered(&self) -> bool {

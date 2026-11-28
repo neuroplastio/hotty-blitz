@@ -1227,6 +1227,18 @@ impl Surface {
         }
     }
 
+    /// Whether its style passes use Stylo's thread pool, which one
+    /// document at a time can use in the whole process: for a surface
+    /// that renders away (away.rs), so that one in the host's thread
+    /// never waits for it.
+    pub(crate) fn set_parallel_style(&mut self, on: bool) {
+        self.doc.set_style_threading(if on {
+            blitz_dom::StyleThreading::Parallel
+        } else {
+            blitz_dom::StyleThreading::Sequential
+        });
+    }
+
     pub fn doc_id(&self) -> usize {
         self.doc.id()
     }

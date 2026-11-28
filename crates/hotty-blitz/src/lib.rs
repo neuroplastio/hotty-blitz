@@ -6,6 +6,7 @@
 //! HTML; both hand commands to a [`Host`] and draw the frames it produces.
 
 mod anim;
+mod away;
 pub mod body;
 pub mod delta;
 mod edit;
@@ -26,7 +27,7 @@ pub mod trace;
 use body::Detail;
 use hotty::Message;
 use hotty::keys::{self, Platform};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub use input::{
@@ -330,6 +331,17 @@ pub struct Host {
     owed: Vec<Effect>,
     /// The program's menu (SPEC §10.7).
     menu: MenuState,
+    /// Surfaces rendering on threads of their own (away.rs), out of
+    /// `surfaces` until they are back.
+    away: BTreeMap<String, away::Away>,
+    /// Frames rendered away and back, for the next render to deliver.
+    ready: Vec<(String, Option<Damage>)>,
+    /// Each surface's own render contexts, for its renders away.
+    own_renderers: HashMap<String, surface::Renderers>,
+    /// How long each surface's last render took.
+    costs: HashMap<String, std::time::Duration>,
+    /// The render threads of surfaces that rendered away.
+    workers: HashMap<String, away::Worker>,
 }
 
 /// The capabilities that can change in a session, as a program last heard
@@ -380,13 +392,89 @@ impl MenuState {
     }
 }
 
+/// What a surface's render leaves the host to do: its events, and its
+/// frame out through `out`.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    owed: &mut Vec<Effect>,
+    fits: &mut Vec<(String, u16)>,
+    views: &mut Vec<(String, body::View)>,
+    frame_log: &mut Option<FrameLog>,
+    name: &str,
+    s: &mut surface::Surface,
+    damage: Option<Damage>,
+    out: &mut dyn FnMut(&str, &Frame, &Damage),
+) {
+    owed.extend(
+        s.focus_events
+            .drain(..)
+            .map(|e| Effect::Reply(e.encode(name))),
+    );
+    if let Some(rows) = s.fit_event.take() {
+        match fits.iter_mut().find(|(n, _)| n == name) {
+            Some(f) => f.1 = rows,
+            None => fits.push((name.to_string(), rows)),
+        }
+    }
+    if let Some(view) = s.view_event.take() {
+        match views.iter_mut().find(|(n, _)| n == name) {
+            Some(v) => v.1 = view,
+            None => views.push((name.to_string(), view)),
+        }
+    }
+    let Some(damage) = damage else {
+        return;
+    };
+    let t = std::time::Instant::now();
+    let t0 = trace::now();
+    out(name, &s.frame, &damage);
+    if trace::on() {
+        let (full, px) = match &damage {
+            Damage::Full => (1, s.frame.width as u64 * s.frame.height as u64),
+            Damage::Rects(rs) => (0, rs.iter().map(|r| r.w as u64 * r.h as u64).sum()),
+        };
+        trace::span(
+            "blitz.deliver",
+            t0,
+            &[
+                ("s", trace::Arg::S(name)),
+                ("full", trace::Arg::U(full)),
+                ("px", trace::Arg::U(px)),
+                ("loop", trace::Arg::U(s.loop_why as u64)),
+            ],
+        );
+    }
+    if let Some(log) = frame_log {
+        use std::io::Write;
+        let deliver = t.elapsed();
+        let tm = s.frame.timings;
+        let px: u64 = match &damage {
+            Damage::Full => s.frame.width as u64 * s.frame.height as u64,
+            Damage::Rects(rs) => rs.iter().map(|r| r.w as u64 * r.h as u64).sum(),
+        };
+        let handle = log.handle.as_micros() as u64;
+        let total = handle + (tm.resolve_us + tm.diff_us + tm.paint_us) as u64 + deliver.as_micros() as u64;
+        let _ = writeln!(
+            log.file,
+            "{name}\t{}\t{handle}\t{}\t{}\t{}\t{}\t{total}\t{px}",
+            log.commands,
+            tm.resolve_us,
+            tm.diff_us,
+            tm.paint_us,
+            deliver.as_micros(),
+        );
+        log.commands = 0;
+        log.handle = std::time::Duration::ZERO;
+    }
+}
+
 /// Puts back what a panic in a surface's document left that the others
 /// share. Blitz enters Stylo's LAYOUT state on the thread for a style pass
 /// and leaves it at the end, which an unwind skips: a debug build then
 /// asserts at the next pass, in whichever surface or host styles on the
 /// thread. And one of the render contexts may be left mid-paint: new ones
 /// are made as they are needed.
-fn unwound(renderers: &mut surface::Renderers) {
+pub(crate) fn unwound(renderers: &mut surface::Renderers) {
     use ::style::thread_state::{self, ThreadState};
     if thread_state::get().is_layout() {
         thread_state::exit(ThreadState::LAYOUT);
@@ -595,6 +683,11 @@ impl Host {
             config,
             css,
             surfaces: BTreeMap::new(),
+            away: BTreeMap::new(),
+            ready: Vec::new(),
+            own_renderers: HashMap::new(),
+            costs: HashMap::new(),
+            workers: HashMap::new(),
             renderers: surface::Renderers::default(),
             created: 0,
             program_press: false,
@@ -1107,6 +1200,8 @@ impl Host {
         // so do the `caps` that settings changed, and the menu.
         !self.lost.is_empty()
             || !self.owed.is_empty()
+            || !self.ready.is_empty()
+            || self.away.values().any(|a| a.done())
             || self.menu.stale
             || self.menu.shown.as_ref().is_some_and(|(_, s)| s.dirty)
             || self.store.has_delivered()
@@ -1130,7 +1225,11 @@ impl Host {
     /// or `caps` is owed.
     pub fn next_frame(&self) -> Option<std::time::Instant> {
         let now = std::time::Instant::now();
-        if self.store.has_delivered() || !self.owed.is_empty() {
+        if self.store.has_delivered()
+            || !self.owed.is_empty()
+            || !self.ready.is_empty()
+            || self.away.values().any(|a| a.done())
+        {
             return Some(now);
         }
         self.surfaces
@@ -1273,6 +1372,11 @@ impl Host {
     }
 
     pub fn remove_surface(&mut self, name: &str) -> Option<Effect> {
+        self.home(name);
+        self.own_renderers.remove(name);
+        self.costs.remove(name);
+        self.workers.remove(name);
+        self.ready.retain(|(n, _)| n != name);
         let s = self.surfaces.remove(name)?;
         self.store.forget_document(s.doc_id());
         s.placed.then(|| Effect::Delete {
@@ -1311,17 +1415,37 @@ impl Host {
     }
 
     /// Renders every placed surface whose document changed, calling `out`
-    /// with its frame and what changed.
+    /// with its frame and what changed. A surface whose last frame took
+    /// longer than the budget (away.rs) renders on a thread of its own, and
+    /// a later call delivers its frame.
     pub fn render_dirty(&mut self, out: &mut dyn FnMut(&str, &Frame, &Damage)) {
+        self.collect();
+        for (name, damage) in std::mem::take(&mut self.ready) {
+            let Some(s) = self.surfaces.get_mut(&name) else {
+                continue;
+            };
+            finish(
+                &mut self.owed,
+                &mut self.fits,
+                &mut self.views,
+                &mut self.frame_log,
+                &name,
+                s,
+                damage,
+                out,
+            );
+        }
         self.take_network();
         self.animate(std::time::Instant::now());
         self.sync_menu();
         let metrics = self.config.metrics;
         let dark = self.config.theme.dark;
         let now = std::time::Instant::now();
+        let budget = away::budget();
         // Under the C ABI, a panic in one surface's document costs that
         // surface, not the frames of the others after it (Host::recover).
         let mut lost = Vec::new();
+        let mut send = Vec::new();
         for (name, s) in self.surfaces.iter_mut() {
             let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // A new frame: a `caret` held back to one a frame (SPEC §9).
@@ -1343,73 +1467,32 @@ impl Host {
                 if !(s.dirty && s.placed) {
                     return;
                 }
-                enter(&mut self.working, name);
                 let moving = scrolling(&self.gesture, name, now);
+                if budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b)) {
+                    send.push((name.clone(), moving));
+                    return;
+                }
+                enter(&mut self.working, name);
+                s.set_parallel_style(false);
+                let t = std::time::Instant::now();
                 let damage = s.render(&metrics, dark, moving, &mut self.renderers);
-                self.owed.extend(
-                    s.focus_events
-                        .drain(..)
-                        .map(|e| Effect::Reply(e.encode(name))),
+                let cost = t.elapsed();
+                match self.costs.get_mut(name) {
+                    Some(c) => *c = cost,
+                    None => {
+                        self.costs.insert(name.clone(), cost);
+                    }
+                }
+                finish(
+                    &mut self.owed,
+                    &mut self.fits,
+                    &mut self.views,
+                    &mut self.frame_log,
+                    name,
+                    s,
+                    damage,
+                    out,
                 );
-                if let Some(rows) = s.fit_event.take() {
-                    match self.fits.iter_mut().find(|(n, _)| n == name) {
-                        Some(f) => f.1 = rows,
-                        None => self.fits.push((name.clone(), rows)),
-                    }
-                }
-                if let Some(view) = s.view_event.take() {
-                    match self.views.iter_mut().find(|(n, _)| n == name) {
-                        Some(v) => v.1 = view,
-                        None => self.views.push((name.clone(), view)),
-                    }
-                }
-                if let Some(damage) = damage {
-                    let t = std::time::Instant::now();
-                    let t0 = trace::now();
-                    out(name, &s.frame, &damage);
-                    if trace::on() {
-                        let (full, px) = match &damage {
-                            Damage::Full => (1, s.frame.width as u64 * s.frame.height as u64),
-                            Damage::Rects(rs) => {
-                                (0, rs.iter().map(|r| r.w as u64 * r.h as u64).sum())
-                            }
-                        };
-                        trace::span(
-                            "blitz.deliver",
-                            t0,
-                            &[
-                                ("s", trace::Arg::S(name)),
-                                ("full", trace::Arg::U(full)),
-                                ("px", trace::Arg::U(px)),
-                                ("loop", trace::Arg::U(s.loop_why as u64)),
-                            ],
-                        );
-                    }
-                    if let Some(log) = &mut self.frame_log {
-                        use std::io::Write;
-                        let deliver = t.elapsed();
-                        let tm = s.frame.timings;
-                        let px: u64 = match &damage {
-                            Damage::Full => s.frame.width as u64 * s.frame.height as u64,
-                            Damage::Rects(rs) => rs.iter().map(|r| r.w as u64 * r.h as u64).sum(),
-                        };
-                        let handle = log.handle.as_micros() as u64;
-                        let total = handle
-                            + (tm.resolve_us + tm.diff_us + tm.paint_us) as u64
-                            + deliver.as_micros() as u64;
-                        let _ = writeln!(
-                            log.file,
-                            "{name}\t{}\t{handle}\t{}\t{}\t{}\t{}\t{total}\t{px}",
-                            log.commands,
-                            tm.resolve_us,
-                            tm.diff_us,
-                            tm.paint_us,
-                            deliver.as_micros(),
-                        );
-                        log.commands = 0;
-                        log.handle = std::time::Duration::ZERO;
-                    }
-                }
             }));
             match drawn {
                 Ok(()) => {}
@@ -1420,6 +1503,26 @@ impl Host {
                 }
                 Err(panic) => std::panic::resume_unwind(panic),
             }
+        }
+        for (name, moving) in send {
+            let Some(mut s) = self.surfaces.remove(&name) else {
+                continue;
+            };
+            s.set_parallel_style(away::parallel_style());
+            let focused = s.has_focus();
+            let renderers = self.own_renderers.remove(&name).unwrap_or_default();
+            let worker = self.workers.entry(name.clone()).or_insert_with(away::Worker::new);
+            let a = away::Away::send(
+                worker,
+                s,
+                renderers,
+                metrics,
+                dark,
+                moving,
+                focused,
+                self.store.clone(),
+            );
+            self.away.insert(name, a);
         }
         for name in lost {
             eprintln!("hotty-blitz: surface {name} panicked and is deleted");
@@ -1435,6 +1538,113 @@ impl Host {
             }
         }
         trace::flush();
+    }
+
+    /// Surface `name` back from rendering away, if it is away: waits for
+    /// it. Its frame goes out with the next render, and the deltas that
+    /// waited for it are applied.
+    pub(crate) fn home(&mut self, name: &str) {
+        let Some(a) = self.away.remove(name) else {
+            return;
+        };
+        let t0 = trace::now();
+        let moved = a.moved;
+        let (back, queued) = a.wait();
+        trace::span("blitz.home", t0, &[("s", trace::Arg::S(name))]);
+        let Some(b) = back else {
+            self.lost.push(Effect::Delete {
+                surface: name.to_string(),
+            });
+            return;
+        };
+        self.costs.insert(name.to_string(), b.cost);
+        self.own_renderers.insert(name.to_string(), b.renderers);
+        self.surfaces.insert(name.to_string(), b.surface);
+        match b.damage {
+            Ok(damage) => self.ready.push((name.to_string(), damage)),
+            Err(_) => {
+                eprintln!("hotty-blitz: surface {name} panicked and is deleted");
+                self.working = name.to_string();
+                self.recover();
+                return;
+            }
+        }
+        for m in queued {
+            let fx = self.handle(&m);
+            self.owed.extend(fx);
+        }
+        if let Some((x, y, mods, count)) = moved
+            && self.surfaces.contains_key(name)
+        {
+            let out = self.pointer_routed(name, PointerKind::Move, x, y, mods, count);
+            self.owed.extend(out.effects);
+        }
+    }
+
+    /// Every surface back from rendering away (see [`Host::home`]).
+    pub(crate) fn home_all(&mut self) {
+        while let Some(name) = self.away.keys().next().cloned() {
+            self.home(&name);
+        }
+    }
+
+    /// The surface that had the keyboard back, if it went away with it.
+    pub(crate) fn home_focused(&mut self) {
+        let names: Vec<String> = self
+            .away
+            .iter()
+            .filter(|(_, a)| a.focused)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in names {
+            self.home(&name);
+        }
+    }
+
+    /// The surfaces whose renders away ended, back without waiting.
+    fn collect(&mut self) {
+        let names: Vec<String> = self
+            .away
+            .iter()
+            .filter(|(_, a)| a.done())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in names {
+            self.home(&name);
+        }
+    }
+
+    /// Whether surface `name` is rendering away.
+    pub(crate) fn is_away(&self, name: &str) -> bool {
+        self.away.contains_key(name)
+    }
+
+    /// A pointer move over a surface rendering away: it waits there, the
+    /// latest one only. False when it is not away.
+    pub(crate) fn move_if_away(&mut self, name: &str, x: f32, y: f32, mods: Mods, count: u32) -> bool {
+        let Some(a) = self.away.get_mut(name) else {
+            return false;
+        };
+        a.moved = Some((x, y, mods, count));
+        true
+    }
+
+    /// A command for a surface rendering away: a delta waits for it, and
+    /// anything else waits until it is back. False when it is not away.
+    pub(crate) fn queue_if_away(&mut self, cmd: &Message) -> bool {
+        let Some(name) = cmd.get("s") else {
+            return false;
+        };
+        let Some(a) = self.away.get_mut(name) else {
+            return false;
+        };
+        if cmd.action() == "delta" {
+            a.queued.push(cmd.clone());
+            return true;
+        }
+        let name = name.to_string();
+        self.home(&name);
+        false
     }
 
     /// The events rendering and the terminal's settings produced, for the
