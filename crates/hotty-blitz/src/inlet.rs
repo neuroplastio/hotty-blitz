@@ -1,0 +1,172 @@
+//! What the program sends, decoded where it arrives: chunks joined, and a
+//! delta for a surface rendering away queued for it. The embedder's
+//! stream thread uses it while another thread holds the host (a paint),
+//! and waits for the host only for a command the host must handle.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use hotty::{Decoder, Fed, Message};
+
+pub(crate) struct Inlet {
+    decoder: Decoder,
+    /// Per surface rendering away, the deltas for it since it went, in
+    /// order.
+    away: HashMap<String, Vec<Message>>,
+    /// Whole commands decoded without the host, for it to handle next, in
+    /// order.
+    pub held: VecDeque<Message>,
+}
+
+/// An inlet the host and the embedder's stream thread share.
+#[derive(Clone)]
+pub(crate) struct Shared(Arc<Mutex<Inlet>>);
+
+impl Shared {
+    pub fn new(max: usize) -> Shared {
+        Shared(Arc::new(Mutex::new(Inlet {
+            decoder: Decoder::with_max(max),
+            away: HashMap::new(),
+            held: VecDeque::new(),
+        })))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Inlet> {
+        // A panic while it was held left nothing half done: each call
+        // changes it at most once, at its end.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Inlet {
+    /// Decodes one OSC body, `ESC ] 7279 ;` and its terminator left out:
+    /// the command, once it is whole.
+    pub fn feed(&mut self, body: &[u8]) -> Option<Message> {
+        let mut framed = Vec::with_capacity(body.len() + 12);
+        framed.extend_from_slice(b"\x1b]");
+        framed.extend_from_slice(hotty::NUMBER.as_bytes());
+        framed.push(b';');
+        framed.extend_from_slice(body);
+        framed.extend_from_slice(b"\x1b\\");
+        match self.decoder.feed(&framed) {
+            Fed::Complete(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Takes one OSC body without the host: true if the host need not see
+    /// it now (a chunk, a malformed command, or a delta: queued for a
+    /// surface rendering away, else held for the host's next call or
+    /// render); false if a command is held that the host must handle
+    /// before anything else.
+    pub fn take(&mut self, body: &[u8]) -> bool {
+        let Some(c) = self.feed(body) else {
+            return true;
+        };
+        // Nothing passes a command already held.
+        if self.held.is_empty() && self.queue(&c) {
+            return true;
+        }
+        let delta = c.action() == "delta";
+        self.held.push_back(c);
+        delta
+    }
+
+    /// Queues `cmd` if it is a delta for a surface rendering away.
+    pub fn queue(&mut self, cmd: &Message) -> bool {
+        if cmd.action() != "delta" {
+            return false;
+        }
+        let Some(q) = cmd.get("s").and_then(|s| self.away.get_mut(s)) else {
+            return false;
+        };
+        q.push(cmd.clone());
+        true
+    }
+
+    /// Surface `name` went away: deltas for it queue from now.
+    pub fn went(&mut self, name: &str) {
+        self.away.entry(name.to_string()).or_default();
+    }
+
+    /// Surface `name` is back: the deltas queued for it.
+    pub fn back(&mut self, name: &str) -> Vec<Message> {
+        self.away.remove(name).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn queued(&self, name: &str) -> Option<usize> {
+        self.away.get(name).map(Vec::len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The OSC bodies (after `7279;`) of one command.
+    fn bodies(pairs: &[(&str, &str)], payload: &[u8]) -> Vec<Vec<u8>> {
+        let control: hotty::Control = pairs.iter().copied().collect();
+        hotty::encode(&control, payload)
+            .split("\x1b\\")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("\x1b]7279;").unwrap().as_bytes().to_vec())
+            .collect()
+    }
+
+    fn inlet() -> Inlet {
+        Inlet {
+            decoder: Decoder::with_max(1 << 20),
+            away: HashMap::new(),
+            held: VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn a_delta_for_a_surface_away_is_queued_for_it() {
+        let mut i = inlet();
+        i.went("x");
+        for b in bodies(&[("a", "delta"), ("s", "x")], b"ops") {
+            assert!(i.take(&b));
+        }
+        assert!(i.held.is_empty());
+        let back = i.back("x");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].payload, b"ops");
+        // Back home: the next is held for the host.
+        assert!(i.take(&bodies(&[("a", "delta"), ("s", "x")], b"")[0]));
+        assert_eq!(i.held.len(), 1);
+    }
+
+    #[test]
+    fn a_chunked_delta_is_taken_whole() {
+        let mut i = inlet();
+        i.went("x");
+        // Bytes that do not compress, so that they take several chunks.
+        let mut x = 1u32;
+        let big: Vec<u8> = (0..9000)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let bs = bodies(&[("a", "delta"), ("s", "x")], &big);
+        assert!(bs.len() > 1, "{} chunks", bs.len());
+        for b in &bs {
+            assert!(i.take(b));
+        }
+        assert_eq!(i.back("x")[0].payload, big);
+    }
+
+    #[test]
+    fn a_command_for_the_host_waits_and_nothing_passes_it() {
+        let mut i = inlet();
+        i.went("x");
+        assert!(!i.take(&bodies(&[("a", "place"), ("s", "x"), ("c", "4")], b"")[0]));
+        // A delta after it is held behind it, not queued ahead.
+        assert!(i.take(&bodies(&[("a", "delta"), ("s", "x")], b"")[0]));
+        let held: Vec<&str> = i.held.iter().map(|m| m.action()).collect();
+        assert_eq!(held, ["place", "delta"]);
+        assert!(i.back("x").is_empty());
+    }
+}

@@ -85,7 +85,20 @@ void hotty_host_configure(hotty_host *h, const hotty_config *cfg);
  * Wire a=hit also goes through hotty_host_osc, preserving n and q. */
 typedef struct { const char *t; int64_t tx, ty; } hotty_hit;
 bool hotty_host_hit(hotty_host *h, const char *surface, int64_t c, int64_t r, hotty_hit *out);
+/* One OSC 7279 body (after "7279;"); chunks join across calls. Commands an
+ * inlet held are handled first; a null body handles only those. */
 void hotty_host_osc(hotty_host *h, const uint8_t *body, size_t len, const hotty_effects *fx);
+/* The host's inlet, for a stream thread to use while another thread has the
+ * host (a paint): it outlives the host harmlessly; free it once. */
+typedef struct hotty_inlet hotty_inlet;
+hotty_inlet *hotty_host_inlet(const hotty_host *h);
+void hotty_inlet_free(hotty_inlet *i);
+/* One OSC 7279 body without the host: true if the host need not see it now
+ * (a chunk, a malformed command, or a delta: queued for a surface rendering
+ * away, else held for the next hotty_host_osc or render, as
+ * hotty_host_has_dirty reports). False if a command waits for the host:
+ * call hotty_host_osc(h, NULL, 0, fx) before any other call on it. */
+bool hotty_inlet_osc(const hotty_inlet *i, const uint8_t *body, size_t len);
 bool hotty_host_has_dirty(const hotty_host *h);
 /* Milliseconds until an animated image (GIF, APNG, WebP) on a placed surface
  * shows its next frame, scrollbars that fade are drawn again, a CSS animation

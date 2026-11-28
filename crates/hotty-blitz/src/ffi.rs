@@ -8,7 +8,7 @@ use crate::{
     CellsTouch, Config, CopyKey, Damage, Effect, Host, Metrics, Mods, PointerKind, Rgb, Theme,
     Touch, TouchPhase,
 };
-use hotty::{Decoder, Fed};
+use hotty::Message;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
 #[repr(C)]
@@ -122,8 +122,6 @@ pub struct HottyHost {
     /// it stops doing anything rather than risk running on broken state
     /// inside the terminal.
     dead: bool,
-    /// Decodes what `hotty_host_osc` is handed, joining chunks.
-    decoder: Decoder,
     /// The name returned by `hotty_host_focused`, kept alive here.
     focused: Option<CString>,
     /// The name returned by `hotty_host_cursor`.
@@ -365,7 +363,6 @@ pub unsafe extern "C" fn hotty_host_new(cfg: *const HottyConfig) -> *mut HottyHo
     Box::into_raw(Box::new(HottyHost {
         host,
         dead: false,
-        decoder: Decoder::with_max(crate::MAX_COMMAND_BYTES),
         focused: None,
         cursor: None,
         hyperlink: None,
@@ -407,10 +404,13 @@ pub unsafe extern "C" fn hotty_host_configure(h: *mut HottyHost, cfg: *const Hot
 }
 
 /// One OSC 7279 body: everything after `7279;` (control, then `;` and the
-/// payload). Chunked commands are reassembled across calls.
+/// payload). Chunked commands are reassembled across calls. Commands an
+/// inlet held (`hotty_inlet_osc`) are handled first; a null `body` handles
+/// only those.
 ///
 /// # Safety
-/// `h` must be valid; `body` must point to `len` readable bytes; `fx` may be null.
+/// `h` must be valid; `body` must be null or point to `len` readable bytes;
+/// `fx` may be null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_osc(
     h: *mut HottyHost,
@@ -418,33 +418,89 @@ pub unsafe extern "C" fn hotty_host_osc(
     len: usize,
     fx: *const HottyEffects,
 ) {
+    let body = (!body.is_null()).then(|| unsafe { std::slice::from_raw_parts(body, len) });
+    let fx = unsafe { fx.as_ref() };
+    guard_at(h, (), Home::None, |h| {
+        let t0 = trace::now();
+        loop {
+            let Some(c) = h.host.inlet.lock().held.pop_front() else {
+                break;
+            };
+            command(h, &c, fx);
+        }
+        if let Some(body) = body {
+            let c = h.host.inlet.lock().feed(body);
+            if let Some(c) = c {
+                command(h, &c, fx);
+            }
+        }
+        trace::span("blitz.osc", t0, &[("n", Arg::U(len as u64))]);
+    })
+}
+
+fn command(h: &mut HottyHost, c: &Message, fx: Option<&HottyEffects>) {
+    let effects = h.host.command(c);
+    run_effects(effects, fx);
+}
+
+/// A host's inlet: takes OSC bodies on the embedder's stream thread while
+/// another thread has the host.
+pub struct HottyInlet(crate::inlet::Shared);
+
+/// The inlet of `h`, for any thread, till `hotty_inlet_free`; it outlives
+/// the host harmlessly. Null if `h` is null.
+///
+/// # Safety
+/// `h` must be valid or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_inlet(h: *const HottyHost) -> *mut HottyInlet {
+    match unsafe { h.as_ref() } {
+        Some(h) => Box::into_raw(Box::new(HottyInlet(h.host.inlet.clone()))),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// `i` must come from `hotty_host_inlet`, freed once, or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_inlet_free(i: *mut HottyInlet) {
+    if !i.is_null() {
+        drop(unsafe { Box::from_raw(i) });
+    }
+}
+
+/// One OSC 7279 body, as `hotty_host_osc` takes it, without the host:
+/// true if the host need not see it now (a chunk, a malformed command, or
+/// a delta, queued for a surface rendering away or held for the host's
+/// next `hotty_host_osc` or render, which `hotty_host_has_dirty` then
+/// reports). False if a command waits for the host: call
+/// `hotty_host_osc(h, NULL, 0, fx)` before anything else of the host's.
+///
+/// # Safety
+/// `i` must be valid; `body` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_inlet_osc(
+    i: *const HottyInlet,
+    body: *const u8,
+    len: usize,
+) -> bool {
+    let Some(i) = (unsafe { i.as_ref() }) else {
+        return true;
+    };
     let body = if body.is_null() {
         &[][..]
     } else {
         unsafe { std::slice::from_raw_parts(body, len) }
     };
-    let fx = unsafe { fx.as_ref() };
-    guard_at(h, (), Home::None, |h| {
-        let t0 = trace::now();
-        let mut framed = Vec::with_capacity(len + 12);
-        framed.extend_from_slice(b"\x1b]");
-        framed.extend_from_slice(hotty::NUMBER.as_bytes());
-        framed.push(b';');
-        framed.extend_from_slice(body);
-        framed.extend_from_slice(b"\x1b\\");
-        if let Fed::Complete(c) = h.decoder.feed(&framed) {
-            // A delta to a surface rendering away waits for it there;
-            // a command that names no surface may touch any.
-            if c.get("s").is_none() && c.action() != "q" {
-                h.host.home_all();
-            }
-            if !h.host.queue_if_away(&c) {
-                let effects = h.host.handle(&c);
-                run_effects(effects, fx);
-            }
-        }
-        trace::span("blitz.osc", t0, &[("n", Arg::U(len as u64))]);
-    })
+    let t0 = trace::now();
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| i.0.lock().take(body)))
+        .unwrap_or(true);
+    trace::span(
+        "blitz.inlet",
+        t0,
+        &[("n", Arg::U(len as u64)), ("taken", Arg::U(taken as u64))],
+    );
+    taken
 }
 
 /// # Safety

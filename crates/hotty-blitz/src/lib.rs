@@ -13,6 +13,7 @@ mod edit;
 pub mod fetch;
 pub mod ffi;
 pub mod fonts;
+mod inlet;
 pub mod input;
 mod loops;
 mod menu;
@@ -341,6 +342,9 @@ pub struct Host {
     /// Surfaces rendering on threads of their own (away.rs), out of
     /// `surfaces` until they are back.
     away: BTreeMap<String, away::Away>,
+    /// What the program sends, decoded, and the deltas for surfaces
+    /// rendering away (`inlet`).
+    pub(crate) inlet: inlet::Shared,
     /// Frames rendered away and back, for the next render to deliver.
     ready: Vec<(String, Option<Damage>)>,
     /// Each surface's own render contexts, for its renders away.
@@ -732,6 +736,7 @@ impl Host {
             css,
             surfaces: BTreeMap::new(),
             away: BTreeMap::new(),
+            inlet: inlet::Shared::new(MAX_COMMAND_BYTES),
             ready: Vec::new(),
             own_renderers: HashMap::new(),
             costs: HashMap::new(),
@@ -1248,6 +1253,7 @@ impl Host {
         // so do the `caps` that settings changed, and the menu.
         !self.lost.is_empty()
             || !self.owed.is_empty()
+            || !self.inlet.lock().held.is_empty()
             || !self.ready.is_empty()
             || self.away.values().any(|a| a.done())
             || self.menu.stale
@@ -1469,6 +1475,7 @@ impl Host {
     /// longer than the budget (away.rs) renders on a thread of its own, and
     /// a later call delivers its frame.
     pub fn render_dirty(&mut self, out: &mut dyn FnMut(&str, &Frame, &Damage)) {
+        self.drain_inlet();
         self.collect();
         let metrics = self.config.metrics;
         let mut ready = Vec::new();
@@ -1608,6 +1615,7 @@ impl Host {
                 focused,
                 self.store.clone(),
             );
+            self.inlet.lock().went(&name);
             self.away.insert(name, a);
         }
         for (name, damage, why) in ready {
@@ -1643,7 +1651,8 @@ impl Host {
         };
         let t0 = trace::now();
         let moved = a.moved;
-        let (mut back, queued) = a.wait();
+        let mut back = a.wait();
+        let queued = self.inlet.lock().back(name);
         if let Some(b) = back.as_mut() {
             b.surface.reclaim();
         }
@@ -1733,17 +1742,41 @@ impl Host {
         true
     }
 
+    /// A whole command from the program: a delta to a surface rendering
+    /// away waits for it there; a command that names no surface may touch
+    /// any.
+    pub(crate) fn command(&mut self, c: &Message) -> Vec<Effect> {
+        if c.get("s").is_none() && c.action() != "q" {
+            self.home_all();
+        }
+        if self.queue_if_away(c) {
+            return Vec::new();
+        }
+        self.handle(c)
+    }
+
+    /// The commands the inlet held, handled; what they owe the program
+    /// goes out with the frame's events.
+    fn drain_inlet(&mut self) {
+        loop {
+            let Some(c) = self.inlet.lock().held.pop_front() else {
+                break;
+            };
+            let fx = self.command(&c);
+            self.owed.extend(fx);
+        }
+    }
+
     /// A command for a surface rendering away: a delta waits for it, and
     /// anything else waits until it is back. False when it is not away.
     pub(crate) fn queue_if_away(&mut self, cmd: &Message) -> bool {
         let Some(name) = cmd.get("s") else {
             return false;
         };
-        let Some(a) = self.away.get_mut(name) else {
+        if !self.away.contains_key(name) {
             return false;
-        };
-        if cmd.action() == "delta" {
-            a.queued.push(cmd.clone());
+        }
+        if self.inlet.lock().queue(cmd) {
             return true;
         }
         let name = name.to_string();
@@ -4085,7 +4118,39 @@ mod away_tests {
         }))
         .unwrap();
         send(&mut h, &[("a", "delta"), ("s", "x")], &ops);
-        assert_eq!(h.away.get("x").map(|a| a.queued.len()), Some(1));
+        assert_eq!(h.inlet.lock().queued("x"), Some(1));
+        h.home_all();
+        assert_eq!(h.text_rows("x").concat().trim(), "b");
+    }
+
+    #[test]
+    fn a_delta_held_by_the_inlet_applies_at_the_next_render() {
+        let mut h = host();
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<body style='margin:0'><p id=p>a</p></body>",
+        );
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")],
+            b"",
+        );
+        sizes(&mut h);
+        assert!(!h.has_dirty());
+        let ops = rmp_serde::to_vec_named(&serde_json::json!({
+            "ops": [{"op": "text", "t": "p", "v": "b"}]
+        }))
+        .unwrap();
+        let control: hotty::Control = [("a", "delta"), ("s", "x")].into_iter().collect();
+        let seq = hotty::encode(&control, &ops);
+        let body = seq
+            .strip_prefix("\x1b]7279;")
+            .and_then(|s| s.strip_suffix("\x1b\\"))
+            .unwrap();
+        assert!(h.inlet.lock().take(body.as_bytes()));
+        assert!(h.has_dirty());
+        sizes(&mut h);
         h.home_all();
         assert_eq!(h.text_rows("x").concat().trim(), "b");
     }

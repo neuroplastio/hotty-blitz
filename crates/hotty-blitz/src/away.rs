@@ -49,8 +49,6 @@ pub(crate) fn parallel_style() -> bool {
 pub(crate) struct Away {
     rx: mpsc::Receiver<Sent<Back>>,
     done: Arc<AtomicBool>,
-    /// Deltas for it that came while it was away, in order.
-    pub queued: Vec<hotty::Message>,
     /// It had the keyboard when it went: keys wait for it.
     pub focused: bool,
     /// The latest pointer move over it while it was away.
@@ -180,7 +178,6 @@ impl Away {
         Away {
             rx,
             done,
-            queued: Vec::new(),
             focused,
             moved: None,
         }
@@ -192,8 +189,7 @@ impl Away {
     }
 
     /// Waits for it; `None` if its thread died without sending it back.
-    pub fn wait(self) -> (Option<Back>, Vec<hotty::Message>) {
-        let back = self.rx.recv().ok().map(Sent::into_inner);
-        (back, self.queued)
+    pub fn wait(self) -> Option<Back> {
+        self.rx.recv().ok().map(Sent::into_inner)
     }
 }
