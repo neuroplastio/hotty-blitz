@@ -17,7 +17,7 @@ use crate::net::Store;
 use crate::surface::{Damage, Renderers, Surface};
 use crate::{Metrics, trace};
 
-/// How long a surface's frame may take before its next renders go away:
+/// The away budget of a host made through the C ABI ([`crate::Config::away`]):
 /// `HOTTY_BLITZ_AWAY_MS`, 3 by default; `off` keeps every render on the
 /// caller's thread.
 pub(crate) fn budget() -> Option<Duration> {
@@ -31,8 +31,6 @@ pub(crate) fn budget() -> Option<Duration> {
     })
 }
 
-/// Whether a surface rendering away styles on Stylo's thread pool:
-/// `HOTTY_BLITZ_AWAY_STYLE=parallel`; sequential by default.
 /// Whether a surface away paints in two stages (rec.rs):
 /// `HOTTY_BLITZ_PIPE=off` turns it off.
 pub(crate) fn piped() -> bool {
@@ -40,6 +38,8 @@ pub(crate) fn piped() -> bool {
     *ON.get_or_init(|| std::env::var("HOTTY_BLITZ_PIPE").map_or(true, |v| v != "off"))
 }
 
+/// Whether a surface rendering away styles on Stylo's thread pool:
+/// `HOTTY_BLITZ_AWAY_STYLE=parallel`; sequential by default.
 pub(crate) fn parallel_style() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("HOTTY_BLITZ_AWAY_STYLE").is_ok_and(|v| v == "parallel"))

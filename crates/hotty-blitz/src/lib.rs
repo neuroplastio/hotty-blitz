@@ -130,6 +130,11 @@ pub struct Config {
     pub font_size: Option<f32>,
     /// Size limit of the in-band resource store.
     pub resource_quota: usize,
+    /// How long a surface's frame may take before its next renders go to a
+    /// thread of their own, so that the others keep their frame rate; `None`
+    /// renders every surface on the caller's thread, each frame delivered
+    /// by the [`Host::render_dirty`] that drew it.
+    pub away: Option<std::time::Duration>,
 }
 
 impl Default for Config {
@@ -140,6 +145,7 @@ impl Default for Config {
             font_family: String::new(),
             font_size: None,
             resource_quota: 64 << 20,
+            away: None,
         }
     }
 }
@@ -1497,7 +1503,7 @@ impl Host {
         self.sync_menu();
         let dark = self.config.theme.dark;
         let now = std::time::Instant::now();
-        let budget = away::budget();
+        let budget = self.config.away;
         // Under the C ABI, a panic in one surface's document costs that
         // surface, not the frames of the others after it (Host::recover).
         let mut lost = Vec::new();
@@ -3943,6 +3949,7 @@ mod away_tests {
                 cell_h: 20,
                 scale: 1.0,
             },
+            away: Some(Duration::from_millis(3)),
             ..Config::default()
         })
     }
@@ -4006,6 +4013,8 @@ mod away_tests {
             <div id=d style='width:40px;height:30px;background:#f80;border-radius:8px;\
             box-shadow:0 0 6px #0f0'></div></body>";
         let (mut a, mut b) = (host(), host());
+        // The reference: every frame drawn where it is asked for.
+        a.config.away = None;
         for h in [&mut a, &mut b] {
             send(h, &[("a", "doc"), ("s", "x")], doc);
             send(
@@ -4169,9 +4178,7 @@ mod transition_damage_tests {
         Message::new([("a", "delta"), ("s", "x")].into_iter().collect(), ops)
     }
 
-    /// Drawn here, where the test reads it, never away.
     fn render(h: &mut Host) {
-        h.costs.clear();
         h.render_dirty(&mut |_, _, _| {});
     }
 

@@ -228,6 +228,7 @@ unsafe fn config(c: &HottyConfig) -> Config {
         },
         font_family: font,
         font_size: (c.font_size > 0.0).then_some(c.font_size),
+        away: crate::away::budget(),
         ..Config::default()
     }
 }
@@ -1656,6 +1657,14 @@ pub unsafe extern "C" fn hotty_host_pick(
 mod tests {
     use super::*;
 
+    /// A host as `hotty_host_new` makes one, rendering every surface on
+    /// the test's thread, so that a render delivers what it drew.
+    fn host_new() -> *mut HottyHost {
+        let h = unsafe { hotty_host_new(&c_config(0.0)) };
+        unsafe { &mut (*h).host }.config.away = None;
+        h
+    }
+
     fn c_config(font_size: f32) -> HottyConfig {
         HottyConfig {
             cell_w: 16,
@@ -1706,7 +1715,7 @@ mod tests {
 
     /// A host with surfaces `a` and `b`, placed and drawn.
     fn two_surfaces() -> *mut HottyHost {
-        let h = unsafe { hotty_host_new(&c_config(0.0)) };
+        let h = host_new();
         let host = unsafe { &mut (*h).host };
         for s in ["a", "b"] {
             let cmd = |pairs: &[(&str, &str)], payload: &str| {
@@ -1767,7 +1776,7 @@ mod tests {
     #[test]
     fn a_secondary_press_and_a_long_press_through_the_c_abi() {
         // Cells 16×34 device pixels, 2 per CSS pixel: #i is 10×2 cells.
-        let h = unsafe { hotty_host_new(&c_config(0.0)) };
+        let h = host_new();
         let cmd = |pairs: &[(&str, &str)], payload: &str| {
             hotty::Message::new(pairs.iter().copied().collect(), payload.as_bytes().to_vec())
         };
@@ -1874,7 +1883,7 @@ mod tests {
     #[test]
     fn a_finger_in_an_area_is_the_mouse_through_the_c_abi() {
         // Cells 16×34 device pixels, 2 device pixels per CSS pixel.
-        let h = unsafe { hotty_host_new(&c_config(0.0)) };
+        let h = host_new();
         let body = rmp_serde::to_vec_named(&serde_json::json!({
             "areas": [{"c": 1, "r": 0, "w": 10, "h": 1, "drag": "x"}]
         }))
@@ -1939,7 +1948,7 @@ mod tests {
 
     /// A host with surfaces `names`, placed and drawn.
     fn surfaces(names: &[&str]) -> *mut HottyHost {
-        let h = unsafe { hotty_host_new(&c_config(0.0)) };
+        let h = host_new();
         for s in names {
             add(h, s);
         }
