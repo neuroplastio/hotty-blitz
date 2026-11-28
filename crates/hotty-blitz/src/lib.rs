@@ -16,10 +16,10 @@ pub mod fonts;
 pub mod input;
 mod loops;
 mod menu;
-mod rec;
 pub mod net;
 pub mod paint;
 pub mod policy;
+mod rec;
 mod scroll;
 pub mod style;
 mod surface;
@@ -494,7 +494,8 @@ fn deliver(
             Damage::Rects(rs) => rs.iter().map(|r| r.w as u64 * r.h as u64).sum(),
         };
         let handle = log.handle.as_micros() as u64;
-        let total = handle + (tm.resolve_us + tm.diff_us + tm.paint_us) as u64 + deliver.as_micros() as u64;
+        let total =
+            handle + (tm.resolve_us + tm.diff_us + tm.paint_us) as u64 + deliver.as_micros() as u64;
         let _ = writeln!(
             log.file,
             "{name}\t{}\t{handle}\t{}\t{}\t{}\t{}\t{total}\t{px}",
@@ -1473,7 +1474,10 @@ impl Host {
             // went: the frame is of the old placement, and a new one is
             // drawn whole. Delivered, the embedder would take its size for
             // the surface's.
-            let size = (s.cols as u32 * metrics.cell_w, s.rows as u32 * metrics.cell_h);
+            let size = (
+                s.cols as u32 * metrics.cell_w,
+                s.rows as u32 * metrics.cell_h,
+            );
             if !s.placed || (s.frame.width, s.frame.height) != size {
                 if s.placed {
                     s.redeliver = true;
@@ -1523,9 +1527,15 @@ impl Host {
                 // A surface owed a whole frame, as a new placement is, draws
                 // here: the embedder places it from this render's frame, and
                 // one that came back later would find no placement.
-                let size = (s.cols as u32 * metrics.cell_w, s.rows as u32 * metrics.cell_h);
+                let size = (
+                    s.cols as u32 * metrics.cell_w,
+                    s.rows as u32 * metrics.cell_h,
+                );
                 let owed = s.redeliver || (s.frame.width, s.frame.height) != size;
-                if !owed && s.dirty && budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b)) {
+                if !owed
+                    && s.dirty
+                    && budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b))
+                {
                     send.push((name.clone(), moving));
                     return;
                 }
@@ -1578,7 +1588,10 @@ impl Host {
             }
             let focused = s.has_focus();
             let renderers = self.own_renderers.remove(&name).unwrap_or_default();
-            let worker = self.workers.entry(name.clone()).or_insert_with(away::Worker::new);
+            let worker = self
+                .workers
+                .entry(name.clone())
+                .or_insert_with(away::Worker::new);
             let a = away::Away::send(
                 worker,
                 s,
@@ -1699,7 +1712,14 @@ impl Host {
 
     /// A pointer move over a surface rendering away: it waits there, the
     /// latest one only. False when it is not away.
-    pub(crate) fn move_if_away(&mut self, name: &str, x: f32, y: f32, mods: Mods, count: u32) -> bool {
+    pub(crate) fn move_if_away(
+        &mut self,
+        name: &str,
+        x: f32,
+        y: f32,
+        mods: Mods,
+        count: u32,
+    ) -> bool {
         let Some(a) = self.away.get_mut(name) else {
             return false;
         };
@@ -3944,8 +3964,16 @@ mod away_tests {
     #[test]
     fn a_frame_rendered_away_before_a_new_placement_is_not_delivered() {
         let mut h = host();
-        send(&mut h, &[("a", "doc"), ("s", "x")], b"<body style='margin:0;background:#123'><p id=p>a</p></body>");
-        send(&mut h, &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")], b"");
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<body style='margin:0;background:#123'><p id=p>a</p></body>",
+        );
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")],
+            b"",
+        );
         assert_eq!(sizes(&mut h), vec![("x".to_string(), 100, 100)]);
         // Slow, and changed: its next render goes away, and paints.
         h.costs.insert("x".into(), Duration::from_secs(1));
@@ -3957,7 +3985,11 @@ mod away_tests {
         assert_eq!(sizes(&mut h), vec![]);
         assert!(h.away.contains_key("x"));
         // Placed wider while away: the place waits for it.
-        send(&mut h, &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "5")], b"");
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "5")],
+            b"",
+        );
         assert!(!h.away.contains_key("x"));
         // As hottyterm does for a placement it can't show from its image.
         h.redeliver("x");
@@ -3976,7 +4008,11 @@ mod away_tests {
         let (mut a, mut b) = (host(), host());
         for h in [&mut a, &mut b] {
             send(h, &[("a", "doc"), ("s", "x")], doc);
-            send(h, &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "5")], b"");
+            send(
+                h,
+                &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "5")],
+                b"",
+            );
             sizes(h);
         }
         // Slow: it renders away, piped.
@@ -4020,8 +4056,16 @@ mod away_tests {
     #[test]
     fn a_delta_waits_for_a_surface_away_and_applies_when_it_is_back() {
         let mut h = host();
-        send(&mut h, &[("a", "doc"), ("s", "x")], b"<body style='margin:0'><p id=p>a</p></body>");
-        send(&mut h, &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")], b"");
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<body style='margin:0'><p id=p>a</p></body>",
+        );
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")],
+            b"",
+        );
         sizes(&mut h);
         h.costs.insert("x".into(), Duration::from_secs(1));
         h.surfaces.get_mut("x").unwrap().set_dirty();
@@ -4086,7 +4130,11 @@ mod transition_damage_tests {
             if big { "1.25" } else { "1.00" },
             60.0 + 120.0 * r.next(),
         );
-        let class = format!("card look{}{}", (r.next() * 4.0) as u32 % 4, if big { " big" } else { "" });
+        let class = format!(
+            "card look{}{}",
+            (r.next() * 4.0) as u32 % 4,
+            if big { " big" } else { "" }
+        );
         (style, class)
     }
 
@@ -4114,7 +4162,10 @@ mod transition_damage_tests {
     }
 
     fn delta(id: &str, k: &str, v: &str) -> Message {
-        let ops = rmp_serde::to_vec_named(&serde_json::json!({"ops": [{"op": "attr", "t": id, "k": k, "v": v}]})).unwrap();
+        let ops = rmp_serde::to_vec_named(
+            &serde_json::json!({"ops": [{"op": "attr", "t": id, "k": k, "v": v}]}),
+        )
+        .unwrap();
         Message::new([("a", "delta"), ("s", "x")].into_iter().collect(), ops)
     }
 
@@ -4142,10 +4193,15 @@ mod transition_damage_tests {
         let mut html = String::from(DOC);
         for i in 0..CARDS {
             let (style, class) = card(&mut r);
-            html.push_str(&format!("<div id=c{i} class='{class}' style='{style}'>card {i}</div>"));
+            html.push_str(&format!(
+                "<div id=c{i} class='{class}' style='{style}'>card {i}</div>"
+            ));
         }
         h.handle(&cmd(&[("a", "doc"), ("s", "x")], &html));
-        h.handle(&cmd(&[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")], ""));
+        h.handle(&cmd(
+            &[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")],
+            "",
+        ));
         // Ahead of the real clock, so that only this test moves time.
         let mut t = Instant::now() + Duration::from_secs(1000);
         h.animate(t);
@@ -4167,7 +4223,13 @@ mod transition_damage_tests {
                 render(&mut h);
             }
             let f = h.frame("x").unwrap();
-            let partial = Frame { width: f.width, height: f.height, rgba: f.rgba.clone(), generation: 0, timings: f.timings };
+            let partial = Frame {
+                width: f.width,
+                height: f.height,
+                rgba: f.rgba.clone(),
+                generation: 0,
+                timings: f.timings,
+            };
             h.repaint();
             render(&mut h);
             let n = off(&partial, h.frame("x").unwrap());
@@ -4175,6 +4237,10 @@ mod transition_damage_tests {
                 worst = (n, format!("shuffle {shuffle}"));
             }
         }
-        assert_eq!(worst.0, 0, "{}: {} channels differ from a full repaint", worst.1, worst.0);
+        assert_eq!(
+            worst.0, 0,
+            "{}: {} channels differ from a full repaint",
+            worst.1, worst.0
+        );
     }
 }

@@ -579,7 +579,9 @@ pub unsafe extern "C" fn hotty_host_unplaced(
         return;
     };
     let fx = unsafe { fx.as_ref() };
-    guard_at(h, (), Home::Named(surface), |h| run_effects(h.host.unplaced(surface), fx))
+    guard_at(h, (), Home::Named(surface), |h| {
+        run_effects(h.host.unplaced(surface), fx)
+    })
 }
 
 unsafe fn name<'a>(s: *const c_char) -> Option<&'a str> {
@@ -1067,7 +1069,9 @@ pub unsafe extern "C" fn hotty_host_blur(
         return;
     };
     let fx = unsafe { fx.as_ref() };
-    guard_at(h, (), Home::Named(surface), |h| run_effects(h.host.blur(surface), fx))
+    guard_at(h, (), Home::Named(surface), |h| {
+        run_effects(h.host.blur(surface), fx)
+    })
 }
 
 /// The surface holding the keyboard, or null. Valid until the next call.
@@ -1124,7 +1128,10 @@ pub unsafe extern "C" fn hotty_host_hyperlink(
     guard_at(h, std::ptr::null(), Home::None, |h| {
         // Away (away.rs): the link it had.
         if h.host.is_away(surface) {
-            return h.hyperlink.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+            return h
+                .hyperlink
+                .as_ref()
+                .map_or(std::ptr::null(), |c| c.as_ptr());
         }
         h.hyperlink = h.host.hyperlink(surface).and_then(|u| CString::new(u).ok());
         h.hyperlink
@@ -1198,15 +1205,17 @@ pub unsafe extern "C" fn hotty_host_copy_key(
     else {
         return 0;
     };
-    guard_at(h, 0, Home::Focused, |h| match h.host.copy_key(physical, other) {
-        CopyKey::None => 0,
-        CopyKey::Other => 2,
-        CopyKey::Copy(t) => {
-            h.selected = CString::new(t.replace('\0', "")).ok();
-            if let (Some(out), Some(c)) = (unsafe { text.as_mut() }, h.selected.as_ref()) {
-                *out = c.as_ptr();
+    guard_at(h, 0, Home::Focused, |h| {
+        match h.host.copy_key(physical, other) {
+            CopyKey::None => 0,
+            CopyKey::Other => 2,
+            CopyKey::Copy(t) => {
+                h.selected = CString::new(t.replace('\0', "")).ok();
+                if let (Some(out), Some(c)) = (unsafe { text.as_mut() }, h.selected.as_ref()) {
+                    *out = c.as_ptr();
+                }
+                1
             }
-            1
         }
     })
 }
@@ -1383,7 +1392,9 @@ pub unsafe extern "C" fn hotty_host_set_seen(
     let Some(surface) = (unsafe { name(surface) }) else {
         return;
     };
-    guard_at(h, (), Home::Named(surface), |h| h.host.set_seen(surface, seen))
+    guard_at(h, (), Home::Named(surface), |h| {
+        h.host.set_seen(surface, seen)
+    })
 }
 
 /// Whether the surface takes the pointer at device pixel (`x`, `y`) of the

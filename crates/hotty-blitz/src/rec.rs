@@ -9,8 +9,8 @@
 use crate::Rect;
 use crate::surface::Renderers;
 use anyrender::{
-    BoxShadowKind, Filter, Glyph, ImageRenderer, MaskMode, NonUniformRoundedRect,
-    NormalizedCoord, Paint, PaintRef, PaintScene, RenderContext,
+    BoxShadowKind, Filter, Glyph, ImageRenderer, MaskMode, NonUniformRoundedRect, NormalizedCoord,
+    Paint, PaintRef, PaintScene, RenderContext,
 };
 use kurbo::{Affine, BezPath, Shape, Stroke, Vec2};
 use peniko::{BlendMode, Color, Fill, FontData, Style, StyleRef};
@@ -229,7 +229,9 @@ impl Recording {
                     std_dev,
                     color,
                     kind,
-                } => s.draw_box_shadow(*transform, shape, *offset, *spread, *std_dev, *color, *kind),
+                } => {
+                    s.draw_box_shadow(*transform, shape, *offset, *spread, *std_dev, *color, *kind)
+                }
             }
         }
     }
@@ -271,7 +273,13 @@ impl PaintScene for Recording {
         });
     }
 
-    fn push_mask_layer(&mut self, fill: Fill, mode: MaskMode, transform: Affine, clip: &impl Shape) {
+    fn push_mask_layer(
+        &mut self,
+        fill: Fill,
+        mode: MaskMode,
+        transform: Affine,
+        clip: &impl Shape,
+    ) {
         self.cmds.push(Cmd::Mask {
             fill,
             mode,
@@ -455,10 +463,9 @@ impl Pipe {
                     }
                     if crate::trace::on() {
                         let px: u64 = job.tiles.iter().map(|t| t.r.w as u64 * t.r.h as u64).sum();
-                        let (w, h) = job
-                            .tiles
-                            .iter()
-                            .fold((0, 0), |(w, h), t| (w.max(t.r.x + t.r.w), h.max(t.r.y + t.r.h)));
+                        let (w, h) = job.tiles.iter().fold((0, 0), |(w, h), t| {
+                            (w.max(t.r.x + t.r.w), h.max(t.r.y + t.r.h))
+                        });
                         crate::trace::span(
                             "blitz.paint",
                             t0,

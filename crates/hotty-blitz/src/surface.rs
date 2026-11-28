@@ -1777,12 +1777,25 @@ impl Surface {
         for r in &rects {
             let bucket = (r.w.div_ceil(64) * 64, r.h.div_ceil(64) * 64);
             let mut tile = pipe.tile(*r, bucket);
-            tile.single = draw_rect(doc, &bars, &mut tile.scene, &mut pipe.ink, *r, bucket, scale, (w, h));
+            tile.single = draw_rect(
+                doc,
+                &bars,
+                &mut tile.scene,
+                &mut pipe.ink,
+                *r,
+                bucket,
+                scale,
+                (w, h),
+            );
             filtered |= tile.single;
             tiles.push(tile);
         }
         self.last_filtered = filtered;
-        trace::span("blitz.record", s0, &[("rects", trace::Arg::U(rects.len() as u64))]);
+        trace::span(
+            "blitz.record",
+            s0,
+            &[("rects", trace::Arg::U(rects.len() as u64))],
+        );
         // The last frame, rastered meanwhile, is taken now: the raster
         // thread waits only for its copy.
         self.pipe = Some(pipe);
@@ -2284,7 +2297,16 @@ impl Surface {
             let mut filtered = false;
             renderer.render(
                 |scene| {
-                    filtered = draw_rect(doc, &bars, scene, ink, r, (r_render.w, r_render.h), scale, (w, h));
+                    filtered = draw_rect(
+                        doc,
+                        &bars,
+                        scene,
+                        ink,
+                        r,
+                        (r_render.w, r_render.h),
+                        scale,
+                        (w, h),
+                    );
                     #[cfg(test)]
                     assert!(fault != Some(Fault::Paint), "a fault while painting");
                     scened = trace::now();
