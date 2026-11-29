@@ -1,0 +1,154 @@
+From 17a9c28f00e5a12008a612f0f0af6cacd5b8bf1b Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 29 Nov 2026 21:23:52 +0100
+Subject: [PATCH] blitz-traits, blitz-dom: a viewport carries the device's
+ pointers
+
+Viewport gains primary_pointer and any_pointer (PointerCaps: coarse,
+fine, hover), a mouse's by default. make_media_data gives them to
+Stylo for the pointer, hover, any-pointer and any-hover media features;
+a change is a device change (DeviceChanges::POINTER), and a
+sub-document follows its parent's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ packages/blitz-dom/src/resolve.rs      |  2 ++
+ packages/blitz-dom/src/stylo/device.rs | 18 ++++++++--
+ packages/blitz-traits/src/shell.rs     | 47 ++++++++++++++++++++++++++
+ 3 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index ad5afd6b2..ae056912a 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -229,6 +229,8 @@ impl BaseDocument {
+                 sub_viewport.zoom = self.viewport.zoom;
+                 sub_viewport.color_scheme = self.viewport.color_scheme;
+                 sub_viewport.reduced_motion = self.viewport.reduced_motion;
++                sub_viewport.primary_pointer = self.viewport.primary_pointer;
++                sub_viewport.any_pointer = self.viewport.any_pointer;
+ 
+                 let viewport_scale = self.viewport.scale();
+                 sub_viewport.window_size = (
+diff --git a/packages/blitz-dom/src/stylo/device.rs b/packages/blitz-dom/src/stylo/device.rs
+index 8bd150a2d..af6ac8f1f 100644
+--- a/packages/blitz-dom/src/stylo/device.rs
++++ b/packages/blitz-dom/src/stylo/device.rs
+@@ -42,6 +42,8 @@ bitflags! {
+         const MEDIA_TYPE = 0b0000_1000;
+         /// The `prefers-reduced-motion` setting changed.
+         const REDUCED_MOTION = 0b0001_0000;
++        /// The device's pointers changed (`pointer`, `hover`, `any-*`).
++        const POINTER = 0b0010_0000;
+     }
+ }
+ 
+@@ -62,6 +64,9 @@ impl DeviceChanges {
+         if old.reduced_motion != new.reduced_motion {
+             changes |= Self::REDUCED_MOTION;
+         }
++        if old.primary_pointer != new.primary_pointer || old.any_pointer != new.any_pointer {
++            changes |= Self::POINTER;
++        }
+         changes
+     }
+ }
+@@ -96,7 +101,16 @@ pub(crate) fn make_media_data(viewport: &Viewport, media_type: MediaType) -> Med
+             ColorScheme::Dark => PrefersColorScheme::Dark,
+         },
+         prefers_reduced_motion: viewport.reduced_motion,
+-        primary_pointer_capabilities: PointerCapabilities::default(),
+-        all_pointer_capabilities: PointerCapabilities::default(),
++        primary_pointer_capabilities: pointer_capabilities(viewport.primary_pointer),
++        all_pointer_capabilities: pointer_capabilities(viewport.any_pointer),
+     }
+ }
++
++/// Stylo's [`PointerCapabilities`] for a pointer's.
++fn pointer_capabilities(p: blitz_traits::shell::PointerCaps) -> PointerCapabilities {
++    let mut caps = PointerCapabilities::empty();
++    caps.set(PointerCapabilities::COARSE, p.coarse);
++    caps.set(PointerCapabilities::FINE, p.fine);
++    caps.set(PointerCapabilities::HOVER, p.hover);
++    caps
++}
+diff --git a/packages/blitz-traits/src/shell.rs b/packages/blitz-traits/src/shell.rs
+index 00526f32a..bda5fa455 100644
+--- a/packages/blitz-traits/src/shell.rs
++++ b/packages/blitz-traits/src/shell.rs
+@@ -80,11 +80,54 @@ pub enum ColorScheme {
+     Dark,
+ }
+ 
++/// What a pointing device can do, as the `pointer` and `hover` media
++/// features (and `any-pointer` and `any-hover`) see it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct PointerCaps {
++    /// Of limited accuracy, such as a finger on a touchscreen.
++    pub coarse: bool,
++    /// Accurate, such as a mouse.
++    pub fine: bool,
++    /// It can hover over elements.
++    pub hover: bool,
++}
++
++impl PointerCaps {
++    /// A mouse's: fine, and it hovers.
++    pub const MOUSE: Self = Self {
++        coarse: false,
++        fine: true,
++        hover: true,
++    };
++    /// A touchscreen's: coarse, and it does not hover.
++    pub const TOUCH: Self = Self {
++        coarse: true,
++        fine: false,
++        hover: false,
++    };
++    /// No pointer at all.
++    pub const NONE: Self = Self {
++        coarse: false,
++        fine: false,
++        hover: false,
++    };
++}
++
++impl Default for PointerCaps {
++    fn default() -> Self {
++        Self::MOUSE
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct Viewport {
+     pub color_scheme: ColorScheme,
+     /// The user asked for less motion (`prefers-reduced-motion: reduce`).
+     pub reduced_motion: bool,
++    /// The primary pointer (`pointer`, `hover`), and every pointer of the
++    /// device together (`any-pointer`, `any-hover`): a mouse's by default.
++    pub primary_pointer: PointerCaps,
++    pub any_pointer: PointerCaps,
+     pub window_size: (u32, u32),
+     pub hidpi_scale: f32,
+     pub zoom: f32,
+@@ -98,6 +141,8 @@ impl Default for Viewport {
+             zoom: 1.0,
+             color_scheme: ColorScheme::Light,
+             reduced_motion: false,
++            primary_pointer: PointerCaps::MOUSE,
++            any_pointer: PointerCaps::MOUSE,
+         }
+     }
+ }
+@@ -115,6 +160,8 @@ impl Viewport {
+             zoom: 1.0,
+             color_scheme,
+             reduced_motion: false,
++            primary_pointer: PointerCaps::MOUSE,
++            any_pointer: PointerCaps::MOUSE,
+         }
+     }
+ 
+-- 
+2.56.1
+
