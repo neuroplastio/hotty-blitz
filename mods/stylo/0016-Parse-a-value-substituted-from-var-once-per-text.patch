@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 29 Nov 2026 11:59:16 +0100
+Subject: [PATCH] Parse a value substituted from var() once per text
+
+A property whose value references custom properties is parsed again, at
+computed-value time, for every element that uses it, after its
+references are substituted. Elements whose references come to the same
+text, as every element sharing a theme's variables does, parse the same
+text each time: for a shorthand such as `background`, its whole
+expansion.
+
+Keep what each substituted text parsed to, per thread, and parse a text
+once. Parsing depends only on the text, the property, the base URL and
+the quirks mode, which an entry is checked against. A value attr() made
+is never kept. Past 256 texts a thread starts again, so a program that
+animates a variable through many values keeps only its last.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ style/properties/mod.rs | 131 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 126 insertions(+), 5 deletions(-)
+
+diff --git a/style/properties/mod.rs b/style/properties/mod.rs
+index 9bb53f65f..384087e48 100644
+--- a/style/properties/mod.rs
++++ b/style/properties/mod.rs
+@@ -23,6 +23,7 @@ pub mod generated {
+ 
+ use crate::FxHashMap;
+ use crate::applicable_declarations::RevertKind;
++use crate::context::QuirksMode;
+ use crate::custom_properties::{self, ComputedSubstitutionFunctions};
+ use crate::derives::*;
+ use crate::dom::AttributeTracker;
+@@ -30,7 +31,7 @@ use crate::dom::AttributeTracker;
+ use crate::gecko_bindings::structs::{CSSPropertyId, NonCustomCSSPropertyId, RefPtr};
+ use crate::logical_geometry::WritingMode;
+ use crate::parser::ParserContext;
+-use crate::stylesheets::{CssRuleType, CssRuleTypes, Origin};
++use crate::stylesheets::{CssRuleType, CssRuleTypes, Origin, UrlExtraData};
+ use crate::stylist::Stylist;
+ use crate::substitution::{self, SubstitutionFunctionKind, SubstitutionResult};
+ use crate::typed_om::{ToTyped, TypedValue};
+@@ -1619,6 +1620,69 @@ impl ToTyped for UnparsedValue {
+ pub type ShorthandsWithPropertyReferencesCache =
+     FxHashMap<(ShorthandId, LonghandId), PropertyDeclaration>;
+ 
++/// What a property's value with `var()` (or `env()`) parsed to once its
++/// references were substituted, by the substituted text: elements whose
++/// references come to the same text, as every element sharing a theme's
++/// variables does, parse it once. Parsing depends only on the text, the
++/// property, the base URL and the quirks mode, which an entry is checked
++/// against. A value that `attr()` made is never kept: what it may contain
++/// depends on where it came from.
++struct Substituted {
++    property: NonCustomPropertyId,
++    url_data: UrlExtraData,
++    quirks_mode: QuirksMode,
++    declarations: Box<[PropertyDeclaration]>,
++}
++
++/// The most texts one thread keeps parsed. Past it the cache starts again:
++/// a program animating a variable through many values keeps only its last.
++const SUBSTITUTED_MAX: usize = 256;
++
++thread_local! {
++    static SUBSTITUTED: std::cell::RefCell<FxHashMap<Box<str>, Substituted>> =
++        std::cell::RefCell::new(FxHashMap::default());
++}
++
++/// The declarations `css` parsed to for `property`, if this thread parsed
++/// it before with the same base URL and quirks mode.
++fn substituted(
++    css: &str,
++    property: NonCustomPropertyId,
++    url_data: &UrlExtraData,
++    quirks_mode: QuirksMode,
++) -> Option<Box<[PropertyDeclaration]>> {
++    SUBSTITUTED.with(|cache| {
++        let cache = cache.borrow();
++        let s = cache.get(css)?;
++        (s.property == property && s.url_data == *url_data && s.quirks_mode == quirks_mode)
++            .then(|| s.declarations.clone())
++    })
++}
++
++fn keep_substituted(
++    css: &str,
++    property: NonCustomPropertyId,
++    url_data: &UrlExtraData,
++    quirks_mode: QuirksMode,
++    declarations: &[PropertyDeclaration],
++) {
++    SUBSTITUTED.with(|cache| {
++        let mut cache = cache.borrow_mut();
++        if cache.len() >= SUBSTITUTED_MAX && !cache.contains_key(css) {
++            cache.clear();
++        }
++        cache.insert(
++            css.into(),
++            Substituted {
++                property,
++                url_data: url_data.clone(),
++                quirks_mode,
++                declarations: declarations.into(),
++            },
++        );
++    })
++}
++
+ impl UnparsedValue {
+     fn substitute_variables<'cache>(
+         &self,
+@@ -1657,10 +1721,11 @@ impl UnparsedValue {
+             }
+         }
+ 
+-        let property_id = PropertyIdRef::from(match self.from_shorthand {
++        let non_custom = match self.from_shorthand {
+             Some(shorthand_id) => NonCustomPropertyId::from(shorthand_id),
+             None => NonCustomPropertyId::from(longhand_id),
+-        });
++        };
++        let property_id = PropertyIdRef::from(non_custom);
+ 
+         let SubstitutionResult { css, attr_taint } = match substitution::substitute(
+             &self.variable_value,
+@@ -1674,6 +1739,21 @@ impl UnparsedValue {
+             Err(..) => return invalid_at_computed_value_time(),
+         };
+ 
++        let url_data = &self.variable_value.url_data;
++        let quirks_mode = computed_context.quirks_mode;
++        let cacheable = attr_taint.is_empty();
++        if cacheable {
++            if let Some(decls) = substituted(&css, non_custom, url_data, quirks_mode) {
++                return self.substituted_declaration(
++                    longhand_id,
++                    decls.into_vec(),
++                    computed_context,
++                    shorthand_cache,
++                    invalid_at_computed_value_time,
++                );
++            }
++        }
++
+         // As of this writing, only the base URL is used for property
+         // values.
+         //
+@@ -1708,7 +1788,18 @@ impl UnparsedValue {
+             None => {
+                 return match input.parse_entirely(|input| longhand_id.parse_value(&context, input))
+                 {
+-                    Ok(decl) => Cow::Owned(decl),
++                    Ok(decl) => {
++                        if cacheable {
++                            keep_substituted(
++                                &css,
++                                non_custom,
++                                url_data,
++                                quirks_mode,
++                                std::slice::from_ref(&decl),
++                            );
++                        }
++                        Cow::Owned(decl)
++                    },
+                     Err(..) => invalid_at_computed_value_time(),
+                 };
+             },
+@@ -1724,7 +1815,37 @@ impl UnparsedValue {
+             return invalid_at_computed_value_time();
+         }
+ 
+-        for declaration in decls.declarations.drain(..) {
++        let decls: Vec<PropertyDeclaration> = decls.declarations.drain(..).collect();
++        if cacheable {
++            keep_substituted(&css, non_custom, url_data, quirks_mode, &decls);
++        }
++        self.substituted_declaration(
++            longhand_id,
++            decls,
++            computed_context,
++            shorthand_cache,
++            invalid_at_computed_value_time,
++        )
++    }
++
++    /// `longhand_id`'s declaration among `decls`, what the substituted
++    /// value parsed to. A shorthand's go in `shorthand_cache`, for its other
++    /// longhands.
++    fn substituted_declaration<'cache>(
++        &self,
++        longhand_id: LonghandId,
++        mut decls: Vec<PropertyDeclaration>,
++        computed_context: &computed::Context,
++        shorthand_cache: &'cache mut ShorthandsWithPropertyReferencesCache,
++        invalid_at_computed_value_time: impl Fn() -> Cow<'cache, PropertyDeclaration>,
++    ) -> Cow<'cache, PropertyDeclaration> {
++        let Some(shorthand) = self.from_shorthand else {
++            return match decls.pop() {
++                Some(decl) => Cow::Owned(decl),
++                None => invalid_at_computed_value_time(),
++            };
++        };
++        for declaration in decls {
+             let longhand = declaration.id().as_longhand().unwrap();
+             if longhand.is_logical() {
+                 let writing_mode = computed_context.builder.writing_mode;
+-- 
+2.56.0
+
