@@ -72,6 +72,23 @@ impl Inlet {
         delta
     }
 
+    /// The deltas held before any other command: what a render may apply.
+    /// A command for the host itself waits for the thread that fed it,
+    /// which places at its cursor (SPEC §5.2) and hands it over at once.
+    pub fn deltas(&mut self) -> Vec<Message> {
+        let n = self
+            .held
+            .iter()
+            .take_while(|c| c.action() == "delta")
+            .count();
+        self.held.drain(..n).collect()
+    }
+
+    /// Whether a render has held deltas to apply.
+    pub fn has_deltas(&self) -> bool {
+        self.held.front().is_some_and(|c| c.action() == "delta")
+    }
+
     /// Queues `cmd` if it is a delta for a surface rendering away.
     pub fn queue(&mut self, cmd: &Message) -> bool {
         if cmd.action() != "delta" {

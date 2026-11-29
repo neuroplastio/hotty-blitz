@@ -1253,7 +1253,7 @@ impl Host {
         // so do the `caps` that settings changed, and the menu.
         !self.lost.is_empty()
             || !self.owed.is_empty()
-            || !self.inlet.lock().held.is_empty()
+            || self.inlet.lock().has_deltas()
             || !self.ready.is_empty()
             || self.away.values().any(|a| a.done())
             || self.menu.stale
@@ -1753,10 +1753,14 @@ impl Host {
         self.handle(c)
     }
 
-    /// The commands the inlet held, handled; what they owe the program
-    /// goes out with the frame's events.
+    /// The deltas the inlet held, applied; what they owe the program goes
+    /// out with the frame's events. A command held after them waits for
+    /// the embedder's stream thread (`hotty_host_osc`): a `place` handled
+    /// here would be placed where the cursor is when the frame is drawn,
+    /// not where the command came, and a `hide` would never reach the
+    /// terminal's images.
     fn drain_inlet(&mut self) {
-        let held: Vec<Message> = self.inlet.lock().held.drain(..).collect();
+        let held = self.inlet.lock().deltas();
         let fx = self.commands(held);
         self.owed.extend(fx);
     }
@@ -4315,6 +4319,69 @@ mod away_tests {
         sizes(&mut h);
         h.home_all();
         assert_eq!(h.text_rows("x").concat().trim(), "b");
+    }
+
+    /// The OSC body of a command, as the inlet is fed it.
+    fn body(pairs: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+        let control: hotty::Control = pairs.iter().copied().collect();
+        let seq = hotty::encode(&control, payload);
+        seq.strip_prefix("\x1b]7279;")
+            .and_then(|s| s.strip_suffix("\x1b\\"))
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_hide_held_by_the_inlet_waits_for_the_stream_thread() {
+        let mut h = host();
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<body style='margin:0'><p id=p>a</p></body>",
+        );
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")],
+            b"",
+        );
+        sizes(&mut h);
+        h.take_events();
+        let ops = rmp_serde::to_vec_named(&serde_json::json!({
+            "ops": [{"op": "text", "t": "p", "v": "b"}]
+        }))
+        .unwrap();
+        assert!(
+            h.inlet
+                .lock()
+                .take(&body(&[("a", "delta"), ("s", "x")], &ops))
+        );
+        // Held, for the thread that fed it: it hands it over at once.
+        assert!(
+            !h.inlet
+                .lock()
+                .take(&body(&[("a", "hide"), ("s", "x")], b""))
+        );
+        // A render meanwhile applies the delta before it, and leaves it:
+        // its effect is the terminal's, not the frame's events'.
+        sizes(&mut h);
+        h.home_all();
+        assert_eq!(h.text_rows("x").concat().trim(), "b");
+        assert!(
+            !h.take_events()
+                .iter()
+                .any(|e| matches!(e, Effect::Hide { .. })),
+            "the hide went out with the events"
+        );
+        assert!(!h.inlet.lock().has_deltas());
+        // As `hotty_host_osc` with no body: the hide, with its effect.
+        let held: Vec<Message> = h.inlet.lock().held.drain(..).collect();
+        let fx = h.commands(held);
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::Hide { surface } if surface == "x")),
+            "{fx:?}"
+        );
     }
 }
 
