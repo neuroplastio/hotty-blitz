@@ -1826,15 +1826,20 @@ impl Host {
     fn apply_vars(&mut self, name: &str, ops: Vec<hotty::Op>) {
         let t0 = trace::now();
         let n = ops.len();
-        let mut last = HashMap::with_capacity(n);
-        for (i, o) in ops.iter().enumerate() {
-            last.insert((o.target.as_str(), o.key.as_str()), i);
+        let mut kept = vec![false; n];
+        {
+            let mut last = HashMap::with_capacity(n);
+            for (i, o) in ops.iter().enumerate() {
+                if let Some(was) = last.insert((o.target.as_str(), o.key.as_str()), i) {
+                    kept[was] = false;
+                }
+                kept[i] = true;
+            }
         }
         let keep: Vec<hotty::Op> = ops
-            .iter()
-            .enumerate()
-            .filter(|(i, o)| last[&(o.target.as_str(), o.key.as_str())] == *i)
-            .map(|(_, o)| o.clone())
+            .into_iter()
+            .zip(kept)
+            .filter_map(|(o, k)| k.then_some(o))
             .collect();
         if let Some(s) = self.surfaces.get_mut(name) {
             let _ = s.apply(&keep, &self.config.metrics);
