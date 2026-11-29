@@ -41,7 +41,7 @@ tracking modes to `hotty_host_set_scroll_modes` for scroll chaining.
 ## Try it
 
 Needs [mise](https://mise.jdx.dev) and a checkout of `neuroplastio/hotty`
-next to this repository (or `HOTTY_DIR`) with the 0.9 conformance vectors.
+next to this repository (or `HOTTY_DIR`) with the 0.10 conformance vectors.
 
 ```
 mise install && make release       # also patches Blitz at ../blitz, parley at ../parley, vello_cpu at ../vello_cpu, glifo at ../glifo and Stylo at ../stylo
@@ -145,7 +145,13 @@ moves, whatever its CSS, and nothing shows a scrollbar.
   scroll it (those its focused control does not use), and focus scrolls
   an element into view.
 - `hotty run` does the same with the wheel reports it reads: one report
-  is a row.
+  is a row. Its pointer is always a mouse: the terminal under it reports
+  no touch, pen or pinch, so a program there hears no fingers and no
+  gestures, and an element's `wheel` comes in notches (`precise` false).
+- hotty-blitz neither bounces at an edge nor coasts after a fling, which
+  SPEC §5.3 leaves to the host: a scroll stops where it can go no further.
+  A trackpad's momentum on macOS scrolls on as AppKit sends it
+  (`HOTTY_SCROLL_MOMENTUM`).
 - `reveal` (SPEC §6.1) scrolls an element into view for the program: its
   top to the top of each box that holds it (`start`), its bottom to the
   bottom (`end`), or as little as it takes; across, as little as it
