@@ -28,6 +28,14 @@ enum Geom {
 }
 
 impl Geom {
+    fn bbox(&self) -> kurbo::Rect {
+        match self {
+            Geom::Rect(r) => *r,
+            Geom::Rounded(r) => r.rect(),
+            Geom::Path(p) => p.bounding_box(),
+        }
+    }
+
     fn of(shape: &impl Shape) -> Geom {
         if let Some(r) = shape.as_rect() {
             Geom::Rect(r)
@@ -114,8 +122,29 @@ enum Cmd {
 #[derive(Default)]
 pub(crate) struct Recording {
     cmds: Vec<Cmd>,
+    /// Where each command can draw, in the recording's pixels: a layer's
+    /// clip, a draw's shape grown by what paints past it (a stroke's
+    /// width, a shadow's blur, a glyph's extent). What a culled replay
+    /// (`replay_in`) tests against its view.
+    bounds: Vec<kurbo::Rect>,
+    /// For a layer, the index past its `Pop`: where a replay goes on when
+    /// the layer's clip misses its view.
+    ends: Vec<usize>,
+    /// Layers not yet popped.
+    open: Vec<usize>,
     glyphs: Vec<Glyph>,
     coords: Vec<NormalizedCoord>,
+}
+
+/// Whether two rectangles share any area.
+fn overlaps(a: kurbo::Rect, b: kurbo::Rect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+/// `r` grown by `pad` on every side, then through `t`, then by a pixel of
+/// anti-aliasing.
+fn reach(t: Affine, r: kurbo::Rect, pad: f64) -> kurbo::Rect {
+    t.transform_rect_bbox(r.inflate(pad, pad)).inflate(1.0, 1.0)
 }
 
 fn owned(p: PaintRef<'_>) -> Paint {
@@ -133,13 +162,109 @@ fn owned(p: PaintRef<'_>) -> Paint {
 impl Recording {
     pub(crate) fn clear(&mut self) {
         self.cmds.clear();
+        self.bounds.clear();
+        self.ends.clear();
+        self.open.clear();
         self.glyphs.clear();
         self.coords.clear();
     }
 
+    fn push(&mut self, cmd: Cmd, bound: kurbo::Rect) {
+        let layer = matches!(cmd, Cmd::Layer { .. } | Cmd::Clip { .. } | Cmd::Mask { .. });
+        let pop = matches!(cmd, Cmd::Pop);
+        let at = self.cmds.len();
+        self.cmds.push(cmd);
+        self.bounds.push(bound);
+        self.ends.push(0);
+        if layer {
+            self.open.push(at);
+        } else if pop && let Some(start) = self.open.pop() {
+            self.ends[start] = at + 1;
+        }
+    }
+
+    /// Whether a layer with a filter shows in `view`: such a layer is drawn
+    /// by a renderer of one thread, since vello_cpu's workers don't draw
+    /// filters.
+    pub(crate) fn filtered_in(&self, view: kurbo::Rect) -> bool {
+        self.cmds.iter().zip(&self.bounds).any(|(c, b)| {
+            matches!(c, Cmd::Layer { filter, backdrop, .. } if filter.is_some() || backdrop.is_some())
+                && overlaps(*b, view)
+        })
+    }
+
     /// Draws what was recorded into `s`.
     pub(crate) fn replay(&self, s: &mut impl PaintScene) {
-        for c in &self.cmds {
+        let all = kurbo::Rect::new(
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        );
+        self.replay_in(s, all, Affine::IDENTITY);
+    }
+
+    /// Draws into `s` what was recorded that shows in `view` (the
+    /// recording's pixels), moved by `shift`. A layer whose clip misses
+    /// `view` is left out whole; inside a layer with a filter, which may
+    /// move what it holds, nothing is left out.
+    pub(crate) fn replay_in(&self, s: &mut impl PaintScene, view: kurbo::Rect, shift: Affine) {
+        self.replay_where(s, |b| overlaps(b, view), shift)
+    }
+
+    /// Draws into `s` what was recorded that shows in any of `views`.
+    pub(crate) fn replay_any(&self, s: &mut impl PaintScene, views: &[kurbo::Rect], shift: Affine) {
+        self.replay_where(s, |b| views.iter().any(|v| overlaps(b, *v)), shift)
+    }
+
+    fn replay_where(
+        &self,
+        s: &mut impl PaintScene,
+        shows_in: impl Fn(kurbo::Rect) -> bool,
+        shift: Affine,
+    ) {
+        // Per open layer: whether it holds a filter.
+        let mut stack: Vec<bool> = Vec::new();
+        let mut unculled = 0usize;
+        let mut i = 0;
+        while i < self.cmds.len() {
+            let c = &self.cmds[i];
+            let shows = unculled > 0 || shows_in(self.bounds[i]);
+            match c {
+                Cmd::Layer { .. } | Cmd::Clip { .. } | Cmd::Mask { .. } if !shows => {
+                    // An unbalanced layer runs to the end.
+                    i = match self.ends[i] {
+                        0 => self.cmds.len(),
+                        end => end,
+                    };
+                    continue;
+                }
+                Cmd::Layer {
+                    filter, backdrop, ..
+                } => {
+                    let f = filter.is_some() || backdrop.is_some();
+                    stack.push(f);
+                    unculled += f as usize;
+                }
+                Cmd::Clip { .. } | Cmd::Mask { .. } => stack.push(false),
+                Cmd::Pop => {
+                    if stack.pop() == Some(true) {
+                        unculled -= 1;
+                    }
+                }
+                _ if !shows => {
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            self.emit(c, s, shift);
+            i += 1;
+        }
+    }
+
+    fn emit(&self, c: &Cmd, s: &mut impl PaintScene, shift: Affine) {
+        {
             match c {
                 Cmd::Layer {
                     fill,
@@ -153,7 +278,7 @@ impl Recording {
                     *fill,
                     *blend,
                     *alpha,
-                    *transform,
+                    shift * *transform,
                     g,
                     filter.clone(),
                     backdrop.clone()
@@ -162,13 +287,18 @@ impl Recording {
                     fill,
                     transform,
                     clip,
-                } => with_geom!(clip, |g| s.push_clip_layer(*fill, *transform, g)),
+                } => with_geom!(clip, |g| s.push_clip_layer(*fill, shift * *transform, g)),
                 Cmd::Mask {
                     fill,
                     mode,
                     transform,
                     clip,
-                } => with_geom!(clip, |g| s.push_mask_layer(*fill, *mode, *transform, g)),
+                } => with_geom!(clip, |g| s.push_mask_layer(
+                    *fill,
+                    *mode,
+                    shift * *transform,
+                    g
+                )),
                 Cmd::Pop => s.pop_layer(),
                 Cmd::Stroke {
                     style,
@@ -178,7 +308,7 @@ impl Recording {
                     shape,
                 } => with_geom!(shape, |g| s.stroke(
                     style,
-                    *transform,
+                    shift * *transform,
                     brush.as_ref(),
                     *brush_transform,
                     g
@@ -191,7 +321,7 @@ impl Recording {
                     shape,
                 } => with_geom!(shape, |g| s.fill(
                     *fill,
-                    *transform,
+                    shift * *transform,
                     brush.as_ref(),
                     *brush_transform,
                     g
@@ -217,7 +347,7 @@ impl Recording {
                     style,
                     brush.as_ref(),
                     *alpha,
-                    *transform,
+                    shift * *transform,
                     *glyph_transform,
                     self.glyphs[glyphs.clone()].iter().copied(),
                 ),
@@ -229,9 +359,15 @@ impl Recording {
                     std_dev,
                     color,
                     kind,
-                } => {
-                    s.draw_box_shadow(*transform, shape, *offset, *spread, *std_dev, *color, *kind)
-                }
+                } => s.draw_box_shadow(
+                    shift * *transform,
+                    shape,
+                    *offset,
+                    *spread,
+                    *std_dev,
+                    *color,
+                    *kind,
+                ),
             }
         }
     }
@@ -254,23 +390,33 @@ impl PaintScene for Recording {
         filter: Option<Arc<Filter>>,
         backdrop_filter: Option<Arc<Filter>>,
     ) {
-        self.cmds.push(Cmd::Layer {
-            fill,
-            blend: blend.into(),
-            alpha,
-            transform,
-            clip: Geom::of(clip),
-            filter,
-            backdrop: backdrop_filter,
-        });
+        let clip = Geom::of(clip);
+        let bound = reach(transform, clip.bbox(), 0.0);
+        self.push(
+            Cmd::Layer {
+                fill,
+                blend: blend.into(),
+                alpha,
+                transform,
+                clip,
+                filter,
+                backdrop: backdrop_filter,
+            },
+            bound,
+        );
     }
 
     fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
-        self.cmds.push(Cmd::Clip {
-            fill,
-            transform,
-            clip: Geom::of(clip),
-        });
+        let clip = Geom::of(clip);
+        let bound = reach(transform, clip.bbox(), 0.0);
+        self.push(
+            Cmd::Clip {
+                fill,
+                transform,
+                clip,
+            },
+            bound,
+        );
     }
 
     fn push_mask_layer(
@@ -280,16 +426,21 @@ impl PaintScene for Recording {
         transform: Affine,
         clip: &impl Shape,
     ) {
-        self.cmds.push(Cmd::Mask {
-            fill,
-            mode,
-            transform,
-            clip: Geom::of(clip),
-        });
+        let clip = Geom::of(clip);
+        let bound = reach(transform, clip.bbox(), 0.0);
+        self.push(
+            Cmd::Mask {
+                fill,
+                mode,
+                transform,
+                clip,
+            },
+            bound,
+        );
     }
 
     fn pop_layer(&mut self) {
-        self.cmds.push(Cmd::Pop);
+        self.push(Cmd::Pop, kurbo::Rect::ZERO);
     }
 
     fn stroke<'a>(
@@ -300,13 +451,21 @@ impl PaintScene for Recording {
         brush_transform: Option<Affine>,
         shape: &impl Shape,
     ) {
-        self.cmds.push(Cmd::Stroke {
-            style: style.clone(),
-            transform,
-            brush: owned(brush.into()),
-            brush_transform,
-            shape: Geom::of(shape),
-        });
+        let shape = Geom::of(shape);
+        // A miter reaches past the shape by up to its limit times half the
+        // width.
+        let pad = style.width * style.miter_limit.max(1.0) / 2.0;
+        let bound = reach(transform, shape.bbox(), pad);
+        self.push(
+            Cmd::Stroke {
+                style: style.clone(),
+                transform,
+                brush: owned(brush.into()),
+                brush_transform,
+                shape,
+            },
+            bound,
+        );
     }
 
     fn fill<'a>(
@@ -317,13 +476,18 @@ impl PaintScene for Recording {
         brush_transform: Option<Affine>,
         shape: &impl Shape,
     ) {
-        self.cmds.push(Cmd::Fill {
-            fill: style,
-            transform,
-            brush: owned(brush.into()),
-            brush_transform,
-            shape: Geom::of(shape),
-        });
+        let shape = Geom::of(shape);
+        let bound = reach(transform, shape.bbox(), 0.0);
+        self.push(
+            Cmd::Fill {
+                fill: style,
+                transform,
+                brush: owned(brush.into()),
+                brush_transform,
+                shape,
+            },
+            bound,
+        );
     }
 
     fn draw_glyphs<'a, 's: 'a>(
@@ -344,19 +508,33 @@ impl PaintScene for Recording {
         self.glyphs.extend(glyphs);
         let c0 = self.coords.len();
         self.coords.extend_from_slice(normalized_coords);
-        self.cmds.push(Cmd::Glyphs {
-            font: font.clone(),
-            size: font_size,
-            hint,
-            coords: c0..self.coords.len(),
-            embolden,
-            style: style.into().to_owned(),
-            brush: owned(brush.into()),
-            alpha: brush_alpha,
-            transform,
-            glyph_transform,
-            glyphs: g0..self.glyphs.len(),
-        });
+        // The run's origins, grown by two ems: a glyph's ink, a slant
+        // (`glyph_transform`) and emboldening stay within it.
+        let origins = self.glyphs[g0..]
+            .iter()
+            .fold(None::<kurbo::Rect>, |b, g| {
+                let p = kurbo::Rect::new(g.x as f64, g.y as f64, g.x as f64, g.y as f64);
+                Some(b.map_or(p, |b| b.union(p)))
+            })
+            .unwrap_or(kurbo::Rect::ZERO);
+        let em = font_size as f64 * 2.0 + embolden.x.abs().max(embolden.y.abs());
+        let bound = reach(transform, origins, em);
+        self.push(
+            Cmd::Glyphs {
+                font: font.clone(),
+                size: font_size,
+                hint,
+                coords: c0..self.coords.len(),
+                embolden,
+                style: style.into().to_owned(),
+                brush: owned(brush.into()),
+                alpha: brush_alpha,
+                transform,
+                glyph_transform,
+                glyphs: g0..self.glyphs.len(),
+            },
+            bound,
+        );
     }
 
     fn draw_box_shadow(
@@ -369,15 +547,88 @@ impl PaintScene for Recording {
         color: Color,
         kind: BoxShadowKind,
     ) {
-        self.cmds.push(Cmd::Shadow {
-            transform,
-            shape: *box_shape,
-            offset,
-            spread,
-            std_dev,
-            color,
-            kind,
-        });
+        // An outset shadow reaches its spread and blur past the box, moved
+        // by its offset; an inset one stays inside the box.
+        let bound = match kind {
+            BoxShadowKind::Inset => reach(transform, box_shape.rect, 0.0),
+            _ => reach(
+                transform,
+                box_shape.rect + offset,
+                spread.max(0.0) + 3.0 * std_dev.abs() + 1.0,
+            ),
+        };
+        self.push(
+            Cmd::Shadow {
+                transform,
+                shape: *box_shape,
+                offset,
+                spread,
+                std_dev,
+                color,
+                kind,
+            },
+            bound,
+        );
+    }
+}
+
+/// Draws what `rec` holds in `views` (its pixels) into `buf`, a surface
+/// the size of `renderer` that the recording was made at `origin` of, in
+/// one render clipped to their union: the recording is culled to them, and
+/// the render's workers raster only inside the clip. The surface's size,
+/// not their bounds, which change every frame: its context is the one a
+/// whole paint of the surface keeps.
+pub(crate) fn render_union(
+    rec: &Recording,
+    renderer: &mut impl anyrender::ImageRenderer,
+    views: &[kurbo::Rect],
+    origin: (u32, u32),
+    buf: &mut [u8],
+) {
+    let shift = Affine::translate((origin.0 as f64, origin.1 as f64));
+    let mut clip = BezPath::new();
+    for v in views {
+        clip.extend(v.path_elements(0.1));
+    }
+    renderer.reset();
+    renderer.render(
+        |s| {
+            s.push_clip_layer(Fill::NonZero, shift, &clip);
+            rec.replay_any(s, views, shift);
+            s.pop_layer();
+        },
+        buf,
+    );
+}
+
+/// Copies rectangle `src` of `from`, `from_w` pixels wide, to `(x, y)` of
+/// `to`, `to_w` wide.
+pub(crate) fn copy_rect(
+    from: &[u8],
+    from_w: u32,
+    src: Rect,
+    to: &mut [u8],
+    to_w: u32,
+    (x, y): (u32, u32),
+) {
+    let row = (src.w * 4) as usize;
+    for i in 0..src.h as usize {
+        let s = ((src.y as usize + i) * from_w as usize + src.x as usize) * 4;
+        let d = ((y as usize + i) * to_w as usize + x as usize) * 4;
+        to[d..d + row].copy_from_slice(&from[s..s + row]);
+    }
+}
+
+impl Shared {
+    /// What of the recording frame rectangle `r` shows, and the move that
+    /// puts it at the origin.
+    pub(crate) fn view(&self, r: Rect) -> (kurbo::Rect, Affine) {
+        let dx = r.x as f64 - self.origin.0 as f64;
+        let dy = r.y as f64 - self.origin.1 as f64;
+        (
+            kurbo::Rect::new(dx, dy, dx + r.w as f64, dy + r.h as f64),
+            Affine::translate((-dx, -dy)),
+        )
     }
 }
 
@@ -393,12 +644,27 @@ pub(crate) struct Tile {
     pub buf: Vec<u8>,
 }
 
+/// One recording a frame's tiles are all drawn from, culled, and the
+/// corner of the frame it was recorded from.
+pub(crate) struct Shared {
+    pub scene: Recording,
+    pub origin: (u32, u32),
+    /// Drawn in one render of the tiles' bounds (`render_union`), each
+    /// tile copied out of `buf`, instead of a render a tile.
+    pub union: bool,
+    pub buf: Vec<u8>,
+    /// The surface's size, which `buf` is drawn at.
+    pub size: (u32, u32),
+}
+
 struct Job {
     tiles: Vec<Tile>,
+    shared: Option<Shared>,
 }
 
 pub(crate) struct Done {
     pub tiles: Vec<Tile>,
+    pub shared: Option<Shared>,
     pub ok: bool,
 }
 
@@ -430,6 +696,7 @@ pub(crate) struct Pipe {
     pub sent: u64,
     /// Recordings and buffers back from the raster thread, to use again.
     pub spare: Vec<Tile>,
+    pub spare_shared: Option<Shared>,
     pub ink: crate::paint::Ink,
 }
 
@@ -448,13 +715,38 @@ impl Pipe {
                     let mut job = job.0;
                     let t0 = crate::trace::now();
                     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(sh) = job.shared.as_mut().filter(|sh| sh.union) {
+                            let bucket = (sh.size.0.div_ceil(64) * 64, sh.size.1.div_ceil(64) * 64);
+                            let views: Vec<kurbo::Rect> =
+                                job.tiles.iter().map(|t| sh.view(t.r).0).collect();
+                            let single = job.tiles.iter().any(|t| t.single);
+                            sh.buf.clear();
+                            sh.buf.resize((bucket.0 * bucket.1 * 4) as usize, 0);
+                            let (renderer, _) = renderers.get(bucket, single);
+                            render_union(&sh.scene, renderer, &views, sh.origin, &mut sh.buf);
+                            for t in &mut job.tiles {
+                                t.buf.clear();
+                                t.buf.resize((t.bucket.0 * t.bucket.1 * 4) as usize, 0);
+                                copy_rect(&sh.buf, bucket.0, t.r, &mut t.buf, t.bucket.0, (0, 0));
+                            }
+                            return;
+                        }
                         for t in &mut job.tiles {
                             t.buf.clear();
                             t.buf.resize((t.bucket.0 * t.bucket.1 * 4) as usize, 0);
                             let (renderer, _) = renderers.get(t.bucket, t.single);
                             renderer.reset();
-                            let scene = &t.scene;
-                            renderer.render(|s| scene.replay(s), &mut t.buf);
+                            match &job.shared {
+                                Some(sh) => {
+                                    let (view, shift) = sh.view(t.r);
+                                    renderer
+                                        .render(|s| sh.scene.replay_in(s, view, shift), &mut t.buf);
+                                }
+                                None => {
+                                    let scene = &t.scene;
+                                    renderer.render(|s| scene.replay(s), &mut t.buf);
+                                }
+                            }
                         }
                     }))
                     .is_ok();
@@ -482,6 +774,7 @@ impl Pipe {
                     if back
                         .send(Sent(Done {
                             tiles: job.tiles,
+                            shared: job.shared,
                             ok,
                         }))
                         .is_err()
@@ -501,6 +794,7 @@ impl Pipe {
             pending: None,
             sent: 0,
             spare: Vec::new(),
+            spare_shared: None,
             ink: crate::paint::Ink::default(),
         }
     }
@@ -525,10 +819,16 @@ impl Pipe {
         }
     }
 
-    /// Rasters `tiles` on the pipe's thread; false if it is gone.
-    pub(crate) fn send(&mut self, tiles: Vec<Tile>, pending: Pending) -> bool {
+    /// Rasters `tiles` on the pipe's thread, from `shared` when given;
+    /// false if it is gone.
+    pub(crate) fn send(
+        &mut self,
+        tiles: Vec<Tile>,
+        shared: Option<Shared>,
+        pending: Pending,
+    ) -> bool {
         self.done.store(false, Ordering::Release);
-        if self.tx.send(Sent(Job { tiles })).is_err() {
+        if self.tx.send(Sent(Job { tiles, shared })).is_err() {
             return false;
         }
         self.pending = Some(pending);

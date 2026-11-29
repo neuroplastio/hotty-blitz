@@ -528,12 +528,15 @@ impl DevRect {
     }
 }
 
-/// Merges overlapping (or nearly touching) rectangles, then, while there are
-/// more than `max`, the pair whose union adds the least area. The result
-/// covers the input and stays close to its area, so paint cost keeps
-/// tracking what changed. Quadratic in the number of rectangles, which a
-/// frame keeps small.
-pub fn merge(mut rects: Vec<Rect>, slack: u32, max: usize) -> Vec<Rect> {
+/// Merges overlapping (or nearly touching) rectangles whose union adds at
+/// most `waste` pixels to theirs, then, while there are more than `max`,
+/// the pair whose union adds the least area. The result covers the input
+/// and stays close to its area, so paint cost keeps tracking what changed:
+/// without `waste`, near rectangles scattered over a surface (a game's
+/// sprites) chained into boxes that grew until they held it all.
+/// Quadratic in the number of rectangles past `max`, which a frame keeps
+/// small.
+pub fn merge(mut rects: Vec<Rect>, slack: u32, max: usize, waste: u64) -> Vec<Rect> {
     let union = |a: Rect, b: Rect| {
         let x = a.x.min(b.x);
         let y = a.y.min(b.y);
@@ -551,33 +554,99 @@ pub fn merge(mut rects: Vec<Rect>, slack: u32, max: usize) -> Vec<Rect> {
             && a.y <= b.y + b.h + slack
             && b.y <= a.y + a.h + slack
     };
-    // Each rectangle absorbs the kept ones it is near, and grown, those it
-    // is near then, so no two kept ones are ever near: one pass, O(n²).
-    // Merging only grows boxes, so any order ends at the same rectangles.
-    let mut kept: Vec<Rect> = Vec::with_capacity(rects.len());
-    for mut r in rects {
-        while let Some(k) = kept.iter().position(|o| near(o, &r)) {
-            r = union(r, kept.swap_remove(k));
-        }
-        kept.push(r);
+    let cheap = |a: &Rect, b: &Rect| {
+        near(a, b) && area(union(*a, *b)) <= (area(*a) + area(*b)).saturating_add(waste)
+    };
+    // Past this many, the pairs cost more than they could save: the damage
+    // is their bounds, which a frame of scattered changes paints whole.
+    if rects.len() > MERGE_LIMIT {
+        let b = rects.iter().copied().reduce(union).unwrap();
+        return vec![b];
     }
-    rects = kept;
-    while rects.len() > max {
-        let mut best = (0, 1, u64::MAX);
+    // Each rectangle absorbs the ones it is near whose union wastes little,
+    // until no two are: by x, so that only those whose columns come within
+    // `slack` are compared. A rectangle keeps its left edge as it absorbs
+    // those after it; grown, it may become near one passed over or before
+    // it, which the next pass finds.
+    loop {
+        rects.sort_unstable_by_key(|r| r.x);
+        let mut alive = vec![true; rects.len()];
+        let mut merged = false;
         for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                let u = union(rects[i], rects[j]);
-                let cost = area(u) - area(rects[i]) - area(rects[j]);
-                if cost < best.2 {
-                    best = (i, j, cost);
+            if !alive[i] {
+                continue;
+            }
+            let mut j = i + 1;
+            while j < rects.len() && rects[j].x <= rects[i].x + rects[i].w + slack {
+                if alive[j] && cheap(&rects[i], &rects[j]) {
+                    rects[i] = union(rects[i], rects[j]);
+                    alive[j] = false;
+                    merged = true;
+                }
+                j += 1;
+            }
+        }
+        let mut k = 0;
+        rects.retain(|_| {
+            k += 1;
+            alive[k - 1]
+        });
+        if !merged {
+            break;
+        }
+    }
+    if rects.len() <= max {
+        return rects;
+    }
+    // Then the pair whose union adds least, again and again: each
+    // rectangle keeps its best partner, found again only when that partner
+    // went or grew, so it is O(n²) rather than a scan of every pair each
+    // time. Kept rectangles can overlap, so what a union adds is signed.
+    let cost = |a: Rect, b: Rect| area(union(a, b)) as i64 - area(a) as i64 - area(b) as i64;
+    let n = rects.len();
+    let mut alive = vec![true; n];
+    let partner = |i: usize, rects: &[Rect], alive: &[bool]| {
+        let mut best = (i64::MAX, usize::MAX);
+        for j in (0..rects.len()).filter(|&j| j != i && alive[j]) {
+            let c = cost(rects[i], rects[j]);
+            if c < best.0 {
+                best = (c, j);
+            }
+        }
+        best
+    };
+    let mut best: Vec<(i64, usize)> = (0..n).map(|i| partner(i, &rects, &alive)).collect();
+    let mut count = n;
+    while count > max {
+        let i = (0..n)
+            .filter(|&i| alive[i])
+            .min_by_key(|&i| best[i].0)
+            .unwrap();
+        let j = best[i].1;
+        rects[i] = union(rects[i], rects[j]);
+        alive[j] = false;
+        count -= 1;
+        best[i] = partner(i, &rects, &alive);
+        for k in (0..n).filter(|&k| alive[k] && k != i) {
+            if best[k].1 == i || best[k].1 == j {
+                best[k] = partner(k, &rects, &alive);
+            } else {
+                let c = cost(rects[k], rects[i]);
+                if c < best[k].0 {
+                    best[k] = (c, i);
                 }
             }
         }
-        rects[best.0] = union(rects[best.0], rects[best.1]);
-        rects.swap_remove(best.1);
     }
     rects
+        .into_iter()
+        .zip(alive)
+        .filter_map(|(r, a)| a.then_some(r))
+        .collect()
 }
+
+/// How many rectangles `merge` takes before it gives their bounds.
+const MERGE_LIMIT: usize = 512;
 
 /// Whether a node's position can be computed now: every containing block
 /// up its chain still exists. Between a morph and the next layout, a node's
@@ -943,8 +1012,9 @@ impl Tracker {
         self.lines.clear();
         self.taken_nodes = self.changed.drain().collect();
         self.full = false;
-        self.taken_changed = merge(changed, 16, 64);
-        merge(out, 16, 64)
+        let waste = crate::surface::SHARED_RECT_PX;
+        self.taken_changed = merge(changed, 16, 64, waste);
+        merge(out, 16, 64, waste)
     }
 
     /// The damage the last `take` found for causes besides animation:
@@ -1150,6 +1220,32 @@ mod tests {
     }
 
     /// The merge as it was: start over after every union.
+    #[test]
+    fn scattered_sprites_stay_apart_and_overlaps_join() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        // A grid of 40 px squares 10 px apart: near, but each union would
+        // add more than the waste allowed, so none join.
+        let grid: Vec<Rect> = (0..10)
+            .flat_map(|i| (0..10).map(move |j| r(i * 50, j * 50, 40, 40)))
+            .collect();
+        assert_eq!(merge(grid.clone(), 16, usize::MAX, 300).len(), 100);
+        // Without the limit they chain into one box.
+        assert_eq!(
+            merge(grid, 16, usize::MAX, u64::MAX),
+            vec![r(0, 0, 490, 490)]
+        );
+        // A sprite's old and new places overlap: they join.
+        assert_eq!(
+            merge(
+                vec![r(100, 100, 40, 40), r(104, 98, 40, 40)],
+                16,
+                usize::MAX,
+                400
+            ),
+            vec![r(100, 98, 44, 42)]
+        );
+    }
+
     fn merge_restarting(mut rects: Vec<Rect>, slack: u32) -> Vec<Rect> {
         let union = |a: Rect, b: Rect| {
             let (x, y) = (a.x.min(b.x), a.y.min(b.y));
@@ -1229,7 +1325,7 @@ mod tests {
                 })
                 .collect();
             let key = |r: &Rect| (r.x, r.y, r.w, r.h);
-            let mut got = merge(rects.clone(), 16, usize::MAX);
+            let mut got = merge(rects.clone(), 16, usize::MAX, u64::MAX);
             let mut want = merge_restarting(rects, 16);
             got.sort_by_key(key);
             want.sort_by_key(key);

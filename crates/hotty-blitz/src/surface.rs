@@ -194,6 +194,10 @@ impl Renderers {
 
     /// The context for `bucket`, made if there is none; it becomes the most
     /// recently used, and one goes as `evicted` says.
+    pub(crate) fn ink(&mut self) -> &mut paint::Ink {
+        &mut self.1
+    }
+
     pub(crate) fn get(
         &mut self,
         bucket: (u32, u32),
@@ -275,6 +279,9 @@ pub(crate) struct Surface {
     pub redeliver: bool,
     pub frame: Frame,
     scratch: Vec<u8>,
+    /// A frame's damage recorded once, over its rectangles' bounds, when
+    /// it has many (`SHARED_FROM`): each is drawn from it, culled.
+    shared: crate::rec::Recording,
     /// The previous painted frame contained a filter; start the next one on
     /// the zero-worker renderer and update the hint after its rectangles.
     last_filtered: bool,
@@ -288,6 +295,10 @@ pub(crate) struct Surface {
     /// Pipes whatever the loop cache does, for the tests.
     #[cfg(test)]
     pub pipe_always: bool,
+    /// Draws many rectangles in one render, or one each, whatever
+    /// `union_pays` says.
+    #[cfg(test)]
+    pub union: Option<bool>,
     /// Never pipes, as a surface with a CSS animation for the loop cache
     /// to watch, for the tests.
     #[cfg(test)]
@@ -309,6 +320,12 @@ pub(crate) struct Surface {
     blits: u32,
     #[cfg(test)]
     painted: u64,
+    /// Renders whose rectangles were drawn from one shared recording, and
+    /// of those, the ones drawn in one render of it, piped or not.
+    #[cfg(test)]
+    pub(crate) shared_paints: u32,
+    #[cfg(test)]
+    pub(crate) union_paints: u32,
     viewport: (u32, u32, f32, bool, bool),
     /// The user's `prefers-reduced-motion` (Host::set_reduced_motion): the
     /// viewport takes it at the next render.
@@ -941,12 +958,15 @@ impl Surface {
                 timings: Timings::default(),
             },
             scratch: Vec::new(),
+            shared: crate::rec::Recording::default(),
             last_filtered: false,
             piped: None,
             pipe: None,
             lent: None,
             #[cfg(test)]
             pipe_always: false,
+            #[cfg(test)]
+            union: None,
             #[cfg(test)]
             pipe_never: false,
             #[cfg(test)]
@@ -958,6 +978,10 @@ impl Surface {
             blits: 0,
             #[cfg(test)]
             painted: 0,
+            #[cfg(test)]
+            shared_paints: 0,
+            #[cfg(test)]
+            union_paints: 0,
             viewport: (w, h, m.scale, dark, reduced_motion),
             reduced_motion,
             frame_interval,
@@ -1719,9 +1743,12 @@ impl Surface {
             self.dirty = true;
             return None;
         };
+        if done.shared.is_some() {
+            pipe.spare_shared = done.shared;
+        }
         if !done.ok || !p.full && (self.frame.width, self.frame.height) != (p.w, p.h) {
             pipe.spare.extend(done.tiles);
-            pipe.spare.truncate(8);
+            pipe.spare.truncate(SPARE_TILES);
             self.damage.full = true;
             self.dirty = true;
             return None;
@@ -1742,7 +1769,7 @@ impl Surface {
             }
         }
         pipe.spare.extend(done.tiles);
-        pipe.spare.truncate(8);
+        pipe.spare.truncate(SPARE_TILES);
         let (t0, t1, t2) = p.times;
         let t3 = std::time::Instant::now();
         self.frame.timings = Timings {
@@ -1775,6 +1802,7 @@ impl Surface {
             None => crate::rec::Pipe::new(self.piped.clone()?),
         };
         let s0 = trace::now();
+        let union = self.union_pays(&rects, w, h);
         let doc: &mut BaseDocument = &mut self.doc;
         let bars = paint::RootBars::new(
             doc,
@@ -1784,23 +1812,61 @@ impl Surface {
         );
         let mut tiles = Vec::with_capacity(rects.len());
         let mut filtered = false;
-        for r in &rects {
-            let bucket = (r.w.div_ceil(64) * 64, r.h.div_ceil(64) * 64);
-            let mut tile = pipe.tile(*r, bucket);
-            tile.single = draw_rect(
+        // Many rectangles: one recording over their bounds, each tile
+        // drawn from it, culled, or all of them in one render of it.
+        let shared = (rects.len() >= SHARED_FROM).then(|| {
+            let b = bounds_of(&rects);
+            let mut sh = pipe
+                .spare_shared
+                .take()
+                .unwrap_or_else(|| crate::rec::Shared {
+                    scene: crate::rec::Recording::default(),
+                    origin: (0, 0),
+                    union: false,
+                    buf: Vec::new(),
+                    size: (0, 0),
+                });
+            sh.scene.clear();
+            sh.origin = (b.x, b.y);
+            sh.union = union;
+            sh.size = (w, h);
+            draw_rect(
                 doc,
                 &bars,
-                &mut tile.scene,
+                &mut sh.scene,
                 &mut pipe.ink,
-                *r,
-                bucket,
+                b,
+                (b.w, b.h),
                 scale,
                 (w, h),
             );
+            sh
+        });
+        for r in &rects {
+            let bucket = (r.w.div_ceil(64) * 64, r.h.div_ceil(64) * 64);
+            let mut tile = pipe.tile(*r, bucket);
+            tile.single = match &shared {
+                Some(sh) => sh.scene.filtered_in(sh.view(*r).0),
+                None => draw_rect(
+                    doc,
+                    &bars,
+                    &mut tile.scene,
+                    &mut pipe.ink,
+                    *r,
+                    bucket,
+                    scale,
+                    (w, h),
+                ),
+            };
             filtered |= tile.single;
             tiles.push(tile);
         }
         self.last_filtered = filtered;
+        #[cfg(test)]
+        {
+            self.shared_paints += shared.is_some() as u32;
+            self.union_paints += shared.is_some() as u32 * union as u32;
+        }
         trace::span(
             "blitz.record",
             s0,
@@ -1822,7 +1888,7 @@ impl Surface {
             rects,
             times: (t0, t1, std::time::Instant::now()),
         };
-        if pipe.send(tiles, pending) {
+        if pipe.send(tiles, shared, pending) {
             self.pipe = Some(pipe);
         } else {
             self.damage.full = true;
@@ -1935,25 +2001,30 @@ impl Surface {
                 )
             });
             // Many small rectangles can cost more than one full paint: each
-            // carries a fixed overhead (the scene walked again, the render
-            // context dispatched to its workers). Measured with `hotty
-            // bench` and dash.py (gov R-5), it is 2-10% of a full paint on
-            // large surfaces, most where a wide container's children are
-            // all walked, and at least ~64k pixels' worth on small ones.
-            // Past that point, paint the frame once instead: a sixteenth of
-            // it a rectangle keeps dash.py's eight rectangles partial and
-            // `hotty bench`'s sixteen scattered cells whole, as their
-            // timings say.
+            // carries a fixed overhead. Walked one by one, each walks the
+            // scene again: measured with `hotty bench` and dash.py, that is
+            // 2-10% of a full paint on large surfaces, most where a wide
+            // container's children are all walked, and at least ~64k
+            // pixels' worth on small ones, so a sixteenth of the frame a
+            // rectangle. Drawn from one recording (`SHARED_FROM` or more),
+            // a rectangle costs only its renderer and a cull of the
+            // recording (`SHARED_RECT_PX`, measured with the sprites
+            // example); drawn all in one render of it (`union_pays`), the
+            // clip and the copies out cost about as much again as the
+            // pixels: on the sprites example, painting 38% of the surface
+            // so took 9% less than a full paint, and 54% took 5% more.
+            // Past that point, paint the frame once instead.
             let area = w as u64 * h as u64;
-            let per_rect = (area / 16).max(64 * 1024);
-            let cost: u64 = rects
-                .iter()
-                .map(|r| r.w as u64 * r.h as u64 + per_rect)
-                .sum();
-            asked = (
-                rects.len(),
-                rects.iter().map(|r| r.w as u64 * r.h as u64).sum(),
-            );
+            let px: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
+            let n = rects.len() as u64;
+            let cost = if rects.len() < SHARED_FROM {
+                px + n * (area / 16).max(64 * 1024)
+            } else if self.union_pays(&rects, w, h) {
+                2 * px + n * SHARED_RECT_PX
+            } else {
+                px + n * SHARED_RECT_PX
+            };
+            asked = (rects.len(), px);
             if cost > area {
                 whole = 4;
                 vec![Rect { x: 0, y: 0, w, h }]
@@ -1993,8 +2064,19 @@ impl Surface {
         }
         #[cfg(test)]
         self.paint_modes.clear();
+        let shared = (rects.len() >= SHARED_FROM)
+            .then(|| self.record_shared(&rects, scale, (w, h), renderers.ink()));
+        let union = shared.is_some() && self.union_pays(&rects, w, h);
+        #[cfg(test)]
+        {
+            self.shared_paints += shared.is_some() as u32;
+            self.union_paints += union as u32;
+        }
         let mut frame_filtered = false;
-        for r in &rects {
+        if let (true, Some(origin)) = (union, shared) {
+            frame_filtered = self.paint_union(&rects, origin, (w, h), renderers);
+        }
+        for r in rects.iter().filter(|_| !union) {
             let filtered = self.paint_rect(
                 *r,
                 scale,
@@ -2002,6 +2084,7 @@ impl Surface {
                 h,
                 renderers,
                 self.last_filtered || frame_filtered,
+                shared,
             );
             frame_filtered |= filtered;
         }
@@ -2261,6 +2344,37 @@ impl Surface {
     }
 
     /// Paints rectangle `r` of the surface into the frame.
+    /// Records the frame's damage once, over the bounds of `rects`, into
+    /// `shared`: the corner it was recorded from.
+    fn record_shared(
+        &mut self,
+        rects: &[Rect],
+        scale: f64,
+        (w, h): (u32, u32),
+        ink: &mut paint::Ink,
+    ) -> (u32, u32) {
+        let b = bounds_of(rects);
+        let bars = paint::RootBars::new(
+            &self.doc,
+            self.scroll_axes,
+            &self.root_bar,
+            self.root_bar.opacity(Instant::now()),
+        );
+        self.shared.clear();
+        draw_rect(
+            &mut self.doc,
+            &bars,
+            &mut self.shared,
+            ink,
+            b,
+            (b.w, b.h),
+            scale,
+            (w, h),
+        );
+        (b.x, b.y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn paint_rect(
         &mut self,
         r: Rect,
@@ -2269,6 +2383,7 @@ impl Surface {
         h: u32,
         renderers: &mut Renderers,
         prefer_single: bool,
+        shared: Option<(u32, u32)>,
     ) -> bool {
         // Render into a context of the rectangle's size rounded up to 64 px,
         // reused across frames; only `r` is copied out.
@@ -2294,6 +2409,27 @@ impl Surface {
             &self.root_bar,
             self.root_bar.opacity(Instant::now()),
         );
+        // Drawn from the frame's recording: culled to the rectangle, with
+        // the renderer its filters need known beforehand.
+        if let Some((ox, oy)) = shared {
+            let (dx, dy) = ((r.x - ox) as f64, (r.y - oy) as f64);
+            let view = kurbo::Rect::new(dx, dy, dx + r.w as f64, dy + r.h as f64);
+            let single = self.shared.filtered_in(view);
+            #[cfg(test)]
+            self.paint_modes.push(single);
+            let (renderer, _) = renderers.get(bucket, single);
+            renderer.reset();
+            let rec = &self.shared;
+            renderer.render(
+                |scene| {
+                    rec.replay_in(scene, view, kurbo::Affine::translate((-dx, -dy)));
+                    scened = trace::now();
+                },
+                &mut self.scratch,
+            );
+            self.copy_out(r, r_render.w, w, p0, scened);
+            return single;
+        }
         // Paint directly in the normal renderer. Only scenes that actually
         // contain a filter need a second pass in the zero-worker renderer.
         let mut saw_filter = false;
@@ -2329,6 +2465,65 @@ impl Surface {
                 break;
             }
         }
+        self.copy_out(r, r_render.w, w, p0, scened);
+        saw_filter
+    }
+
+    /// Copies rectangle `r` of what `paint_rect` drew into `scratch`, rows
+    /// `render_w` wide, into the frame, `w` wide.
+    fn union_pays(&self, rects: &[Rect], w: u32, h: u32) -> bool {
+        #[cfg(test)]
+        if let Some(u) = self.union {
+            return u;
+        }
+        union_pays(rects, w, h)
+    }
+
+    /// Paints `rects`, recorded together from `origin` (`record_shared`),
+    /// in one render of the surface (`rec::render_union`). Returns whether
+    /// a filter showed.
+    fn paint_union(
+        &mut self,
+        rects: &[Rect],
+        origin: (u32, u32),
+        (w, h): (u32, u32),
+        renderers: &mut Renderers,
+    ) -> bool {
+        let bucket = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
+        self.scratch.clear();
+        self.scratch.resize((bucket.0 * bucket.1 * 4) as usize, 0);
+        let (ox, oy) = origin;
+        let views: Vec<kurbo::Rect> = rects
+            .iter()
+            .map(|r| {
+                let (x, y) = ((r.x - ox) as f64, (r.y - oy) as f64);
+                kurbo::Rect::new(x, y, x + r.w as f64, y + r.h as f64)
+            })
+            .collect();
+        let single = views.iter().any(|v| self.shared.filtered_in(*v));
+        #[cfg(test)]
+        self.paint_modes.push(single);
+        let p0 = trace::now();
+        let (renderer, _) = renderers.get(bucket, single);
+        crate::rec::render_union(&self.shared, renderer, &views, origin, &mut self.scratch);
+        if trace::on() {
+            let px: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
+            trace::span("blitz.raster", p0, &[("px", trace::Arg::U(px))]);
+        }
+        for r in rects {
+            crate::rec::copy_rect(
+                &self.scratch,
+                bucket.0,
+                *r,
+                &mut self.frame.rgba,
+                w,
+                (r.x, r.y),
+            );
+        }
+        single
+    }
+
+    fn copy_out(&mut self, r: Rect, render_w: u32, w: u32, p0: u64, scened: u64) {
         if trace::on() {
             // The closure builds the scene; vello_cpu's workers raster it
             // after (gov R-22).
@@ -2338,13 +2533,12 @@ impl Surface {
         }
         let stride = (w * 4) as usize;
         let row = (r.w * 4) as usize;
-        let src_stride = (r_render.w * 4) as usize;
+        let src_stride = (render_w * 4) as usize;
         for y in 0..r.h as usize {
             let dst = (r.y as usize + y) * stride + r.x as usize * 4;
             self.frame.rgba[dst..dst + row]
                 .copy_from_slice(&self.scratch[y * src_stride..y * src_stride + row]);
         }
-        saw_filter
     }
 
     /// Applies a delta's ops in order (SPEC §6.1), the whole delta having
@@ -5751,6 +5945,107 @@ mod tests {
         moved.surfaces["x"].blits
     }
 
+    /// Sprites move every frame over a varied page: glowing dots, a
+    /// bordered box, text, one blurred by a filter and some inside a
+    /// rounded clip. One host paints what changed, drawn from one recording
+    /// over the damage culled per rectangle, and one paints in full: every
+    /// frame must be the same.
+    #[test]
+    fn many_moving_sprites_paint_as_a_full_paint() {
+        let mut sprites = String::new();
+        for i in 0..24 {
+            let class = match i % 6 {
+                0 => "s b",
+                1 => "s t",
+                2 => "s f",
+                _ => "s",
+            };
+            let text = if i % 6 == 1 { "label" } else { "" };
+            sprites.push_str(&format!("<b id=s{i} class=\"{class}\">{text}</b>"));
+        }
+        let mut clipped = String::new();
+        for i in 0..4 {
+            clipped.push_str(&format!("<b id=c{i} class=s></b>"));
+        }
+        let html = format!(
+            "<style>
+              body {{ margin: 0; background: #101820; font: 14px monospace; color: #eee; }}
+              .s {{ position: absolute; left: 0; top: 0; width: 18px; height: 18px;
+                    border-radius: 50%; background: #fc6; box-shadow: 0 0 6px #fc6;
+                    transform: var(--t, translate(-50px, -50px)); }}
+              .b {{ border: 2px solid #8cf; border-radius: 4px; background: none; box-shadow: none; }}
+              .t {{ width: auto; height: auto; border-radius: 0; background: none; box-shadow: none; }}
+              .f {{ filter: blur(2px); }}
+              .clip {{ position: absolute; left: 300px; top: 40px; width: 200px; height: 120px;
+                       overflow: hidden; border-radius: 12px; background: #203040; }}
+            </style>
+            <div class=clip>inside{clipped}</div>{sprites}"
+        );
+        for (scale, union) in [(1.0, false), (1.0, true), (1.5, false), (1.5, true)] {
+            let mut partial = host_at(scale);
+            let mut full = host_at(scale);
+            for h in [&mut partial, &mut full] {
+                h.handle(&command(&[("a", "doc"), ("s", "x")], &html));
+                h.handle(&command(
+                    &[("a", "place"), ("s", "x"), ("c", "120"), ("r", "50")],
+                    "",
+                ));
+                h.render_dirty(&mut |_, _, _| {});
+            }
+            partial.surfaces.get_mut("x").unwrap().union = Some(union);
+            for f in 0..8 {
+                let mut ops = Vec::new();
+                for i in 0..24 {
+                    // A third of them move each frame, each on its circle.
+                    if (i + f) % 3 != 0 {
+                        continue;
+                    }
+                    let (cx, cy) = (40.0 + (i % 8) as f64 * 140.0, 60.0 + (i / 8) as f64 * 300.0);
+                    let a = i as f64 + f as f64 * 0.7;
+                    ops.push(serde_json::json!({
+                        "op": "var", "t": format!("s{i}"), "k": "t",
+                        "v": format!("translate({:.1}px, {:.1}px)", cx + 25.0 * a.cos(), cy + 25.0 * a.sin()),
+                    }));
+                }
+                for i in 0..4 {
+                    let a = i as f64 * 1.3 + f as f64 * 0.9;
+                    ops.push(serde_json::json!({
+                        "op": "var", "t": format!("c{i}"), "k": "t",
+                        "v": format!("translate({:.1}px, {:.1}px)", 90.0 + 110.0 * a.cos(), 50.0 + 60.0 * a.sin()),
+                    }));
+                }
+                let body = rmp_serde::to_vec_named(&serde_json::json!({ "ops": ops })).unwrap();
+                for h in [&mut partial, &mut full] {
+                    h.handle(&hotty::Message::new(
+                        [("a", "delta"), ("s", "x")].into_iter().collect(),
+                        body.clone(),
+                    ));
+                }
+                let before = partial.surfaces["x"].shared_paints;
+                partial.render_dirty(&mut |_, _, _| {});
+                let s = &partial.surfaces["x"];
+                let area = s.frame.width as u64 * s.frame.height as u64;
+                assert!(
+                    s.painted * 2 < area,
+                    "scale {scale}, union {union}, frame {f} painted {} of {area} pixels",
+                    s.painted
+                );
+                assert_eq!(
+                    s.shared_paints,
+                    before + 1,
+                    "scale {scale}, union {union}, frame {f}: not drawn from one recording"
+                );
+                full.repaint();
+                full.render_dirty(&mut |_, _, _| {});
+                same_frames(
+                    &partial,
+                    &full,
+                    &format!("scale {scale}, union {union}, frame {f}"),
+                );
+            }
+        }
+    }
+
     /// Keeps the root's scrollbars shown whatever the clock says: they fade
     /// from half a second after a scroll (`scroll::FADE_DELAY`), at the time
     /// each host paints, and a host painting after another on a loaded
@@ -6171,6 +6466,58 @@ pub(crate) enum Why {
     Watching = 5,
     /// Backing off after a stop (`blitz.loops.stop`).
     Waiting = 6,
+}
+
+/// What a rectangle drawn from a shared recording costs besides its
+/// pixels, in pixels of a whole paint: its renderer reset and dispatched,
+/// the recording culled again, the tile copied out.
+pub(crate) const SHARED_RECT_PX: u64 = 4096;
+
+/// How many tiles a pipe keeps for the next frame, with their buffers.
+const SPARE_TILES: usize = 64;
+
+/// From how many rectangles a frame's damage is recorded once, over their
+/// bounds, and each drawn from that recording, culled: below it, each is
+/// walked on its own, which costs less than recording what lies between.
+const SHARED_FROM: usize = 3;
+
+/// Whether a frame's rectangles drawn from one recording are drawn in one
+/// render of their bounds rather than one each: once they cover a sixth of
+/// the surface. Each rectangle's render has one thread, where a render
+/// that large has vello_cpu's workers; on the sprites example (2560x1428)
+/// the one render was slower up to ~500k pixels painted and faster from
+/// ~800k.
+fn union_pays(rects: &[Rect], w: u32, h: u32) -> bool {
+    let px: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
+    px * UNION_FROM >= w as u64 * h as u64
+}
+
+/// See `union_pays`.
+const UNION_FROM: u64 = 6;
+
+/// The smallest rectangle holding all of `rects`.
+pub(crate) fn bounds_of(rects: &[Rect]) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for r in rects {
+        x0 = x0.min(r.x);
+        y0 = y0.min(r.y);
+        x1 = x1.max(r.x + r.w);
+        y1 = y1.max(r.y + r.h);
+    }
+    if x0 > x1 {
+        return Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+    }
+    Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
 }
 
 /// Draws rectangle `r` of the document into `scene`, whose origin is the

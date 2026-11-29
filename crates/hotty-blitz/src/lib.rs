@@ -4243,6 +4243,89 @@ mod away_tests {
     }
 
     #[test]
+    fn many_sprites_piped_draw_what_a_plain_surface_does() {
+        // Glowing sprites, moved a little each frame: many rectangles,
+        // drawn from one recording, a render each or one for all.
+        let mut doc = String::from(
+            "<style>body{margin:0;background:#123}\
+             .s{position:absolute;left:0;top:0;width:12px;height:12px;border-radius:50%;\
+             background:#fc6;box-shadow:0 0 6px #fc6;transform:var(--t,translate(-40px,-40px))}\
+             </style>",
+        );
+        for i in 0..16 {
+            doc.push_str(&format!("<b id=s{i} class=s></b>"));
+        }
+        for union in [false, true] {
+            let (mut a, mut b) = (host(), host());
+            // The reference: every frame drawn where it is asked for.
+            a.config.away = None;
+            for h in [&mut a, &mut b] {
+                send(h, &[("a", "doc"), ("s", "x")], doc.as_bytes());
+                send(
+                    h,
+                    &[("a", "place"), ("s", "x"), ("c", "120"), ("r", "20")],
+                    b"",
+                );
+                sizes(h);
+                h.surfaces.get_mut("x").unwrap().union = Some(union);
+            }
+            // Slow: it renders away, piped.
+            b.surfaces.get_mut("x").unwrap().pipe_always = true;
+            for f in 0..6 {
+                let ops: Vec<_> = (0..16)
+                    .map(|i| {
+                        let a = i as f64 + f as f64 * 0.6;
+                        let (x, y) = (
+                            20.0 + i as f64 * 36.0 + 8.0 * a.cos(),
+                            100.0 + 60.0 * a.sin(),
+                        );
+                        serde_json::json!({"op": "var", "t": format!("s{i}"), "k": "t",
+                            "v": format!("translate({x:.1}px, {y:.1}px)")})
+                    })
+                    .collect();
+                let ops = rmp_serde::to_vec_named(&serde_json::json!({ "ops": ops })).unwrap();
+                b.costs.insert("x".into(), Duration::from_secs(1));
+                for h in [&mut a, &mut b] {
+                    send(h, &[("a", "delta"), ("s", "x")], &ops);
+                    sizes(h);
+                }
+                b.home_all();
+                b.costs.insert("x".into(), Duration::ZERO);
+                b.home_all();
+                for _ in 0..1000 {
+                    let s = &b.surfaces["x"];
+                    if !s.pipe_pending() && !s.dirty {
+                        break;
+                    }
+                    if s.dirty || s.pipe_done() {
+                        sizes(&mut b);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                assert!(!b.surfaces["x"].pipe_pending());
+                let (fa, fb) = (a.frame("x").unwrap(), b.frame("x").unwrap());
+                assert_eq!((fa.width, fa.height), (fb.width, fb.height));
+                assert!(
+                    fa.rgba == fb.rgba,
+                    "union {union}, frame {f}: the piped frame differs"
+                );
+            }
+            let s = &b.surfaces["x"];
+            assert!(s.pipes_sent() > 0, "nothing piped");
+            assert_eq!(
+                s.union_paints > 0,
+                union,
+                "union {union}: drawn in one render"
+            );
+            assert!(
+                s.shared_paints > 0,
+                "union {union}: not drawn from one recording"
+            );
+        }
+    }
+
+    #[test]
     fn a_delta_waits_for_a_surface_away_and_applies_when_it_is_back() {
         let mut h = host();
         send(
