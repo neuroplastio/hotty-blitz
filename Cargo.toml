@@ -14,7 +14,7 @@ repository = "https://github.com/neuroplastio/hotty-blitz"
 # only programs need. hotty 0.10 is not pushed yet: the pin is a commit of
 # hotty-rs's hotty-0.10 branch in the local clone. To build against a
 # checkout of hotty-rs beside this one: `mise exec -- cargo build --config 'patch."file:///home/toly/code/neuroplastio/hotty-rs/.bare".hotty.path="../hotty-rs/crates/hotty"'`.
-hotty = { git = "file:///home/toly/code/neuroplastio/hotty-rs/.bare", rev = "10cbfed15b2869cf9c64f6f849eb843ff1d55e1b", version = "0.10", default-features = false, features = ["zlib"] }
+hotty = { git = "https://github.com/neuroplastio/hotty-rs", rev = "a5aec6d5a11fd278d2b74a59a038abf4e4dc8bcd", version = "0.10", default-features = false, features = ["zlib"] }
 hotty-blitz = { path = "crates/hotty-blitz" }
 
 # Blitz is pinned by commit. Upgrade in a leg of its own.
