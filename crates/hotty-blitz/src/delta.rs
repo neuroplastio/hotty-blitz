@@ -64,7 +64,25 @@ pub fn apply(
         };
         of.and_then(|id| doc.get_node(id))
             .and_then(|n| n.element_data())
-            .map(|e| e.name.local.to_string())
+            .map(|e| {
+                // Inside SVG or MathML a fragment is foreign content (SPEC
+                // §6.1, Context): a `path` added to a `g` is SVG's.
+                let local = e.name.local.to_string();
+                if e.name.ns == ns!(svg)
+                    && !matches!(local.as_str(), "foreignObject" | "desc" | "title")
+                {
+                    "svg".into()
+                } else if e.name.ns == ns!(mathml)
+                    && !matches!(
+                        local.as_str(),
+                        "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml"
+                    )
+                {
+                    "math".into()
+                } else {
+                    local
+                }
+            })
             .unwrap_or_else(|| "body".into())
     };
     match op {
@@ -270,6 +288,8 @@ fn parse(scratch: &mut BaseDocument, html: &str, context: &str) -> Vec<NodeId> {
     let (wrap_open, wrap_close, depth) = match context {
         "table" | "tbody" | "thead" | "tfoot" => ("<table><tbody>", "</tbody></table>", 2),
         "tr" => ("<table><tbody><tr>", "</tr></tbody></table>", 3),
+        "svg" => ("<svg>", "</svg>", 1),
+        "math" => ("<math>", "</math>", 1),
         "ul" | "ol" | "select" | "datalist" => ("", "", 0),
         _ => ("", "", 0),
     };
