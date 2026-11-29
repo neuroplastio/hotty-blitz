@@ -21,7 +21,7 @@ use blitz_traits::events::{
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::Body;
-use blitz_traits::shell::{ColorScheme, Viewport};
+use blitz_traits::shell::{ColorScheme, PointerCaps, Viewport};
 use hotty::Op;
 use hotty::keys;
 use keyboard_types::{Code, Key as KbKey, Location, Modifiers, NamedKey};
@@ -326,10 +326,11 @@ pub(crate) struct Surface {
     pub(crate) shared_paints: u32,
     #[cfg(test)]
     pub(crate) union_paints: u32,
-    viewport: (u32, u32, f32, bool, bool),
-    /// The user's `prefers-reduced-motion` (Host::set_reduced_motion): the
-    /// viewport takes it at the next render.
-    reduced_motion: bool,
+    viewport: (u32, u32, f32, bool, Media),
+    /// The user's `prefers-reduced-motion` (Host::set_reduced_motion) and
+    /// the device's pointers (Host::set_pointers): the viewport takes them
+    /// at the next render.
+    media: Media,
     /// How long a frame of the display shows (Host::set_refresh_rate):
     /// the cadence of a CSS animation and of a scrollbar's fade.
     frame_interval: std::time::Duration,
@@ -902,7 +903,7 @@ impl Surface {
         font_ctx: FontContext,
         (cols, rows): (u16, u16),
         scroll_axes: u8,
-        reduced_motion: bool,
+        media: Media,
         frame_interval: std::time::Duration,
     ) -> Surface {
         let m = config.metrics;
@@ -914,7 +915,7 @@ impl Surface {
             HtmlDocument::from_html(
                 html,
                 DocumentConfig {
-                    viewport: Some(viewport(w, h, m.scale, dark, reduced_motion)),
+                    viewport: Some(viewport(w, h, m.scale, dark, media)),
                     base_url: Some(base.to_string()),
                     // The host stylesheet (SPEC §8) is the user's: it wins
                     // over Blitz's defaults and loses to the document.
@@ -1011,8 +1012,8 @@ impl Surface {
             shared_paints: 0,
             #[cfg(test)]
             union_paints: 0,
-            viewport: (w, h, m.scale, dark, reduced_motion),
-            reduced_motion,
+            viewport: (w, h, m.scale, dark, media),
+            media,
             frame_interval,
             nav,
             keyboard: false,
@@ -1140,7 +1141,7 @@ impl Surface {
             Why::Changed
         } else if self.redeliver {
             Why::Redeliver
-        } else if self.viewport != (w, h, m.scale, dark, self.reduced_motion)
+        } else if self.viewport != (w, h, m.scale, dark, self.media)
             || self.frame.width != w
             || self.frame.height != h
         {
@@ -1419,11 +1420,11 @@ impl Surface {
         Some((r.width, r.height))
     }
 
-    /// The user's `prefers-reduced-motion`: the document restyles and
-    /// repaints at the next render.
-    pub fn set_reduced_motion(&mut self, reduce: bool) {
-        if self.reduced_motion != reduce {
-            self.reduced_motion = reduce;
+    /// The user's `prefers-reduced-motion` and the device's pointers: the
+    /// document restyles and repaints at the next render.
+    pub fn set_media(&mut self, media: Media) {
+        if self.media != media {
+            self.media = media;
             self.set_dirty();
             self.damage.full = true;
         }
@@ -1449,11 +1450,11 @@ impl Surface {
     }
 
     fn ensure_viewport(&mut self, m: &Metrics, w: u32, h: u32, dark: bool) {
-        let want = (w, h, m.scale, dark, self.reduced_motion);
+        let want = (w, h, m.scale, dark, self.media);
         self.cell = cell_css(m);
         if self.viewport != want {
             self.doc
-                .set_viewport(viewport(w, h, m.scale, dark, self.reduced_motion));
+                .set_viewport(viewport(w, h, m.scale, dark, self.media));
             self.viewport = want;
             self.damage.full = true;
         }
@@ -3892,7 +3893,15 @@ impl Surface {
             keys
         };
         let none = Steps::default();
-        let mut e = drag_event("dragend", String::new(), d.cell, keys, d.steps, none, d.finger);
+        let mut e = drag_event(
+            "dragend",
+            String::new(),
+            d.cell,
+            keys,
+            d.steps,
+            none,
+            d.finger,
+        );
         if let Some(Detail::Drag { cut, .. }) = &mut e.detail {
             *cut = self.v010;
         }
@@ -3907,7 +3916,8 @@ impl Surface {
         self.buttons = MouseEventButtons::None;
         self.press = false;
         let current = (self.slot, self.finger);
-        let keys: Vec<(u64, Option<u32>)> = self.parked.iter().map(|(k, p)| (*k, p.finger)).collect();
+        let keys: Vec<(u64, Option<u32>)> =
+            self.parked.iter().map(|(k, p)| (*k, p.finger)).collect();
         for (key, finger) in keys {
             self.use_slot(key, finger);
             out.extend(self.cancel_drag(Mods::default()));
@@ -4071,11 +4081,6 @@ impl Surface {
                 let scale = f64::from(scale.max(f32::EPSILON));
                 (f64::from(w) / scale, f64::from(h) / scale)
             })
-    }
-
-    /// Whether the pointer whose slot is in use drags.
-    pub fn drags(&self) -> bool {
-        self.drag.is_some()
     }
 
     /// A touch's drag ends before the finger lifts (SPEC §9.1: a second
@@ -5911,10 +5916,30 @@ fn has_fixed_root_children(doc: &BaseDocument) -> bool {
     }
 }
 
-fn viewport(w: u32, h: u32, scale: f32, dark: bool, reduced_motion: bool) -> Viewport {
+fn viewport(w: u32, h: u32, scale: f32, dark: bool, media: Media) -> Viewport {
     let mut v = Viewport::new(w, h, scale, scheme(dark));
-    v.reduced_motion = reduced_motion;
+    v.reduced_motion = media.reduced_motion;
+    let caps = |d: crate::Device| match d {
+        crate::Device::Mouse | crate::Device::Touchpad | crate::Device::Pen => PointerCaps::MOUSE,
+        crate::Device::Touch => PointerCaps::TOUCH,
+    };
+    let p = media.pointers;
+    v.primary_pointer = p.primary.map_or(PointerCaps::NONE, caps);
+    let fine = p.mouse || p.pen;
+    v.any_pointer = PointerCaps {
+        coarse: p.touch || v.primary_pointer.coarse,
+        fine: fine || v.primary_pointer.fine,
+        hover: fine || v.primary_pointer.hover,
+    };
     v
+}
+
+/// What a surface's media features follow besides its size and scheme
+/// (SPEC §8): the user's reduced motion, and the device's pointers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Media {
+    pub reduced_motion: bool,
+    pub pointers: crate::Pointers,
 }
 
 fn scheme(dark: bool) -> ColorScheme {

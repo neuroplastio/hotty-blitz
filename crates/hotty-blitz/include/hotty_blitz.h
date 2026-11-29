@@ -136,81 +136,72 @@ void hotty_host_reset(hotty_host *h, const hotty_effects *fx);
  * until a placement makes it one again. A terminal that deletes the surface
  * instead (a=del) need not call it. */
 void hotty_host_unplaced(hotty_host *h, const char *surface, const hotty_effects *fx);
-/* kind: 0 move, 1 down, 2 up, 3 leave; down and up are the primary button's
- * (SPEC 10.1): pass no other button; other buttons go to
- * hotty_host_button. A press also takes the
- * keyboard from any other surface that has it; its events come through fx.
- * From a press to its release the pointer is the surface's: pass it every
- * move, with x and y counted from its top left even outside it (negative, or
- * past its size), for drags (SPEC 9.1). Pass leave if the pointer is lost
- * before the release: it ends a drag. Pass no touch here, not even a tap: a
- * touch over a surface goes to hotty_host_touch.
- * A surface with v=1 hears hover (SPEC 9.4) from moves, releases and
- * leaves: pass leave whenever the pointer goes off the surface (onto the
- * cells, another surface, a part it lets through, or out of the window).
- * count, for down and up: the platform's count of the press in a run of
- * clicks (GTK's n_press, AppKit's clickCount), 1 for a single one, which the
- * clicks the release makes carry (SPEC 9); 0 when it does not know. Call
- * hotty_host_set_counts once it passes them. Down/up return true when a
- * surface owns or swallows the button. Pass NULL over the cells. */
-bool hotty_host_pointer(hotty_host *h, const char *surface, uint32_t kind, float x, float y,
-                         uint32_t mods, uint32_t count, const hotty_effects *fx);
-/* Other buttons by DOM number (SPEC 9). kind: 1 down, 2 up, 4/5 down/up
- * for a pen barrel or macOS Control-click (button 2). Clear the Control
- * modifier for a Control-click. Pass NULL over the cells. True means the host owns or swallows the press. Pass a captured
- * button's moves to hotty_host_pointer and its release here. If fx->paste
- * runs, read what the middle press pastes and call hotty_host_paste. */
-bool hotty_host_button(hotty_host *h, const char *surface, uint32_t button, uint32_t kind,
-                       float x, float y, uint32_t mods, const hotty_effects *fx);
-void hotty_host_set_middle_paste(hotty_host *h, bool enabled);
-void hotty_host_set_context_menu_on_release(hotty_host *h, bool on_release);
-/* For ContextMenu or Shift+F10 that remains ordinary input after surface
- * key routing, terminal selection shortcuts and the current screen's
- * taken edit commands (SPEC 9 and 10.6). */
-bool hotty_host_menu_key(hotty_host *h, const char *surface, bool shift_f10,
-                         const hotty_effects *fx);
-/* A wheel's turn, a touchpad's scroll or a touch drag at device pixel (x, y)
- * of the surface, by (dx, dy) device pixels: positive scrolls towards the
- * content's end, right and down, a wheel's notch as far as it scrolls the
- * cells. surface NULL or "": over the cells, which makes the gesture the
- * terminal's even where it goes on over a surface. mods as for pointer
- * events; shift turns a vertical wheel horizontal. Returns true if the
- * surface took it: its document scrolled, or overscroll-behavior stopped it
- * there (SPEC 5.3). Otherwise handle it as over the cells beneath (SPEC 9):
- * scrollback, or the program's wheel input. A gesture goes where its first
- * wheel went; wheels within 150 ms of each other are one, and a press ends
- * one. Its events (hover) come through fx; the view it changes (SPEC 9.5)
- * waits for it to come to rest (hotty_host_next_frame). */
-bool hotty_host_wheel(hotty_host *h, const char *surface, float x, float y, float dx, float dy,
-                      uint32_t mods, const hotty_effects *fx);
-/* The wheel gesture under way ended (a touchpad's fingers lifted, or its
- * momentum stopped): the next wheel begins another. */
-void hotty_host_end_gesture(hotty_host *h);
-/* A finger on surface, the one its touch began on, at device pixel (x, y) of
- * it, counted from its top left even outside it. Pass every phase of a touch
- * that begins over a surface (where hotty_host_takes_pointer is true) here,
- * down first, and none of it to hotty_host_pointer. phase: 0 down (the
- * first finger touched), 1 move, 2 up (it lifted), 3 cancel (a second finger
- * touched, or the platform cancelled the touch), 4 long press (the terminal
- * took the touch for one; x and y are where the finger is). mods as for
- * pointer events. Returns whose the touch is:
- *   0 the terminal's: scroll with it (hotty_host_wheel first), or take it
- *     for a long press, as with any touch;
- *   1 undecided: it may still drag, so hold its moves (no scroll yet);
- *   2 the surface's: a drag, or on up a tap, which the surface took as a
- *     click where the finger lifted; do nothing with it.
- * A move past the 8 CSS px tap slop decides an undecided touch: a drag (2)
- * when the touched element opts in to drags and its touch-action allows no
- * pan along the move, else a pan (0), which the terminal scrolls from where
- * the touch began. A second finger is cancel: the rest of the gesture is the
- * terminal's until the next down (SPEC 9.1). A long press (phase 4) over an
- * element with contextmenu in its data-on, or inside one, with neither
- * Shift nor Alt held, sends contextmenu at the finger's cell (SPEC 9.1).
- * A 0.8 session sends press with button 2. Phase 4 returns 2 and the lift
- * makes no click.
- * Anywhere else a long press is the terminal's (0). Events come through fx. */
-uint32_t hotty_host_touch(hotty_host *h, const char *surface, uint32_t phase, float x, float y,
-                          uint32_t mods, const hotty_effects *fx);
+/* Input: one call for each kind of input from a pointing device.
+ *
+ * hotty_host_input takes a mouse's, a pen's, a touchpad's pointer and
+ * buttons, and each finger on a touchscreen; hotty_host_scroll a wheel, a
+ * touchpad's scroll, and a finger's pan the terminal scrolls with;
+ * hotty_host_pinch a touchpad's pinch and rotation. The session's version
+ * decides what the program hears (SPEC 15): in a 0.9 session no pointer,
+ * finger, cut, gesture or wheel events, and a second finger ends a touch.
+ * hotty_host_set_pointers tells which pointers the device has, for the
+ * media features (SPEC 8), in every session.
+ *
+ * Positions are device pixels from the top left of the surface the input
+ * is over or held by, even outside it (negative, or past its size), or from
+ * the top left of the screen's cells for surface NULL. mods are bits: 1
+ * shift, 2 ctrl, 4 alt, 8 super. Events for the program come through fx. */
+
+/* The kind of pointer, as the program hears it (SPEC 9: pointer). A
+ * touchpad is "mouse", its clicks, scrolls and pinches. */
+#define HOTTY_POINTER_MOUSE 0    /* a mouse or a trackpoint */
+#define HOTTY_POINTER_PEN 1      /* a pen or a stylus, its tip and barrel */
+#define HOTTY_POINTER_TOUCH 2    /* a finger on a touchscreen */
+#define HOTTY_POINTER_TOUCHPAD 3 /* a touchpad's pointer and buttons */
+#define HOTTY_POINTER_NONE 255   /* no pointer (hotty_host_set_pointers) */
+
+/* A pointer's phase. */
+#define HOTTY_PHASE_DOWN 0   /* a button pressed, or a finger touched */
+#define HOTTY_PHASE_MOVE 1   /* it moved */
+#define HOTTY_PHASE_UP 2     /* the button released, or the finger lifted */
+#define HOTTY_PHASE_CANCEL 3 /* the platform cancelled the finger, or the
+                                host lost the pointer before the release */
+#define HOTTY_PHASE_HOLD 4   /* the terminal took a finger for a long press */
+#define HOTTY_PHASE_LEAVE 5  /* the mouse or the pen left the surface */
+
+/* hotty_input.flags */
+#define HOTTY_INPUT_CONTEXT 1   /* a secondary down/up is the platform's
+                                   context gesture, not a button: a pen's
+                                   barrel, or Control with the primary on
+                                   macOS (clear ctrl from mods then) */
+#define HOTTY_INPUT_REPORTS 2   /* a finger's down on the cells: the program
+                                   has the terminal report the mouse's
+                                   buttons, in any mode (SPEC 9.6) */
+#define HOTTY_INPUT_AT_SCREEN 4 /* a finger's down on the cells: the
+                                   terminal shows the screen, not its
+                                   scrollback */
+
+typedef struct {
+  uint32_t kind;  /* HOTTY_POINTER_MOUSE, _PEN, _TOUCH or _TOUCHPAD */
+  uint64_t id;    /* a finger's id, the same from its touch to its lift:
+                     GDK's event sequence, AppKit's NSTouch identity, as a
+                     number of the terminal's own; 0 for the mouse, the
+                     pen and the touchpad */
+  uint32_t phase; /* HOTTY_PHASE_* */
+  float x, y;     /* device pixels (above) */
+  uint32_t button;/* down and up of a mouse, pen or touchpad: the button as
+                     the DOM numbers it, 0 primary, 1 middle, 2 secondary,
+                     3 back, 4 forward; 0 for a finger */
+  uint32_t mods;  /* the modifier keys held (above); for a finger, those
+                     held when it touched, then as for a mouse */
+  uint32_t count; /* down and up: the platform's count of the press in a run
+                     of clicks (GTK's n_press, AppKit's clickCount), 1 for
+                     a single one, which the clicks the release makes carry
+                     (SPEC 9); 0 when it does not know (and see
+                     hotty_host_set_counts) */
+  uint32_t flags; /* HOTTY_INPUT_* */
+} hotty_input;
+
 /* A report of the mouse's primary button for a finger in the cells (SPEC
  * 9.6), which the terminal makes as it reports the mouse's: in the
  * program's mode and encoding, selecting nothing. */
@@ -223,34 +214,167 @@ typedef struct {
                     terminal keeps a press for itself, such as shift where
                     shift and a press select (SPEC 9.6) */
 } hotty_mouse;
-/* The most reports one call of hotty_host_cells_touch makes. */
+/* The most reports one call of hotty_host_input makes. */
 #define HOTTY_MOUSE_MAX 4
-/* A finger on the cells, at device pixel (x, y) from the top left of the
- * screen's cells, even outside them. Pass every phase of a touch that
- * begins on the cells here (outside every surface, or where one lets the
- * pointer through), down first; one that begins over a surface goes to
- * hotty_host_touch. phase and mods as for hotty_host_touch. reports: the
- * program has the terminal report the mouse's buttons, in any mode;
- * at_screen: the terminal shows the screen, not its scrollback. Both are
- * read at down: only then does an area the program named with a=touch
- * apply (SPEC 9.6). Returns whose the touch is:
- *   0 the terminal's: it scrolls, taps or long-presses with it, as with
- *     any touch;
- *   1 undecided: it began in an area and may still drag, so hold its moves
- *     (no scroll yet), and take it for no tap;
- *   2 the program's mouse: do nothing with it but the reports.
- * The reports to make, in order, at most HOTTY_MOUSE_MAX, are written to
- * mouse (NULL: none), and their count to *nmouse: a drag's press where the
- * touch began, its moves and its release where the finger lifts; a tap's
- * press and release where it lifted; the release a cancel makes on the
- * cell the finger was last on. A move past the 8 CSS px tap slop decides,
- * along the larger delta, a tie a pan: the program's (2) the way the area
- * drags, else a pan (0), which the terminal scrolls from where the touch
- * began. The events a press on the cells makes (blur, SPEC 10.1) come
- * through fx. */
-uint32_t hotty_host_cells_touch(hotty_host *h, uint32_t phase, float x, float y, uint32_t mods,
-                                bool reports, bool at_screen, hotty_mouse *mouse, size_t *nmouse,
-                                const hotty_effects *fx);
+
+/* One pointer input (SPEC 9, 9.1). surface: the surface it is over, or the
+ * one that holds it (below); NULL over the cells, or for a finger that
+ * began there. Returns whose the input is:
+ *   0 the terminal's;
+ *   1 undecided (a finger only): it may still drag or be part of a
+ *     gesture, so hold its moves, neither scrolling nor taking a long press;
+ *   2 the surface's, or the program's: do nothing else with it.
+ *
+ * The mouse, the pen and a touchpad's pointer: pass every move, down, up and
+ * leave. The primary button's down and up are a click's (SPEC 10.1);
+ * another button, by its DOM number, is the surface's where an element takes
+ * it (SPEC 9: aux, rightbutton, contextmenu), and with HOTTY_INPUT_CONTEXT a
+ * secondary press is the context gesture. From a press the surface takes to
+ * its release the pointer is the surface's: pass it every move, wherever
+ * the pointer is, for drags (SPEC 9.1), and cancel or leave if it is lost
+ * before the release, which ends a drag. A surface with v=1 hears hover
+ * (SPEC 9.4): pass leave when the pointer goes off it (onto the cells,
+ * another surface, a part it lets through, or out of the window). A press
+ * with Alt held is the program's (SPEC 9.2): report it as over the cells.
+ * Down and up return 2 when a surface owns or swallows the button. Pass a
+ * press on the cells too, with surface NULL: it ends what a surface held,
+ * and gives the keyboard back. If fx->paste runs, read what the middle
+ * press pastes and call hotty_host_paste.
+ *
+ * A finger on a surface, where hotty_host_takes_pointer is true: every
+ * phase of it, by its id, down first, with x and y counted from the
+ * surface it touched. Each finger is decided on its own (SPEC 9.1):
+ *   down: 1 where it may drag or make a gesture (SPEC 9.8); 0 where the
+ *     terminal may scroll with it; 2 where it does nothing until it lifts
+ *     (beside a gesture, or a drag).
+ *   move: 1 until it goes past the 8 CSS px tap slop; then 2 if it drags
+ *     (the touched element opts in to drags and its touch-action allows no
+ *     pan along the move, a tie a pan where either pan is allowed) or is a
+ *     gesture's, else 0, a pan, which the terminal scrolls with from where
+ *     it began (hotty_host_scroll, HOTTY_POINTER_TOUCH). A finger the
+ *     terminal scrolls with returns 2 once a gesture takes it over: stop
+ *     its scroll there, with no momentum. Once one finger pans, every other
+ *     finger down is the terminal's (0), to pinch-zoom or pan with.
+ *   up: 2 after a drag, a gesture or a tap (a click where it lifted);
+ *     0 after a pan or a long press.
+ *   cancel: the platform cancelled it; its drag ends (dragend with cut),
+ *     and a gesture it was in ends. The finger is gone.
+ *   hold: the terminal took it for a long press, before it dragged; over an
+ *     element with contextmenu in its data-on, or inside one, with neither
+ *     Shift nor Alt held, it is a contextmenu at the finger's cell and
+ *     returns 2, and the lift makes no click. Elsewhere it is 0.
+ * Two fingers on an element with gesture in its data-on, one of them past
+ * the slop, are a gesture: 2 for both, and neither pinch-zooms nor scrolls.
+ *
+ * A finger on the cells (outside every surface, or where one lets the
+ * pointer through), surface NULL: an area the program named with a=touch
+ * applies to a first finger that touches in it with HOTTY_INPUT_REPORTS
+ * and HOTTY_INPUT_AT_SCREEN set and no Alt (SPEC 9.6). Then 1 until the
+ * slop, and 2, the program's mouse, if it went the way the area drags, or
+ * 0, a pan. The reports to make, in order, at most HOTTY_MOUSE_MAX, are
+ * written to mouse (NULL: none) and their count to *nmouse: a drag's press
+ * where the touch began, its moves and its release where the finger lifts;
+ * a tap's press and release where it lifted; the release a cancel, or a
+ * second finger, makes on the cell the finger was last on. Make them as
+ * the terminal reports the mouse's, in the program's mode and encoding,
+ * selecting nothing. Other fingers on the cells are the terminal's (0).
+ *
+ * The program hears pointer (SPEC 9) before what a down makes when the kind
+ * of pointer is another than it last heard of; a press and a click carry
+ * their kind. */
+uint32_t hotty_host_input(hotty_host *h, const char *surface, const hotty_input *input,
+                          hotty_mouse *mouse, size_t *nmouse, const hotty_effects *fx);
+void hotty_host_set_middle_paste(hotty_host *h, bool enabled);
+void hotty_host_set_context_menu_on_release(hotty_host *h, bool on_release);
+/* For ContextMenu or Shift+F10 that remains ordinary input after surface
+ * key routing, terminal selection shortcuts and the current screen's
+ * taken edit commands (SPEC 9 and 10.6). */
+bool hotty_host_menu_key(hotty_host *h, const char *surface, bool shift_f10,
+                         const hotty_effects *fx);
+
+/* hotty_scroll.unit */
+#define HOTTY_SCROLL_PIXELS 0 /* CSS pixels */
+#define HOTTY_SCROLL_LINES 1  /* lines: a cell's height down, its width across */
+#define HOTTY_SCROLL_PAGES 2  /* pages: the height or the width of what the
+                                 wheel is over */
+/* hotty_scroll.phase */
+#define HOTTY_SCROLL_NONE 0     /* a wheel's notch, with no phase */
+#define HOTTY_SCROLL_BEGIN 1    /* the fingers touched the touchpad */
+#define HOTTY_SCROLL_UPDATE 2
+#define HOTTY_SCROLL_END 3      /* the fingers lifted */
+#define HOTTY_SCROLL_MOMENTUM 4 /* the platform's momentum after a fling */
+
+typedef struct {
+  uint32_t kind;    /* HOTTY_POINTER_MOUSE for a wheel, _TOUCHPAD for its
+                       scroll, _TOUCH for a finger's pan */
+  float x, y;       /* the pointer, or the finger, in device pixels */
+  double dx, dy;    /* positive towards the content's end: right, down */
+  uint32_t unit;    /* HOTTY_SCROLL_PIXELS, _LINES or _PAGES */
+  bool precise;     /* the device scrolls by pixels (a touchpad, a wheel
+                       that turns freely), not by notches; guess where the
+                       platform does not say */
+  uint32_t phase;   /* HOTTY_SCROLL_* */
+  float vx, vy;     /* at HOTTY_SCROLL_END, the fingers' velocity as they
+                       lifted, CSS px a second; 0 otherwise. The host adds
+                       no momentum of its own (SPEC 9.9) */
+  uint32_t mods;
+} hotty_scroll;
+
+/* A wheel's turn, a touchpad's scroll or a finger's pan over surface (NULL
+ * or "": over the cells, which makes the gesture the terminal's even where
+ * it goes on over a surface). Returns true if the surface took it: its
+ * document scrolled, overscroll-behavior stopped it there (SPEC 5.3), or
+ * an element with wheel in its data-on took it (SPEC 9.9), which the
+ * program hears summed, at most once a frame, in CSS pixels. Otherwise
+ * handle it as over the cells beneath (SPEC 9): scrollback, or the
+ * program's wheel input. Offer a scroll with Ctrl held here first, and zoom
+ * only when it is not taken. A gesture goes where its first scroll went:
+ * scrolls with no phase within 150 ms of each other are one, a press or the
+ * pointer leaving ends one, and so does HOTTY_SCROLL_END. Shift turns a
+ * wheel's vertical delta horizontal but for an element's wheel. Its events
+ * (hover) come through fx; the view it changes (SPEC 9.5) waits for it to
+ * come to rest (hotty_host_next_frame). */
+bool hotty_host_scroll(hotty_host *h, const char *surface, const hotty_scroll *scroll,
+                       const hotty_effects *fx);
+
+/* hotty_pinch.phase: 0 begin, 1 update, 2 end, 3 cancel. */
+typedef struct {
+  uint32_t phase;
+  float x, y;       /* the pointer, in device pixels of the surface */
+  double scale;     /* since the begin: the fingers' spread over their spread
+                       then, 1 at the begin (GTK's scale; AppKit: 1 plus the
+                       magnification summed since the begin) */
+  double angle;     /* since the begin, in degrees, clockwise as the user
+                       sees it, counted on past a whole turn (GTK's angle
+                       delta summed, in degrees; AppKit: minus the rotation
+                       summed, since it counts counter-clockwise) */
+  float dx, dy;     /* how far the fingers' centre moved since the last call,
+                       in device pixels, where the platform says (GTK's
+                       touchpad pinch); 0 where it does not (AppKit) */
+  uint32_t mods;
+} hotty_pinch;
+
+/* A touchpad's pinch or rotation over surface (SPEC 9.8): pass each of its
+ * phases, begin first. Returns true if it is the program's: at the begin,
+ * the pointer is over an element with gesture in its data-on, or inside
+ * one, which hears gesturestart, a gesture at most once a frame, and
+ * gestureend. The pointer is the gesture's until the end. Returns false
+ * when it is the terminal's (a zoom, where it zooms): over any other
+ * element, in a 0.9 session, or after a begin that was not taken. */
+bool hotty_host_pinch(hotty_host *h, const char *surface, const hotty_pinch *pinch,
+                      const hotty_effects *fx);
+
+/* The pointers of the device the terminal draws on (SPEC 8, HOST.md 4.2), for
+ * the media features pointer, any-pointer, hover and any-hover, in every
+ * surface and every session. primary: HOTTY_POINTER_MOUSE or _TOUCHPAD where
+ * the device has a mouse, a touchpad or a trackpoint (fine, and it hovers),
+ * _PEN for a tablet driven by its pen, _TOUCH where a touchscreen is all it
+ * has (coarse, no hover), HOTTY_POINTER_NONE where it has none. mouse, pen,
+ * touch: whether the device has each (any-pointer, any-hover). A new host
+ * has a mouse's, as when the terminal cannot tell. A change draws every
+ * surface again at the next hotty_host_render, as a new theme does. The
+ * program hears nothing of it. */
+void hotty_host_set_pointers(hotty_host *h, uint32_t primary, bool mouse, bool pen, bool touch);
 /* A key for the focused surface as the user pressed it, offered first,
  * before the terminal's own shortcuts and the bindings that translate keys
  * (SPEC 10.4). A press has up to two names, UTF-8, as myelin key names
@@ -329,7 +453,7 @@ bool hotty_host_takes_pointer(hotty_host *h, const char *surface, float x, float
  * list the feature "passthrough" (SPEC 4). */
 void hotty_host_set_passthrough(hotty_host *h, bool on);
 /* The terminal passes its platform's count of each press to
- * hotty_host_pointer: the capabilities then list the feature "count" (SPEC
+ * hotty_host_input: the capabilities then list the feature "count" (SPEC
  * 4, 9). */
 void hotty_host_set_counts(hotty_host *h, bool on);
 /* The terminal draws backdrops under the cells (hotty 0.6, V6-06): a

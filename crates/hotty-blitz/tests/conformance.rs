@@ -9,8 +9,8 @@ use common::read_body;
 use hotty::host::{Output, Splitter};
 use hotty::{Control, Message};
 use hotty_blitz::{
-    CellsTouch, Config, CopyKey, Effect, Host, Key, KeyName, KeySettings, Mods, MouseReport,
-    PointerKind, Touch, TouchPhase,
+    Config, CopyKey, Device, Effect, Host, Key, KeyName, KeySettings, Mods, MouseReport, Phase,
+    PinchInput, PinchPhase, PointerInput, PointerKind, ScrollInput, ScrollPhase, ScrollUnit, Touch,
 };
 use serde_json::Value;
 
@@ -36,8 +36,11 @@ struct Mouse {
     context_primary: bool,
     alt_screen: bool,
     alt_taken: Vec<String>,
-    /// The finger of touch steps.
-    finger: Finger,
+    /// The fingers of touch steps, by the vectors' labels.
+    fingers: std::collections::BTreeMap<u64, Finger>,
+    /// A touchpad's pinch under way (pinch steps): the surface, where its
+    /// centre has moved to, in device pixels, and its last transform.
+    pinch: Option<(String, (f32, f32), f64, f64)>,
     /// The edit commands the program took (`a=edit`, SPEC §10.6), which
     /// the runner keeps as a terminal does.
     taken: Vec<String>,
@@ -130,6 +133,74 @@ fn events(msgs: &[Message]) -> Vec<&Message> {
     msgs.iter().filter(|c| c.get("a") == Some("ev")).collect()
 }
 
+/// What a step's events are compared as (conformance/README, Per frame): a
+/// run of `gesture` events of one surface and `t` as its last, and a run of
+/// `wheel` events of one surface, `t`, `mods` and `precise` as one, its
+/// `dx` and `dy` summed.
+fn per_frame(got: &[&Message]) -> Result<Vec<(Control, Value)>, String> {
+    let mut out: Vec<(Control, Value)> = Vec::new();
+    for g in got {
+        let body = read_body(&g.payload).unwrap_or(Value::Null);
+        let e = g.get("e").unwrap_or("");
+        if let Some((last, lb)) = out.last_mut()
+            && last.get("e") == Some(e)
+            && last.get("s") == g.get("s")
+            && last.get("t") == g.get("t")
+        {
+            if e == "gesture" {
+                *lb = body;
+                continue;
+            }
+            if e == "wheel" && lb["mods"] == body["mods"] && lb["precise"] == body["precise"] {
+                let sum = |k: &str| {
+                    Value::from(lb[k].as_f64().unwrap_or(0.0) + body[k].as_f64().unwrap_or(0.0))
+                };
+                let (dx, dy) = (sum("dx"), sum("dy"));
+                *lb = body;
+                lb["dx"] = dx;
+                lb["dy"] = dy;
+                continue;
+            }
+        }
+        out.push((g.control.clone(), body));
+    }
+    Ok(out)
+}
+
+/// A detail's value against the vector's (conformance/README): equal as
+/// values, each of its type; a float within 1% of the vector's, or 0.01
+/// under 1; a wheel's `dx` and `dy` written in cells.
+fn same_detail(e: &str, got: &Value, want: &Value) -> bool {
+    let (Some(g), Some(w)) = (got.as_object(), want.as_object()) else {
+        return got == want;
+    };
+    if g.len() != w.len() {
+        return false;
+    }
+    let m = Config::default().metrics;
+    let cellcss = (
+        f64::from(m.cell_w) / f64::from(m.scale),
+        f64::from(m.cell_h) / f64::from(m.scale),
+    );
+    w.iter().all(|(k, wv)| {
+        let Some(gv) = g.get(k) else {
+            return false;
+        };
+        match (gv.as_f64(), wv.as_f64()) {
+            (Some(a), Some(b)) if wv.is_f64() && gv.is_f64() => {
+                let b = match (e, k.as_str()) {
+                    ("wheel", "dx") => b * cellcss.0,
+                    ("wheel", "dy") => b * cellcss.1,
+                    _ => b,
+                };
+                let room = if b.abs() < 1.0 { 0.01 } else { b.abs() * 0.01 };
+                (a - b).abs() <= room
+            }
+            _ => gv == wv,
+        }
+    })
+}
+
 /// Every event a step sent, against its `events`, in order (absent: not
 /// checked).
 fn check_events(step: &Value, got: &[&Message]) -> Result<(), String> {
@@ -137,10 +208,8 @@ fn check_events(step: &Value, got: &[&Message]) -> Result<(), String> {
         return Ok(());
     };
     let want = want.as_array().unwrap();
-    let show = |c: &&Message| {
-        let body = read_body(&c.payload).map_or_else(|e| e, |b| b.to_string());
-        format!("{} {body}", c.control.to_string())
-    };
+    let got = per_frame(got)?;
+    let show = |(c, b): &(Control, Value)| format!("{c} {b}");
     if got.len() != want.len() {
         return Err(format!(
             "want {} event(s), got {}: [{}]",
@@ -150,15 +219,15 @@ fn check_events(step: &Value, got: &[&Message]) -> Result<(), String> {
         ));
     }
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let e = g.0.get("e").unwrap_or("");
         for (k, v) in w.as_object().unwrap() {
             if k == "detail" {
                 // Equal as values, each of its type (conformance/README):
                 // an int is not a float, whole or not.
-                let body = read_body(&g.payload)?;
-                if &body != v {
+                if !same_detail(e, &g.1, v) {
                     return Err(format!("event {}: detail want {v}, got {}", i + 1, show(g)));
                 }
-            } else if g.get(k) != v.as_str() {
+            } else if g.0.get(k) != v.as_str() {
                 // `null` is a key the event must not have (README).
                 return Err(format!("event {}: {k} want {v}, got {}", i + 1, show(g)));
             }
@@ -217,10 +286,17 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
             // is left first, as a terminal leaves it (SPEC §9.4).
             if mouse.down.is_none() && !mouse.surface.is_empty() && mouse.surface != s {
                 let old = std::mem::take(&mut mouse.surface);
-                append(
-                    host.pointer(&old, PointerKind::Leave, 0.0, 0.0, mods(step)),
-                    &mut sent,
+                let o = mouse_input(
+                    host,
+                    &old,
+                    Phase::Leave,
+                    (0.0, 0.0),
+                    0,
+                    mods(step),
+                    0,
+                    false,
                 );
+                append(o.effects, &mut sent);
             }
             mouse.surface = s;
             (mouse.x, mouse.y) = (x, y);
@@ -235,10 +311,17 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
             mouse.down = None;
             mouse.buttons.clear();
             mouse.context_primary = false;
-            append(
-                host.pointer(&old, PointerKind::Leave, 0.0, 0.0, mods(step)),
-                &mut sent,
+            let o = mouse_input(
+                host,
+                &old,
+                Phase::Leave,
+                (0.0, 0.0),
+                0,
+                mods(step),
+                0,
+                false,
             );
+            append(o.effects, &mut sent);
             return check_events(step, &events(&from_host(&sent)?));
         }
         other => return Err(format!("unknown pointer {other}")),
@@ -270,25 +353,31 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
         ..modifiers
     };
     let surface = if through { "" } else { &mouse.surface };
+    let at = (mouse.x, mouse.y);
+    let phase = match kind {
+        PointerKind::Down => Phase::Down,
+        PointerKind::Up => Phase::Up,
+        _ => Phase::Move,
+    };
     let out = match kind {
-        PointerKind::Move if through && mouse.buttons.is_empty() => host.pointer_routed(
-            &mouse.surface,
-            PointerKind::Leave,
-            mouse.x,
-            mouse.y,
-            modifiers,
-            count,
-        ),
-        PointerKind::Down | PointerKind::Up if button != 0 || context_click => host.button(
-            surface,
-            if context_click { 2 } else { button },
-            kind,
-            mouse.x,
-            mouse.y,
-            button_mods,
-            context_click,
-        ),
-        _ => host.pointer_routed(surface, kind, mouse.x, mouse.y, modifiers, count),
+        PointerKind::Move if through && mouse.buttons.is_empty() => {
+            let s = mouse.surface.clone();
+            mouse_input(host, &s, Phase::Leave, at, 0, modifiers, count, false)
+        }
+        PointerKind::Down | PointerKind::Up if button != 0 || context_click => {
+            let b = if context_click { 2 } else { button };
+            mouse_input(
+                host,
+                surface,
+                phase,
+                at,
+                b,
+                button_mods,
+                count,
+                context_click,
+            )
+        }
+        _ => mouse_input(host, surface, phase, at, 0, modifiers, count, false),
     };
     let first = mouse.buttons.is_empty();
     match kind {
@@ -364,10 +453,45 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
     };
     let mut terminal = false;
     let mut sent = Vec::new();
-    for by in moves {
-        let dx = by[0].as_f64().unwrap() as f32 * m.cell_w as f32;
-        let dy = by[1].as_f64().unwrap() as f32 * m.cell_h as f32;
-        let out = host.wheel(&surface, mouse.x, mouse.y, dx, dy, mods(step));
+    // A touchpad's pixels, or a notched wheel's lines (SPEC §9.9).
+    let precise = step.get("precise").and_then(Value::as_bool);
+    let (cw, ch) = (
+        f64::from(m.cell_w) / f64::from(m.scale),
+        f64::from(m.cell_h) / f64::from(m.scale),
+    );
+    let wheel = |dx: f64, dy: f64, phase: ScrollPhase| ScrollInput {
+        device: if precise == Some(true) {
+            Device::Touchpad
+        } else {
+            Device::Mouse
+        },
+        x: mouse.x,
+        y: mouse.y,
+        dx,
+        dy,
+        unit: if precise == Some(false) {
+            ScrollUnit::Lines
+        } else {
+            ScrollUnit::Pixels
+        },
+        precise: precise == Some(true),
+        phase,
+        mods: mods(step),
+        ..ScrollInput::default()
+    };
+    for (i, by) in moves.into_iter().enumerate() {
+        let (c, r) = (by[0].as_f64().unwrap(), by[1].as_f64().unwrap());
+        let (dx, dy) = if precise == Some(false) {
+            (c, r)
+        } else {
+            (c * cw, r * ch)
+        };
+        let phase = match precise {
+            Some(true) if i == 0 => ScrollPhase::Begin,
+            Some(true) => ScrollPhase::Update,
+            _ => ScrollPhase::None,
+        };
+        let out = host.scroll(&surface, &wheel(dx, dy, phase));
         terminal |= !out.taken;
         for e in out.effects {
             if let Effect::Reply(b) = e {
@@ -375,7 +499,8 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
             }
         }
     }
-    host.end_gesture();
+    // The gesture ends before the next step.
+    host.scroll(&surface, &wheel(0.0, 0.0, ScrollPhase::End));
     host.render_dirty(&mut |_, _, _| {});
     for e in host.take_events() {
         if let Effect::Reply(b) = e {
@@ -397,15 +522,58 @@ fn cell_centre(step: &Value) -> (f32, f32) {
     )
 }
 
-/// A finger, as hottyterm passes a touch (conformance/README): a touch that
-/// begins over a surface, where it takes the pointer, goes to `Host::touch`
-/// phase by phase, and one on the screen's cells (a step without `s`) to
-/// `Host::cells_touch`, told whether the program reads the mouse; one the
-/// terminal is given back scrolls as a wheel would, the content following
-/// the finger from where the terminal last scrolled with it (the moves it
-/// held while the touch was undecided included). A move is one jump. A
-/// touch with `s` that the surface lets through is the terminal's: the
-/// runner does not know which of the screen's cells it is on.
+/// A mouse's input, as hottyterm passes it: over `surface`, or the cells
+/// where it is empty.
+#[allow(clippy::too_many_arguments)]
+fn mouse_input(
+    host: &mut Host,
+    surface: &str,
+    phase: Phase,
+    at: (f32, f32),
+    button: u32,
+    mods: Mods,
+    count: u32,
+    context: bool,
+) -> hotty_blitz::InputOutcome {
+    host.input(
+        (!surface.is_empty()).then_some(surface),
+        &PointerInput {
+            device: Device::Mouse,
+            phase,
+            x: at.0,
+            y: at.1,
+            button,
+            mods,
+            count,
+            context,
+            ..PointerInput::default()
+        },
+    )
+}
+
+/// Where a touch step's `at` is, in device pixels of its surface: an
+/// element's centre, as it is, so that a move as far across as down stays
+/// exactly so (conformance/README), or a cell's.
+fn touch_at(host: &Host, s: Option<&str>, step: &Value) -> Result<(f32, f32), String> {
+    match (step["at"].as_str(), s) {
+        (Some(id), Some(s)) => host
+            .element_centre(s, id)
+            .ok_or(format!("no element #{id} to touch")),
+        _ => Ok(cell_centre(step)),
+    }
+}
+
+/// A finger, as hottyterm passes a touch (conformance/README): each by its
+/// label, which is its id. A touch that begins over a surface, where it
+/// takes the pointer, goes to `Host::input` with the surface, and one on
+/// the screen's cells (a step without `s`) with none, told whether the
+/// program reads the mouse; one the terminal is given back scrolls as a
+/// finger's pan does (`Host::scroll`), the content following the finger
+/// from where the terminal last scrolled with it (the moves it held while
+/// the touch was undecided included). A move is one jump. A touch with `s`
+/// that the surface lets through is the terminal's: the runner does not
+/// know which of the screen's cells it is on. What the step owes the next
+/// frame (a gesture's transform) is read after it.
 fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), String> {
     host.render_dirty(&mut |_, _, _| {});
     let mut sent = Vec::new();
@@ -419,62 +587,66 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
     };
     let mut terminal = false;
     let reports = mouse.reports;
-    let f = &mut mouse.finger;
-    // A phase of a touch on the cells: what the program hears of it, and
-    // whose the touch is then, the program's mouse counting as a surface.
-    let mut cells = |host: &mut Host, phase, at: (f32, f32), sent: &mut Vec<u8>| {
-        let out = host.cells_touch(phase, at.0, at.1, mods(step), reports, true);
+    let label = step["finger"].as_u64().unwrap_or(0);
+    let m = Config::default().metrics;
+    // A phase of the finger: what the program hears of it, and whose the
+    // touch is then, the program's mouse counting as a surface's.
+    let mut phase_of = |host: &mut Host, f: &Finger, phase: Phase, sent: &mut Vec<u8>| {
+        if !f.cells && f.surface.is_empty() {
+            return Touch::Terminal;
+        }
+        let out = host.input(
+            (!f.cells).then_some(f.surface.as_str()),
+            &PointerInput {
+                device: Device::Touch,
+                id: label,
+                phase,
+                x: f.at.0,
+                y: f.at.1,
+                mods: mods(step),
+                reports,
+                at_screen: true,
+                ..PointerInput::default()
+            },
+        );
         keep(out.effects, sent);
         reported.extend(out.mouse);
-        match out.touch {
-            CellsTouch::Terminal => Touch::Terminal,
-            CellsTouch::Undecided => Touch::Undecided,
-            CellsTouch::Mouse => Touch::Surface,
-        }
+        out.touch
     };
     match step["touch"].as_str().unwrap() {
         "down" => {
-            let at = cell_centre(step);
-            match step.get("s").and_then(Value::as_str) {
+            let s = step.get("s").and_then(Value::as_str);
+            let at = touch_at(host, s, step)?;
+            let f = match s {
                 Some(s) => {
                     let over = host.is_placed(s) && host.takes_pointer(s, at.0, at.1);
-                    *f = Finger {
+                    Finger {
                         surface: if over { s.to_string() } else { String::new() },
                         cells: false,
                         at,
                         from: at,
-                    };
-                    if over {
-                        let out = host.touch(&f.surface, TouchPhase::Down, at.0, at.1, mods(step));
-                        keep(out.effects, &mut sent);
                     }
                 }
-                None => {
-                    *f = Finger {
-                        surface: String::new(),
-                        cells: true,
-                        at,
-                        from: at,
-                    };
-                    cells(host, TouchPhase::Down, at, &mut sent);
-                }
-            }
+                None => Finger {
+                    surface: String::new(),
+                    cells: true,
+                    at,
+                    from: at,
+                },
+            };
+            phase_of(host, &f, Phase::Down, &mut sent);
+            mouse.fingers.insert(label, f);
         }
         "move" => {
-            f.at = cell_centre(step);
-            let touch = if f.cells {
-                cells(host, TouchPhase::Move, f.at, &mut sent)
-            } else if f.surface.is_empty() {
-                Touch::Terminal
-            } else {
-                let out = host.touch(&f.surface, TouchPhase::Move, f.at.0, f.at.1, mods(step));
-                keep(out.effects, &mut sent);
-                out.touch
+            let Some(mut f) = mouse.fingers.remove(&label) else {
+                return Err(format!("finger {label} is not down"));
             };
+            let s = (!f.surface.is_empty()).then(|| f.surface.clone());
+            f.at = touch_at(host, s.as_deref().or(step["s"].as_str()), step)?;
+            let touch = phase_of(host, &f, Phase::Move, &mut sent);
             match touch {
                 Touch::Terminal => {
                     let (dx, dy) = (f.at.0 - f.from.0, f.at.1 - f.from.1);
-                    let m = Config::default().metrics;
                     let moves = (dx.abs() / m.cell_w as f32)
                         .max(dy.abs() / m.cell_h as f32)
                         .ceil()
@@ -483,7 +655,18 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
                     for i in 1..=moves {
                         let t = i as f32 / n;
                         let (x, y) = (f.from.0 + dx * t, f.from.1 + dy * t);
-                        let out = host.wheel(&f.surface, x, y, -dx / n, -dy / n, Mods::default());
+                        let out = host.scroll(
+                            &f.surface,
+                            &ScrollInput {
+                                device: Device::Touch,
+                                x,
+                                y,
+                                dx: f64::from(-dx / n / m.scale),
+                                dy: f64::from(-dy / n / m.scale),
+                                precise: true,
+                                ..ScrollInput::default()
+                            },
+                        );
                         keep(out.effects, &mut sent);
                         terminal |= !out.taken;
                     }
@@ -492,38 +675,108 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
                 Touch::Surface => f.from = f.at,
                 Touch::Undecided => {}
             }
+            mouse.fingers.insert(label, f);
         }
         "up" => {
-            if f.cells {
-                cells(host, TouchPhase::Up, f.at, &mut sent);
-            } else if !f.surface.is_empty() {
-                let out = host.touch(&f.surface, TouchPhase::Up, f.at.0, f.at.1, mods(step));
+            if let Some(f) = mouse.fingers.remove(&label) {
+                phase_of(host, &f, Phase::Up, &mut sent);
+                let out = host.scroll(
+                    &f.surface,
+                    &ScrollInput {
+                        device: Device::Touch,
+                        phase: ScrollPhase::End,
+                        ..ScrollInput::default()
+                    },
+                );
                 keep(out.effects, &mut sent);
             }
-            host.end_gesture();
-            *f = Finger::default();
         }
         // The finger stays down until the host takes the touch as a long
         // press: the runner tells the host the gesture directly, where the
         // finger is. On the cells it is the terminal's own.
         "hold" => {
-            if f.cells {
-                cells(host, TouchPhase::LongPress, f.at, &mut sent);
-            } else if !f.surface.is_empty() {
-                let out = host.touch(
-                    &f.surface,
-                    TouchPhase::LongPress,
-                    f.at.0,
-                    f.at.1,
-                    mods(step),
-                );
-                keep(out.effects, &mut sent);
+            if let Some(f) = mouse.fingers.remove(&label) {
+                phase_of(host, &f, Phase::Hold, &mut sent);
+                mouse.fingers.insert(label, f);
             }
         }
         other => return Err(format!("unknown touch {other}")),
     }
+    host.render_dirty(&mut |_, _, _| {});
+    keep(host.take_events(), &mut sent);
     check_terminal(step, terminal)?;
     check_mouse(step, &reported)?;
+    check_events(step, &events(&from_host(&sent)?))
+}
+
+/// A touchpad's pinch where the mouse is (conformance/README), as GTK's
+/// touchpad pinch reports it: the scale and the angle since the begin, and
+/// how far the fingers' centre moved since the last update.
+fn pinch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), String> {
+    host.render_dirty(&mut |_, _, _| {});
+    let m = Config::default().metrics;
+    let mut sent = Vec::new();
+    let phase = match step["pinch"].as_str().unwrap() {
+        "begin" => PinchPhase::Begin,
+        "update" => PinchPhase::Update,
+        "end" => PinchPhase::End,
+        other => return Err(format!("unknown pinch {other}")),
+    };
+    if phase == PinchPhase::Begin {
+        let over =
+            host.is_placed(&mouse.surface) && host.takes_pointer(&mouse.surface, mouse.x, mouse.y);
+        let s = if over {
+            mouse.surface.clone()
+        } else {
+            String::new()
+        };
+        mouse.pinch = Some((s, (0.0, 0.0), 1.0, 0.0));
+    }
+    let Some((surface, moved, scale, angle)) = mouse.pinch.clone() else {
+        return Err("no pinch under way".into());
+    };
+    let (scale, angle, now) = match phase {
+        PinchPhase::Update => {
+            let by = &step["by"];
+            let (c, r) = (by[0].as_f64().unwrap_or(0.0), by[1].as_f64().unwrap_or(0.0));
+            (
+                step["scale"].as_f64().unwrap_or(scale),
+                step["angle"].as_f64().unwrap_or(angle),
+                (
+                    (c * f64::from(m.cell_w)) as f32,
+                    (r * f64::from(m.cell_h)) as f32,
+                ),
+            )
+        }
+        _ => (scale, angle, moved),
+    };
+    if !surface.is_empty() {
+        let out = host.pinch(
+            &surface,
+            &PinchInput {
+                phase,
+                x: mouse.x,
+                y: mouse.y,
+                scale,
+                angle,
+                dx: now.0 - moved.0,
+                dy: now.1 - moved.1,
+                mods: mods(step),
+            },
+        );
+        for e in out.effects {
+            if let Effect::Reply(b) = e {
+                sent.extend(b);
+            }
+        }
+    }
+    mouse.pinch = (phase != PinchPhase::End).then_some((surface, now, scale, angle));
+    host.render_dirty(&mut |_, _, _| {});
+    for e in host.take_events() {
+        if let Effect::Reply(b) = e {
+            sent.extend(b);
+        }
+    }
     check_events(step, &events(&from_host(&sent)?))
 }
 
@@ -918,6 +1171,8 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
         pointer_step(host, mouse, step)
     } else if step.get("touch").is_some() {
         touch_step(host, mouse, step)
+    } else if step.get("pinch").is_some() {
+        pinch_step(host, mouse, step)
     } else if step.get("key").is_some() {
         key_step(host, mouse, step)
     } else if let Some(text) = step["primary"].as_str() {
@@ -1087,7 +1342,8 @@ fn protocol_vectors() {
         // commands, shows menus, draws backdrops and reports the mouse as
         // hottyterm does, and hotty-blitz sends hover, scrolls, takes touch,
         // drags in steps, takes drop targets, tells `view`, keeps a history
-        // for its text fields and speaks 0.9 as well.
+        // for its text fields, takes a touchpad's pinch and how its fingers move,
+        // and speaks 0.9 as well.
         let has = |r: &Value| {
             matches!(
                 r.as_str(),
@@ -1107,6 +1363,8 @@ fn protocol_vectors() {
                         | "view"
                         | "pressed"
                         | "speaks-0.9"
+                        | "pinch"
+                        | "pinch-pan"
                         | "middle-paste"
                         | "paste-field"
                         | "menu-key"

@@ -5,8 +5,8 @@
 
 use crate::trace::{self, Arg};
 use crate::{
-    CellsTouch, Config, CopyKey, Damage, Effect, Host, Metrics, Mods, PointerKind, Rgb, Theme,
-    Touch, TouchPhase,
+    Config, CopyKey, Damage, Device, Effect, Host, Metrics, Mods, Phase, PinchInput, PinchPhase,
+    PointerInput, PointerKind, Pointers, Rgb, ScrollInput, ScrollPhase, ScrollUnit, Theme, Touch,
 };
 use hotty::Message;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -656,105 +656,300 @@ fn mods(bits: u32) -> Mods {
     }
 }
 
-/// A pointer event at surface pixel `(x, y)`. `kind`: 0 move, 1 down, 2 up, 3 leave;
-/// down and up are the primary button's (SPEC §10.1): pass no other button,
-/// and no touch, which goes to `hotty_host_touch`; other buttons go to
-/// `hotty_host_button`. `mods`: 1 shift, 2 ctrl,
-/// 4 alt, 8 super. A press also takes the keyboard
-/// from any other surface that has it (SPEC §10.1): its events come through
-/// `fx` too. From a press to its release the pointer is the surface's, for
-/// drags (SPEC §9.1): every move comes here, with `(x, y)` counted from its
-/// top left even outside it; `leave` before the release ends a drag.
-/// A surface with `v=1` hears `hover` (SPEC §9.4) from moves, releases and
-/// leaves: pass `leave` whenever the pointer goes off the surface (onto the
-/// cells, another surface, a part it lets through, or out of the window).
-/// `count`, for down and up: the platform's count of the press in a run of
-/// clicks (GTK's n_press, AppKit's clickCount), 1 for a single one, which
-/// the clicks the release makes carry (SPEC §9); 0 when it does not know.
-/// Call `hotty_host_set_counts` once it passes them.
+/// The kind of pointer of an input (SPEC §9: `pointer`).
+pub const HOTTY_POINTER_MOUSE: u32 = 0;
+pub const HOTTY_POINTER_PEN: u32 = 1;
+pub const HOTTY_POINTER_TOUCH: u32 = 2;
+pub const HOTTY_POINTER_TOUCHPAD: u32 = 3;
+/// No pointer at all (`hotty_host_set_pointers`).
+pub const HOTTY_POINTER_NONE: u32 = 255;
+
+/// A pointer's phase (`hotty_input`).
+pub const HOTTY_PHASE_DOWN: u32 = 0;
+pub const HOTTY_PHASE_MOVE: u32 = 1;
+pub const HOTTY_PHASE_UP: u32 = 2;
+pub const HOTTY_PHASE_CANCEL: u32 = 3;
+pub const HOTTY_PHASE_HOLD: u32 = 4;
+pub const HOTTY_PHASE_LEAVE: u32 = 5;
+
+/// `hotty_input`'s flags.
+pub const HOTTY_INPUT_CONTEXT: u32 = 1;
+pub const HOTTY_INPUT_REPORTS: u32 = 2;
+pub const HOTTY_INPUT_AT_SCREEN: u32 = 4;
+
+/// One pointer input: see `hotty_host_input` and include/hotty_blitz.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HottyInput {
+    pub kind: u32,
+    pub id: u64,
+    pub phase: u32,
+    pub x: f32,
+    pub y: f32,
+    pub button: u32,
+    pub mods: u32,
+    pub count: u32,
+    pub flags: u32,
+}
+
+fn device(kind: u32) -> Device {
+    match kind {
+        HOTTY_POINTER_PEN => Device::Pen,
+        HOTTY_POINTER_TOUCH => Device::Touch,
+        HOTTY_POINTER_TOUCHPAD => Device::Touchpad,
+        _ => Device::Mouse,
+    }
+}
+
+/// One pointer input, a mouse's, a pen's, a touchpad's or a finger's (SPEC
+/// §9, §9.1): see include/hotty_blitz.h and `Host::input`. Returns whose
+/// it is: 0 the terminal's, 1 undecided, 2 the surface's (for the mouse,
+/// the surface took it). In the cells, the mouse reports a finger makes go
+/// to `mouse` (at most `HOTTY_MOUSE_MAX`), their count to `*nmouse`.
 ///
 /// # Safety
-/// `h` and `surface` must be valid; `fx` may be null.
+/// `h` and `input` must be valid; `surface` NUL-terminated or null over the
+/// cells; `mouse`, `nmouse` and `fx` may be null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hotty_host_pointer(
+pub unsafe extern "C" fn hotty_host_input(
     h: *mut HottyHost,
     surface: *const c_char,
-    kind: u32,
-    x: f32,
-    y: f32,
-    mod_bits: u32,
-    count: u32,
+    input: *const HottyInput,
+    mouse: *mut HottyMouse,
+    nmouse: *mut usize,
+    fx: *const HottyEffects,
+) -> u32 {
+    if let Some(n) = unsafe { nmouse.as_mut() } {
+        *n = 0;
+    }
+    let Some(i) = (unsafe { input.as_ref() }).copied() else {
+        return 0;
+    };
+    let surface = unsafe { name(surface) }.filter(|s| !s.is_empty());
+    let fx = unsafe { fx.as_ref() };
+    let phase = match i.phase {
+        HOTTY_PHASE_DOWN => Phase::Down,
+        HOTTY_PHASE_MOVE => Phase::Move,
+        HOTTY_PHASE_UP => Phase::Up,
+        HOTTY_PHASE_CANCEL => Phase::Cancel,
+        HOTTY_PHASE_HOLD => Phase::Hold,
+        HOTTY_PHASE_LEAVE => Phase::Leave,
+        _ => return 0,
+    };
+    let p = PointerInput {
+        device: device(i.kind),
+        id: i.id,
+        phase,
+        x: i.x,
+        y: i.y,
+        button: i.button,
+        mods: mods(i.mods),
+        count: i.count,
+        context: i.flags & HOTTY_INPUT_CONTEXT != 0,
+        reports: i.flags & HOTTY_INPUT_REPORTS != 0,
+        at_screen: i.flags & HOTTY_INPUT_AT_SCREEN != 0,
+    };
+    guard_at(h, 0, Home::None, |h| {
+        if let Some(name) = surface {
+            // A mouse's move over a surface rendering away waits for it
+            // there, the latest one only: the pointer's thread doesn't wait
+            // for the render.
+            if p.device != Device::Touch
+                && phase == Phase::Move
+                && h.host.move_if_away(name, p.x, p.y, p.mods, p.count)
+            {
+                return 2;
+            }
+            h.host.home(name);
+        }
+        let t0 = trace::now();
+        let out = h.host.input(surface, &p);
+        run_effects(out.effects, fx);
+        if !mouse.is_null() {
+            let to = unsafe { std::slice::from_raw_parts_mut(mouse, HOTTY_MOUSE_MAX) };
+            let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+            for (slot, m) in to.iter_mut().zip(&out.mouse) {
+                *slot = HottyMouse {
+                    kind: match m.kind {
+                        PointerKind::Down => 1,
+                        PointerKind::Up => 2,
+                        PointerKind::Move | PointerKind::Leave => 0,
+                    },
+                    x: m.x,
+                    y: m.y,
+                    c: clamp(m.c),
+                    r: clamp(m.r),
+                    mods: mod_bits(m.mods),
+                };
+            }
+            if let Some(n) = unsafe { nmouse.as_mut() } {
+                *n = out.mouse.len().min(HOTTY_MOUSE_MAX);
+            }
+        }
+        trace::span("blitz.input", t0, &[("phase", Arg::U(u64::from(i.phase)))]);
+        match out.touch {
+            Touch::Terminal if out.taken => 2,
+            Touch::Terminal => 0,
+            Touch::Undecided => 1,
+            Touch::Surface => 2,
+        }
+    })
+}
+
+/// `hotty_scroll`'s units and phases.
+pub const HOTTY_SCROLL_PIXELS: u32 = 0;
+pub const HOTTY_SCROLL_LINES: u32 = 1;
+pub const HOTTY_SCROLL_PAGES: u32 = 2;
+pub const HOTTY_SCROLL_NONE: u32 = 0;
+pub const HOTTY_SCROLL_BEGIN: u32 = 1;
+pub const HOTTY_SCROLL_UPDATE: u32 = 2;
+pub const HOTTY_SCROLL_END: u32 = 3;
+pub const HOTTY_SCROLL_MOMENTUM: u32 = 4;
+
+/// A scroll: see `hotty_host_scroll` and include/hotty_blitz.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HottyScroll {
+    pub kind: u32,
+    pub x: f32,
+    pub y: f32,
+    pub dx: f64,
+    pub dy: f64,
+    pub unit: u32,
+    pub precise: bool,
+    pub phase: u32,
+    pub vx: f32,
+    pub vy: f32,
+    pub mods: u32,
+}
+
+/// A wheel's turn, a touchpad's scroll or a finger's pan over `surface`
+/// (SPEC §5.3, §9.9): see include/hotty_blitz.h and `Host::scroll`.
+/// Returns true if the surface took it.
+///
+/// # Safety
+/// `h` and `scroll` must be valid; `surface` may be null (the cells); `fx`
+/// may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_scroll(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    scroll: *const HottyScroll,
     fx: *const HottyEffects,
 ) -> bool {
-    let surface = unsafe { name(surface) }.unwrap_or_default();
-    let fx = unsafe { fx.as_ref() };
-    let kind = match kind {
-        1 => PointerKind::Down,
-        2 => PointerKind::Up,
-        3 => PointerKind::Leave,
-        _ => PointerKind::Move,
+    let Some(w) = (unsafe { scroll.as_ref() }).copied() else {
+        return false;
     };
-    guard_at(h, false, Home::None, |h| {
-        // A move over a surface rendering away waits for it there, the
-        // latest one only: the pointer's thread doesn't wait for the render.
-        if kind == PointerKind::Move && h.host.move_if_away(surface, x, y, mods(mod_bits), count) {
-            return true;
-        }
-        h.host.home(surface);
+    let surface = unsafe { name(surface) }.unwrap_or("");
+    let fx = unsafe { fx.as_ref() };
+    let input = ScrollInput {
+        device: device(w.kind),
+        x: w.x,
+        y: w.y,
+        dx: w.dx,
+        dy: w.dy,
+        unit: match w.unit {
+            HOTTY_SCROLL_LINES => ScrollUnit::Lines,
+            HOTTY_SCROLL_PAGES => ScrollUnit::Pages,
+            _ => ScrollUnit::Pixels,
+        },
+        precise: w.precise,
+        phase: match w.phase {
+            HOTTY_SCROLL_BEGIN => ScrollPhase::Begin,
+            HOTTY_SCROLL_UPDATE => ScrollPhase::Update,
+            HOTTY_SCROLL_END => ScrollPhase::End,
+            HOTTY_SCROLL_MOMENTUM => ScrollPhase::Momentum,
+            _ => ScrollPhase::None,
+        },
+        velocity: (w.vx, w.vy),
+        mods: mods(w.mods),
+    };
+    guard_at(h, false, Home::Named(surface), |h| {
         let t0 = trace::now();
-        let out = h
-            .host
-            .pointer_routed(surface, kind, x, y, mods(mod_bits), count);
+        let out = h.host.scroll(surface, &input);
         run_effects(out.effects, fx);
-        let k = match kind {
-            PointerKind::Down => "down",
-            PointerKind::Up => "up",
-            PointerKind::Leave => "leave",
-            PointerKind::Move => "move",
-        };
-        trace::span("blitz.pointer", t0, &[("k", Arg::S(k))]);
+        trace::span("blitz.wheel", t0, &[("taken", Arg::U(out.taken as u64))]);
         out.taken
     })
 }
 
-/// Another button by its DOM number (SPEC §9). Coordinates are device pixels
-/// from the top left of the surface where the press began. Pass kind 1 for
-/// down, 2 for up, or 4/5 for down/up of a pen-barrel gesture or a macOS
-/// Control-click (button 2). For a Control-click, clear the Control modifier.
-/// Return true when the host owns or swallows the
-/// press. Keep sending its moves to `hotty_host_pointer` and its release
-/// here. If `fx->paste` runs, read what the terminal's middle press pastes
-/// and pass it to `hotty_host_paste`.
+/// A touchpad's pinch: see `hotty_host_pinch` and include/hotty_blitz.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HottyPinch {
+    pub phase: u32,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f64,
+    pub angle: f64,
+    pub dx: f32,
+    pub dy: f32,
+    pub mods: u32,
+}
+
+/// A touchpad's pinch or rotation over `surface` (SPEC §9.8): see
+/// include/hotty_blitz.h and `Host::pinch`. Returns true if an element
+/// takes it as a gesture.
 ///
 /// # Safety
-/// `h` must be valid; `surface` NUL-terminated or null over the cells;
-/// `fx` may be null.
+/// `h`, `surface` and `pinch` must be valid; `fx` may be null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hotty_host_button(
+pub unsafe extern "C" fn hotty_host_pinch(
     h: *mut HottyHost,
     surface: *const c_char,
-    button: u32,
-    kind: u32,
-    x: f32,
-    y: f32,
-    mod_bits: u32,
+    pinch: *const HottyPinch,
     fx: *const HottyEffects,
 ) -> bool {
-    let surface = unsafe { name(surface) }.unwrap_or_default();
+    let Some(p) = (unsafe { pinch.as_ref() }).copied() else {
+        return false;
+    };
+    let Some(surface) = (unsafe { name(surface) }) else {
+        return false;
+    };
     let fx = unsafe { fx.as_ref() };
-    let phase = match kind {
-        1 | 4 => PointerKind::Down,
-        2 | 5 => PointerKind::Up,
-        _ => return false,
+    let input = PinchInput {
+        phase: match p.phase {
+            0 => PinchPhase::Begin,
+            1 => PinchPhase::Update,
+            2 => PinchPhase::End,
+            _ => PinchPhase::Cancel,
+        },
+        x: p.x,
+        y: p.y,
+        scale: p.scale,
+        angle: p.angle,
+        dx: p.dx,
+        dy: p.dy,
+        mods: mods(p.mods),
     };
     guard_at(h, false, Home::Named(surface), |h| {
-        let t0 = trace::now();
-        let out = h
-            .host
-            .button(surface, button, phase, x, y, mods(mod_bits), kind >= 4);
+        let out = h.host.pinch(surface, &input);
         run_effects(out.effects, fx);
-        trace::span("blitz.button", t0, &[("taken", Arg::U(out.taken as u64))]);
         out.taken
+    })
+}
+
+/// The pointers of the device the host draws on (SPEC §8): see
+/// include/hotty_blitz.h and `Host::set_pointers`.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_pointers(
+    h: *mut HottyHost,
+    primary: u32,
+    mouse: bool,
+    pen: bool,
+    touch: bool,
+) {
+    let primary = (primary != HOTTY_POINTER_NONE).then(|| device(primary));
+    guard(h, (), |h| {
+        h.host.set_pointers(Pointers {
+            primary,
+            mouse,
+            pen,
+            touch,
+        })
     })
 }
 
@@ -798,99 +993,9 @@ pub unsafe extern "C" fn hotty_host_menu_key(
     })
 }
 
-/// A wheel's turn, a touchpad's scroll or a touch drag at device pixel
-/// `(x, y)` of the surface, by `(dx, dy)` device pixels: positive scrolls
-/// towards the content's end, right and down, and a wheel's notch as far as
-/// it scrolls the cells. `surface` null or empty: over the cells. `mods` as
-/// for a pointer event; shift turns a vertical wheel horizontal. Returns
-/// true if the surface took it: its document scrolled, or
-/// `overscroll-behavior` stopped it there (SPEC §5.3). Otherwise the host
-/// handles it as over the cells beneath (§9): scrollback, or the program's
-/// wheel input. Its events (`hover`) come through `fx`; the `view` it
-/// changes (§9.5) waits for the gesture to come to rest
-/// (`hotty_host_next_frame`).
-///
-/// # Safety
-/// `h` must be valid; `surface` may be null; `fx` may be null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hotty_host_wheel(
-    h: *mut HottyHost,
-    surface: *const c_char,
-    x: f32,
-    y: f32,
-    dx: f32,
-    dy: f32,
-    mod_bits: u32,
-    fx: *const HottyEffects,
-) -> bool {
-    let surface = unsafe { name(surface) }.unwrap_or("");
-    let fx = unsafe { fx.as_ref() };
-    guard_at(h, false, Home::Named(surface), |h| {
-        let t0 = trace::now();
-        let out = h.host.wheel(surface, x, y, dx, dy, mods(mod_bits));
-        run_effects(out.effects, fx);
-        trace::span("blitz.wheel", t0, &[("taken", Arg::U(out.taken as u64))]);
-        out.taken
-    })
-}
-
-/// A finger on `surface`, the surface its touch began on, at device pixel
-/// `(x, y)` of it, counted from its top left even outside it (negative, or
-/// past its size). Pass every phase of a touch that begins over a surface
-/// (where `hotty_host_takes_pointer` is true) here, down first, and none of
-/// it to `hotty_host_pointer`. `phase`: 0 down (the first finger touched),
-/// 1 move, 2 up (it lifted), 3 cancel (a second finger touched, or the
-/// platform cancelled the touch), 4 long press (the terminal took the touch
-/// for one, with `(x, y)` where the finger is). `mods` as for a pointer
-/// event. Returns whose the touch is: 0 the terminal's (it scrolls with it, through
-/// `hotty_host_wheel` first, or takes it for a long press, as with any
-/// touch), 1 undecided (it may still drag: hold its moves), 2 the surface's
-/// (a drag, or on up a tap, which the surface took as a click where the
-/// finger lifted: do nothing with it). A long press over an element with
-/// `contextmenu` in its `data-on`, or inside one, with no Shift or Alt held,
-/// requests a menu (SPEC §9.1). Its `contextmenu` (at the finger's
-/// cell) comes through `fx`, phase 4 returns 2, the terminal opens no menu
-/// of its own, and the lift that follows (2 too) makes no click; anywhere
-/// else a long press is the terminal's (0). A touch drags an element that opts in
-/// when its `touch-action` allows no pan along the touch's first move past 8
-/// CSS pixels (SPEC §9.1); its events come through `fx`. See `Host::touch`.
-///
-/// # Safety
-/// `h` must be valid; `surface` may be null; `fx` may be null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hotty_host_touch(
-    h: *mut HottyHost,
-    surface: *const c_char,
-    phase: u32,
-    x: f32,
-    y: f32,
-    mod_bits: u32,
-    fx: *const HottyEffects,
-) -> u32 {
-    let surface = unsafe { name(surface) }.unwrap_or("");
-    let fx = unsafe { fx.as_ref() };
-    let phase = match phase {
-        0 => TouchPhase::Down,
-        1 => TouchPhase::Move,
-        2 => TouchPhase::Up,
-        3 => TouchPhase::Cancel,
-        4 => TouchPhase::LongPress,
-        _ => return 0,
-    };
-    guard_at(h, 0, Home::Named(surface), |h| {
-        let out = h.host.touch(surface, phase, x, y, mods(mod_bits));
-        run_effects(out.effects, fx);
-        match out.touch {
-            Touch::Terminal => 0,
-            Touch::Undecided => 1,
-            Touch::Surface => 2,
-        }
-    })
-}
-
 /// A report of the mouse's primary button for a finger in the cells (SPEC
 /// §9.6), which the terminal makes as it reports the mouse's: in the
-/// program's mode and encoding. See `hotty_host_cells_touch`.
+/// program's mode and encoding. See `hotty_host_input`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HottyMouse {
@@ -909,103 +1014,11 @@ pub struct HottyMouse {
     pub mods: u32,
 }
 
-/// The most reports one call of `hotty_host_cells_touch` makes.
+/// The most reports one call of `hotty_host_input` makes.
 pub const HOTTY_MOUSE_MAX: usize = 4;
 
 fn mod_bits(m: Mods) -> u32 {
     u32::from(m.shift) | u32::from(m.ctrl) << 1 | u32::from(m.alt) << 2 | u32::from(m.super_) << 3
-}
-
-/// A finger on the cells, at device pixel `(x, y)` from the top left of the
-/// screen's cells, even outside them. Pass every phase of a touch that
-/// begins on the cells here (outside every surface, or where one lets the
-/// pointer through), down first; one that begins over a surface goes to
-/// `hotty_host_touch`. `phase` and `mods` as for `hotty_host_touch`.
-/// `reports`: the program has the terminal report the mouse's buttons, in
-/// any mode; `at_screen`: the terminal shows the screen, not its
-/// scrollback. Both are read at down: only then does an area the program
-/// named with `a=touch` apply (SPEC §9.6). Returns whose the touch is:
-/// 0 the terminal's (it scrolls, taps or long-presses with it, as with any
-/// touch), 1 undecided (it began in an area and may still drag: hold its
-/// moves, and take it for no tap), 2 the program's mouse (do nothing with
-/// it but the reports). The reports to make, in order, at most
-/// `HOTTY_MOUSE_MAX`, are written to `mouse`, and their count to `nmouse`:
-/// a drag's press where the touch began and its moves and release, a tap's
-/// press and release where it lifted, and the release a cancel makes. The
-/// events a press on the cells makes (`blur`, SPEC §10.1) come through `fx`.
-/// See `Host::cells_touch`.
-///
-/// # Safety
-/// `h` must be valid; `mouse` null or room for `HOTTY_MOUSE_MAX`; `nmouse`
-/// may be null; `fx` may be null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hotty_host_cells_touch(
-    h: *mut HottyHost,
-    phase: u32,
-    x: f32,
-    y: f32,
-    mod_bits_in: u32,
-    reports: bool,
-    at_screen: bool,
-    mouse: *mut HottyMouse,
-    nmouse: *mut usize,
-    fx: *const HottyEffects,
-) -> u32 {
-    if let Some(n) = unsafe { nmouse.as_mut() } {
-        *n = 0;
-    }
-    let fx = unsafe { fx.as_ref() };
-    let phase = match phase {
-        0 => TouchPhase::Down,
-        1 => TouchPhase::Move,
-        2 => TouchPhase::Up,
-        3 => TouchPhase::Cancel,
-        4 => TouchPhase::LongPress,
-        _ => return 0,
-    };
-    guard(h, 0, |h| {
-        let out = h
-            .host
-            .cells_touch(phase, x, y, mods(mod_bits_in), reports, at_screen);
-        run_effects(out.effects, fx);
-        if !mouse.is_null() {
-            let to = unsafe { std::slice::from_raw_parts_mut(mouse, HOTTY_MOUSE_MAX) };
-            let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
-            for (slot, m) in to.iter_mut().zip(&out.mouse) {
-                *slot = HottyMouse {
-                    kind: match m.kind {
-                        PointerKind::Down => 1,
-                        PointerKind::Up => 2,
-                        PointerKind::Move | PointerKind::Leave => 0,
-                    },
-                    x: m.x,
-                    y: m.y,
-                    c: clamp(m.c),
-                    r: clamp(m.r),
-                    mods: mod_bits(m.mods),
-                };
-            }
-            if let Some(n) = unsafe { nmouse.as_mut() } {
-                *n = out.mouse.len().min(HOTTY_MOUSE_MAX);
-            }
-        }
-        match out.touch {
-            CellsTouch::Terminal => 0,
-            CellsTouch::Undecided => 1,
-            CellsTouch::Mouse => 2,
-        }
-    })
-}
-
-/// The wheel gesture under way ended (a touchpad's fingers lifted, or its
-/// momentum stopped): the next wheel begins another. Without it, a gesture
-/// ends 150 ms after its last wheel, or at a press.
-///
-/// # Safety
-/// `h` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hotty_host_end_gesture(h: *mut HottyHost) {
-    guard(h, (), |h| h.host.end_gesture())
 }
 
 /// A key for the focused surface as the user pressed it, offered first,
@@ -1386,7 +1399,7 @@ pub unsafe extern "C" fn hotty_host_set_passthrough(h: *mut HottyHost, on: bool)
 }
 
 /// The terminal passes its platform's count of each press to
-/// `hotty_host_pointer`: the capabilities list the feature `count` (SPEC
+/// `hotty_host_input`: the capabilities list the feature `count` (SPEC
 /// §4, §9).
 ///
 /// # Safety
@@ -1870,35 +1883,71 @@ mod tests {
         let q = c"a=q:n=1:v=0.10;";
         unsafe { hotty_host_osc(h, q.as_ptr().cast(), q.to_bytes().len(), &fx) };
         sent.clear();
+        let button = |surface: *const c_char, phase: u32, x: f32, y: f32, mods: u32| {
+            let input = HottyInput {
+                kind: HOTTY_POINTER_MOUSE,
+                phase,
+                x,
+                y,
+                button: 2,
+                mods,
+                ..HottyInput::default()
+            };
+            let null = std::ptr::null_mut();
+            unsafe { hotty_host_input(h, surface, &input, null, std::ptr::null_mut(), &fx) == 2 }
+        };
         let press = |x: f32, y: f32, mods: u32| {
-            let taken = unsafe { hotty_host_button(h, s.as_ptr(), 2, 1, x, y, mods, &fx) };
-            unsafe { hotty_host_button(h, s.as_ptr(), 2, 2, x, y, mods, &fx) };
+            let taken = button(s.as_ptr(), HOTTY_PHASE_DOWN, x, y, mods);
+            button(s.as_ptr(), HOTTY_PHASE_UP, x, y, mods);
             (taken, std::mem::take(unsafe { &mut *sp }))
         };
         let (taken, out) = press(40.0, 20.0, 0);
         assert!(taken);
         let text = String::from_utf8_lossy(&out).to_string();
-        assert!(text.contains("e=contextmenu") && text.contains("t=i"), "{text:?}");
-        // msgpack {"area": {..}, "c": 2, "r": 0}, with the control's `t`
-        // and the body behind it.
-        let mut bodies = Vec::new();
+        assert!(
+            text.contains("e=contextmenu") && text.contains("t=i"),
+            "{text:?}"
+        );
+        // The kind of pointer first, then msgpack {"area": {..}, "c": 2,
+        // "r": 0, "pointer": "mouse"}, with the control's `t` and the body
+        // behind it.
+        let mut events = Vec::new();
         hotty::host::Splitter::with_max(crate::MAX_COMMAND_BYTES).feed(&out, &mut |o| {
             if let hotty::host::Output::Command(c) = o {
-                bodies.push(c.payload);
+                let body: serde_json::Value = rmp_serde::from_slice(&c.payload).unwrap();
+                events.push((c.get("e").unwrap_or("").to_string(), body));
             }
         });
-        assert_eq!(bodies.len(), 1);
-        assert!(bodies[0].starts_with(b"\x83\xa4area\x84"), "{:?}", bodies[0]);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0],
+            ("pointer".into(), serde_json::json!({"pointer": "mouse"}))
+        );
+        assert_eq!(events[1].0, "contextmenu");
+        assert_eq!(events[1].1["pointer"], "mouse");
+        assert_eq!(
+            (&events[1].1["c"], &events[1].1["r"]),
+            (&2.into(), &0.into())
+        );
         // Not taken, and nothing sent: no opt-in there, Shift, no surface.
         for (x, y, m) in [(40.0, 90.0, 0), (40.0, 20.0, 1)] {
             let (taken, out) = press(x, y, m);
             assert!(!taken && out.is_empty());
         }
-        assert!(!unsafe { hotty_host_button(h, std::ptr::null(), 2, 1, 40.0, 20.0, 0, &fx) });
-        unsafe { hotty_host_button(h, std::ptr::null(), 2, 2, 40.0, 20.0, 0, &fx) };
+        assert!(!button(std::ptr::null(), HOTTY_PHASE_DOWN, 40.0, 20.0, 0));
+        button(std::ptr::null(), HOTTY_PHASE_UP, 40.0, 20.0, 0);
         // A long press: phase 4 returns 2 with the press, and the lift 2.
         let phase = |p: u32, y: f32| {
-            let r = unsafe { hotty_host_touch(h, s.as_ptr(), p, 40.0, y, 0, &fx) };
+            let input = HottyInput {
+                kind: HOTTY_POINTER_TOUCH,
+                phase: p,
+                x: 40.0,
+                y,
+                ..HottyInput::default()
+            };
+            let null = std::ptr::null_mut();
+            let r =
+                unsafe { hotty_host_input(h, s.as_ptr(), &input, null, std::ptr::null_mut(), &fx) };
             (r, std::mem::take(unsafe { &mut *sp }))
         };
         assert_eq!(phase(0, 20.0).0, 0);
@@ -1944,14 +1993,19 @@ mod tests {
         let mut mouse = [HottyMouse::default(); HOTTY_MOUSE_MAX];
         let mut n = 9;
         let mut touch = |phase: u32, x: f32, mods: u32, reports: bool| unsafe {
-            let r = hotty_host_cells_touch(
-                h,
+            let input = HottyInput {
+                kind: HOTTY_POINTER_TOUCH,
                 phase,
                 x,
-                17.0,
+                y: 17.0,
                 mods,
-                reports,
-                true,
+                flags: if reports { HOTTY_INPUT_REPORTS } else { 0 } | HOTTY_INPUT_AT_SCREEN,
+                ..HottyInput::default()
+            };
+            let r = hotty_host_input(
+                h,
+                std::ptr::null(),
+                &input,
                 mouse.as_mut_ptr(),
                 &mut n,
                 std::ptr::null(),
@@ -2059,6 +2113,129 @@ mod tests {
         assert!(render(h).is_empty());
         unsafe { hotty_host_set_reduced_motion(h, false) };
         assert_eq!(render(h).len(), 2);
+        unsafe { hotty_host_free(h) };
+    }
+
+    #[test]
+    fn the_devices_pointers_through_the_c_abi_draw_every_surface_again() {
+        let h = surfaces(&["a", "b"]);
+        assert!(render(h).is_empty());
+        unsafe { hotty_host_set_pointers(h, HOTTY_POINTER_TOUCH, false, false, true) };
+        assert_eq!(render(h).len(), 2);
+        unsafe { hotty_host_set_pointers(h, HOTTY_POINTER_TOUCH, false, false, true) };
+        assert!(render(h).is_empty());
+        unsafe { hotty_host_set_pointers(h, HOTTY_POINTER_NONE, false, false, false) };
+        assert_eq!(render(h).len(), 2);
+        unsafe { hotty_host_free(h) };
+    }
+
+    #[test]
+    fn a_touchpads_pinch_and_a_scrolls_end_through_the_c_abi() {
+        // Cells 16×34 device pixels, 2 per CSS pixel: #g is 10×2 cells.
+        let h = host_new();
+        let cmd = |pairs: &[(&str, &str)], payload: &str| {
+            hotty::Message::new(pairs.iter().copied().collect(), payload.as_bytes().to_vec())
+        };
+        let host = unsafe { &mut (*h).host };
+        host.handle(&cmd(
+            &[("a", "doc"), ("s", "x"), ("q", "2")],
+            "<style>body{margin:0}b{position:absolute;display:block;left:0;top:0;\
+             width:80px;height:34px}</style><b id=g data-on='gesture wheel'>g</b>",
+        ));
+        host.handle(&cmd(
+            &[
+                ("a", "place"),
+                ("s", "x"),
+                ("c", "20"),
+                ("r", "4"),
+                ("q", "2"),
+            ],
+            "",
+        ));
+        host.render_dirty(&mut |_, _, _| {});
+        let mut sent: Vec<u8> = Vec::new();
+        let sp = &mut sent as *mut Vec<u8>;
+        let fx = HottyEffects {
+            ctx: sp as *mut c_void,
+            reply: Some(collect),
+            place: None,
+            remove: None,
+            hide: None,
+            clipboard: None,
+            paste: None,
+            edit: None,
+            menu: None,
+        };
+        let s = c"x";
+        let events = |extra: bool| {
+            if extra {
+                unsafe { hotty_host_events(h, &fx) };
+            }
+            let mut out = Vec::new();
+            let bytes = std::mem::take(unsafe { &mut *sp });
+            hotty::host::Splitter::with_max(crate::MAX_COMMAND_BYTES).feed(&bytes, &mut |o| {
+                if let hotty::host::Output::Command(c) = o {
+                    let body: serde_json::Value = rmp_serde::from_slice(&c.payload).unwrap();
+                    out.push((c.get("e").unwrap_or("").to_string(), body));
+                }
+            });
+            out
+        };
+        let pinch = |phase: u32, scale: f64, angle: f64, dx: f32| {
+            let p = HottyPinch {
+                phase,
+                x: 16.0,
+                y: 17.0,
+                scale,
+                angle,
+                dx,
+                dy: 0.0,
+                mods: 0,
+            };
+            unsafe { hotty_host_pinch(h, s.as_ptr(), &p, &fx) }
+        };
+        assert!(pinch(0, 1.0, 0.0, 0.0));
+        let ev = events(false);
+        assert_eq!(ev[0].0, "gesturestart");
+        assert_eq!(
+            (&ev[0].1["c"], &ev[0].1["pointer"]),
+            (&1.into(), &"mouse".into())
+        );
+        // 48 device pixels across: the centre is 3 cells on.
+        assert!(pinch(1, 0.5, 90.0, 48.0));
+        let ev = events(true);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, "gesture");
+        assert_eq!(
+            (&ev[0].1["c"], &ev[0].1["scale"], &ev[0].1["angle"]),
+            (&4.into(), &0.5.into(), &90.0.into())
+        );
+        assert!(pinch(2, 0.5, 90.0, 0.0));
+        assert_eq!(events(true)[0].0, "gestureend");
+        // A touchpad's scroll: summed to the frame; its end ends the
+        // gesture, and a cancel of a pinch never begun is nothing.
+        let scroll = |phase: u32, dy: f64| {
+            let w = HottyScroll {
+                kind: HOTTY_POINTER_TOUCHPAD,
+                x: 16.0,
+                y: 17.0,
+                dy,
+                precise: true,
+                phase,
+                ..HottyScroll::default()
+            };
+            unsafe { hotty_host_scroll(h, s.as_ptr(), &w, &fx) }
+        };
+        assert!(scroll(HOTTY_SCROLL_BEGIN, 1.5));
+        assert!(scroll(HOTTY_SCROLL_UPDATE, 1.5));
+        assert!(!scroll(HOTTY_SCROLL_END, 0.0));
+        let ev = events(true);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (&ev[0].0[..], &ev[0].1["dy"], &ev[0].1["precise"]),
+            ("wheel", &3.0.into(), &true.into())
+        );
+        assert!(!pinch(3, 1.0, 0.0, 0.0));
         unsafe { hotty_host_free(h) };
     }
 

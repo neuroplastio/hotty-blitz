@@ -136,7 +136,7 @@ pixels, never cells, and fade. Along an axis it did not ask for nothing
 moves, whatever its CSS, and nothing shows a scrollbar.
 
 - A terminal hands every wheel, touchpad scroll and touch pan (below) to
-  `hotty_host_wheel` first. It returns whether the surface took it; one
+  `hotty_host_scroll` first. It returns whether the surface took it; one
   it did not take is the terminal's, as over the cells. A gesture goes
   where its first wheel went, as in a browser: the innermost box that can
   still move that way, then the root, then the terminal, unless
@@ -156,18 +156,49 @@ moves, whatever its CSS, and nothing shows a scrollbar.
   the root shows its end, from the frame that draws them: shown in the
   window and clipped by no box on the element's chain of containing
   blocks, as CSS clips. A wheel's gesture or a dragged thumb holds it back
-  until the scroll comes to rest: a gesture rests at
-  `hotty_host_end_gesture` or 150 ms after its last wheel, which
+  until the scroll comes to rest: a gesture rests at its end phase
+  (`HOTTY_SCROLL_END`) or 150 ms after its last wheel, which
   `hotty_host_next_frame` counts as a deadline.
 
-## Pointer buttons
+## Input
 
-The 0.9 C ABI replaces `hotty_host_secondary` with `hotty_host_button`
-and gives `hotty_host_pointer` a boolean return value.
+The 0.10 C ABI has one call for each kind of input from a pointing device,
+and replaces every input call before it (`hotty_host_pointer`,
+`hotty_host_button`, `hotty_host_wheel`, `hotty_host_end_gesture`,
+`hotty_host_touch`, `hotty_host_cells_touch`):
 
-Use `hotty_host_pointer` for the primary button and pointer moves. Pass
-other buttons by their DOM numbers to `hotty_host_button` (SPEC §9).
-Both return whether the surface took the button. While it holds a press,
+- `hotty_host_input` (`Host::input`): a mouse's, a pen's or a touchpad's
+  pointer and buttons, and each finger on a touchscreen by its id, with
+  its kind, phase, position, button (the DOM's number), keys, the
+  platform's click count and flags (the context gesture; for a finger on
+  the cells, whether the program reads the mouse and whether the screen
+  shows). It returns whose the input is: the terminal's (0), undecided
+  (1: hold a finger's moves) or the surface's (2).
+- `hotty_host_scroll` (`Host::scroll`): a wheel, a touchpad's scroll or a
+  finger's pan, in CSS pixels, lines or pages, with whether the device is
+  precise and the platform's phase (begin, update, end, momentum).
+- `hotty_host_pinch` (`Host::pinch`): a touchpad's pinch and rotation,
+  scale and angle since its begin, and how its centre moved where the
+  platform says (GTK), not where it doesn't (AppKit).
+- `hotty_host_set_pointers` (`Host::set_pointers`): the pointers of the
+  device, for `pointer`, `any-pointer`, `hover` and `any-hover` (SPEC §8)
+  in every session (Blitz mod 0113).
+
+The session's version decides what the program hears: a 0.9 session hears
+what 0.9 sends, with no `pointer`, `finger`, `cut`, gestures or `wheel`,
+and a second finger ends a touch there.
+
+A 0.10 session hears `pointer` (SPEC §9) when the user presses, touches or
+scrolls with another kind of pointer than it last heard of, or for the
+first time since its query, before anything that input makes; a press, a
+click, a `contextmenu`, a `dragstart`, a `gesturestart` and a `wheel`
+carry their kind. Nothing is sent for a detached surface.
+
+### Pointer buttons
+
+Pass the primary button's presses and releases, and pointer moves, to
+`hotty_host_input`, and other buttons by their DOM numbers (SPEC §9).
+It returns whether the surface took the button. While it holds a press,
 feed it moves and releases even outside its window. Pass presses over the
 cells with a null surface so the host can track which side owns the chord.
 
@@ -182,60 +213,76 @@ Where the terminal's middle button pastes, enable it with
 `paste` callback to request what the middle button pastes. Deliver that
 text with `hotty_host_paste`.
 
-## Touch
+### Touch
 
-A terminal passes every phase of a touch that begins over a surface
-(where `hotty_host_takes_pointer` is true) to `hotty_host_touch`
-(`Host::touch`), taps included, and none of it to
-`hotty_host_pointer`: down, move, up, cancel (a second finger, or the
-platform cancelled it) and long press (the terminal took it for one).
-hotty-blitz decides whose the touch is (SPEC §9.1) and says so on every
-phase: the terminal's (0), undecided (1: hold its moves) or the
-surface's (2).
+A terminal passes every phase of each finger that touches a surface
+(where `hotty_host_takes_pointer` is true) to `hotty_host_input`, taps
+included: down, move, up, cancel (the platform cancelled it) and hold
+(the terminal took it for a long press). hotty-blitz decides whose each
+finger is (SPEC §9.1, §9.8) and says so on every phase.
 
-- A touch drags an element with `drag` in its `data-on` and an id when the
-  `touch-action` of the element touched allows no pan along its first
+- A finger drags an element with `drag` in its `data-on` and an id when
+  the `touch-action` of the element touched allows no pan along its first
   move past the tap slop, 8 CSS px (`TAP_SLOP`, GTK's drag threshold and
-  the addon's): the larger of the move's two deltas, a tie being a pan.
-  The value is Pointer Events': the touched element's and its ancestors'
-  up to the nearest element that scrolls, so `none`, `pinch-zoom` and a
-  `pan-x` or `pan-y` across the move drag; `auto` and `manipulation`
-  pan. Stylo parses no `pan-left`, `pan-right`, `pan-up` or `pan-down`.
+  the addon's): the larger of the move's two deltas; a tie pans where
+  either pan is allowed, and drags otherwise (in 0.9, a tie pans). The
+  value is Pointer Events': the touched element's and its ancestors' up to
+  the nearest element that scrolls, so `none`, `pinch-zoom` and a `pan-x`
+  or `pan-y` across the move drag; `auto` and `manipulation` pan. Stylo
+  parses no `pan-left`, `pan-right`, `pan-up` or `pan-down`.
 - A drag is a press when it is decided: `press` and `dragstart` at the
   cell where the touch began, what the press causes (focus), and a
   `drag` at once if the finger is already over another element. Then
   drags as for a mouse, and its lift ends it as a mouse drag ends
-  (`dragend`, and a `click` if it lifts over the element it began on). A cancel ends it
-  with `dragend` and an empty target, and the rest of the gesture is the
-  terminal's.
-- A pan is the terminal's: it scrolls with it, `hotty_host_wheel` first,
+  (`dragend`, and a `click` if it lifts over the element it began on).
+- Each finger drags on its own, with `finger`, the lowest number no other
+  finger down holds, from 0. A finger that would pan beside a drag does
+  nothing; once one pans, the others are the terminal's. A tap among other
+  fingers is a click where it lifted.
+- Two fingers on an element with `gesture` in its `data-on` are a gesture
+  once one goes past the slop since the second touched: a drag under way
+  ends with `dragend` and `cut` (a pan stops), then `gesturestart`,
+  `gesture` at most once a frame, and `gestureend` when fewer than two are
+  left. A touchpad's pinch over it is the same gesture, its pointer
+  `"mouse"`.
+- A cancel ends the finger's drag with `dragend`, no target and `cut`; a
+  placement going away or a new document ends every finger's.
+- A pan is the terminal's: it scrolls with it, `hotty_host_scroll` first,
   from where the touch began, and the pan presses nothing. Touches with
   Alt held at touch-down, on no drag element, on a detached surface or
   after a long press never drag. A tap, a touch that never went past the
   slop, is a click where the finger lifted: a press there, never a drag.
 - A long press over or inside an element with `contextmenu` in its
   `data-on`, with neither Shift nor Alt, sends `contextmenu` at the
-  finger's cell (SPEC §9.1). Phase 4 returns the surface's (2), and the
+  finger's cell (SPEC §9.1). Hold returns the surface's (2), and the
   lift makes no click.
 - A touch hovers nothing.
 
-A touch that begins on the cells, outside every surface or where one lets
-the pointer through, goes to `hotty_host_cells_touch`
-(`Host::cells_touch`), every phase of it, with whether the program reads
-the mouse and whether the terminal shows the screen rather than its
-scrollback. The areas a program names with `a=touch` (SPEC §9.6) are kept
-per screen, as its menu is: leaving the alternate screen
-(`hotty_host_set_screen`) drops its areas, and a full reset
-(`hotty_host_reset`) drops both. In an area, while the program reads the
-mouse on the screen and without Alt, the touch is decided as on a surface:
-the way the area drags makes it the program's mouse (2), and hotty-blitz
-hands back the reports to make, in the program's mode and encoding: the
-primary button pressed where the touch began, moved with the finger
-wherever it goes, and released where it lifts, or on the last cell at a
-cancel, with the keys held but one the terminal keeps a press for (Shift,
-where Shift and a press select). The other way is a pan (0), and a tap
-there is a press and a release where it lifted. Anywhere else the touch is
-the terminal's (0).
+A finger that touches the cells, outside every surface or where one lets
+the pointer through, goes to `hotty_host_input` with a null surface,
+every phase of it, with whether the program reads the mouse and whether
+the terminal shows the screen rather than its scrollback. The areas a
+program names with `a=touch` (SPEC §9.6) are kept per screen, as its menu
+is: leaving the alternate screen (`hotty_host_set_screen`) drops its
+areas, and a full reset (`hotty_host_reset`) drops both. In an area,
+while the program reads the mouse on the screen and without Alt, the
+first finger is decided as on a surface: the way the area drags makes it
+the program's mouse (2), and hotty-blitz hands back the reports to make,
+in the program's mode and encoding: the primary button pressed where the
+touch began, moved with the finger wherever it goes, and released where it
+lifts, or on the last cell at a cancel or a second finger, with the keys
+held but one the terminal keeps a press for (Shift, where Shift and a press
+select). The other way is a pan (0), and a tap there is a press and a
+release where it lifted. Anywhere else the touch is the terminal's (0).
+
+### The wheel
+
+An element with `wheel` in its `data-on` and an id takes the wheel and the
+touchpad's scroll over it in a 0.10 session (SPEC §9.9): nothing scrolls,
+`hotty_host_scroll` returns true, and the program hears `wheel` at most
+once a frame with the CSS pixels summed, the pointer's cell and step,
+`precise`, and the kind `"mouse"`. A gesture that began over it stays its
+own to its end.
 
 ## Text fields
 

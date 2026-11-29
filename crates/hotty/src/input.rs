@@ -14,7 +14,7 @@
 //! keyboard protocol for event types, goes where its press went.
 
 use crate::diacritics::DIACRITICS;
-use hotty_blitz::{Effect, Host, Key, KeyName, Mods, PointerKind};
+use hotty_blitz::{Effect, Host, Key, KeyName, Mods, Phase, PointerInput, ScrollInput, ScrollUnit};
 use std::collections::{BTreeSet, HashMap};
 
 const MOUSE_MODES: [u16; 9] = [9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016];
@@ -239,15 +239,26 @@ impl InputRouter {
         let target = self.hit(px, py);
 
         if (64..=67).contains(&code) {
-            let (w, h) = (self.cell_w as f32, self.cell_h as f32);
+            // A notch is a line: a row down, a column across (SPEC §9.9).
             let (dx, dy) = match code {
-                64 => (0.0, -h),
-                65 => (0.0, h),
-                66 => (-w, 0.0),
-                _ => (w, 0.0),
+                64 => (0.0, -1.0),
+                65 => (0.0, 1.0),
+                66 => (-1.0, 0.0),
+                _ => (1.0, 0.0),
             };
             let (surface, sx, sy) = hit_point(&target);
-            let out = host.wheel(surface, sx, sy, dx, dy, mods);
+            let out = host.scroll(
+                surface,
+                &ScrollInput {
+                    x: sx,
+                    y: sy,
+                    dx,
+                    dy,
+                    unit: ScrollUnit::Lines,
+                    mods,
+                    ..ScrollInput::default()
+                },
+            );
             push_effects(out.effects, to_program);
             if !out.taken {
                 self.forward_mouse(b, px, py, press, to_program);
@@ -271,8 +282,17 @@ impl InputRouter {
             }
             None => (over, sx, sy),
         };
+        let input = |phase, button| PointerInput {
+            phase,
+            x,
+            y,
+            button,
+            mods,
+            ..PointerInput::default()
+        };
+        let named = (!surface.is_empty()).then_some(surface);
         if motion {
-            let out = host.pointer_routed(surface, PointerKind::Move, x, y, mods, 0);
+            let out = host.input(named, &input(Phase::Move, 0));
             push_effects(out.effects, to_program);
             if !out.taken && (!start || over.is_empty()) {
                 self.forward_mouse(b, px, py, press, to_program);
@@ -291,16 +311,8 @@ impl InputRouter {
             130..=131 => code - 124,
             _ => return,
         };
-        let kind = if press {
-            PointerKind::Down
-        } else {
-            PointerKind::Up
-        };
-        let out = if button == 0 {
-            host.pointer_routed(surface, kind, x, y, mods, 0)
-        } else {
-            host.button(surface, button, kind, x, y, mods, false)
-        };
+        let phase = if press { Phase::Down } else { Phase::Up };
+        let out = host.input(named, &input(phase, button));
         push_effects(out.effects, to_program);
 
         if press {
@@ -341,10 +353,12 @@ impl InputRouter {
         let hovered = (!surface.is_empty()).then_some(surface);
         if self.hovered.as_deref() != hovered {
             if let Some(old) = self.hovered.take() {
-                push_effects(
-                    host.pointer(&old, PointerKind::Leave, 0.0, 0.0, mods),
-                    to_program,
-                );
+                let leave = PointerInput {
+                    phase: Phase::Leave,
+                    mods,
+                    ..PointerInput::default()
+                };
+                push_effects(host.input(Some(&old), &leave).effects, to_program);
             }
             self.hovered = hovered.map(str::to_string);
         }

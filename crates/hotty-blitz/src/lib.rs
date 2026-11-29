@@ -12,6 +12,7 @@ pub mod delta;
 mod edit;
 pub mod fetch;
 pub mod ffi;
+mod fingers;
 pub mod fonts;
 mod inlet;
 pub mod input;
@@ -33,8 +34,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub use input::{
-    ButtonOutcome, CellsTouch, CellsTouchOutcome, Event, Key, KeyName, KeyOutcome, Mods,
-    MouseReport, PointerKind, Touch, TouchOutcome, TouchPhase, WheelOutcome,
+    ButtonOutcome, CellsTouch, CellsTouchOutcome, Device, Event, InputOutcome, Key, KeyName,
+    KeyOutcome, Mods, MouseReport, Phase, PinchInput, PinchPhase, PointerInput, PointerKind,
+    Pointers, ScrollInput, ScrollPhase, ScrollUnit, Touch, TouchOutcome, TouchPhase, WheelOutcome,
 };
 pub use menu::{MENU, Shown};
 pub use surface::{Damage, Frame, Timings};
@@ -308,8 +310,22 @@ pub struct Host {
     button_hold: Option<ButtonHold>,
     middle_paste: bool,
     context_on_release: bool,
-    /// The touch under way (Host::touch).
-    finger: Option<Finger>,
+    /// The fingers down on surfaces (Host::input, SPEC §9.1).
+    fingers: Vec<fingers::Finger>,
+    /// The gesture of fingers or of a touchpad's pinch, pending or under
+    /// way (SPEC §9.8).
+    recogniser: Option<fingers::Recogniser>,
+    /// The wheel an element took since the last frame (SPEC §9.9), and
+    /// where the wheel gesture under way goes in a 0.10 session.
+    wheel_sum: Option<fingers::WheelSum>,
+    wheel_route: fingers::WheelRoute,
+    /// The kind of pointer the program last heard of (SPEC §9: `pointer`):
+    /// none before a query, `Some(None)` from a query to the next input.
+    pointer_heard: Option<Option<&'static str>>,
+    /// The pointer whose input a surface takes now (Surface::use_slot).
+    slot: (u64, Option<u32>),
+    /// The pointers of the device (SPEC §8: Host::set_pointers).
+    pointers: Pointers,
     /// The touch on the cells under way (Host::cells_touch).
     cells_finger: Option<CellsFinger>,
     /// The touch areas of the main screen and the alternate screen
@@ -561,27 +577,13 @@ struct ButtonHold {
     other: BTreeSet<PhysicalButton>,
 }
 
-/// A touch under way (SPEC §9.1): the surface it began on, where, with
-/// which keys held, the pans the touched element allows while it may still
-/// drag, whose it is so far, and whether it can still be a tap (it has not
-/// gone past the slop, and is no long press).
-struct Finger {
-    surface: String,
-    start: (f32, f32),
-    mods: Mods,
-    pans: (bool, bool),
-    touch: Touch,
-    tap: bool,
-    /// The surface took the touch as a context gesture (SPEC §9.1).
-    /// The rest of the touch is the surface's and reports nothing.
-    context_menu: bool,
-}
-
 /// A touch on the cells under way (SPEC §9.6): where it began and where it
 /// last was, with which keys held when it began, the pans the area it
 /// began in leaves (none when no area applies), whose it is so far, and
 /// whether it can still be a tap.
 struct CellsFinger {
+    /// The platform's id for the finger.
+    id: u64,
     start: (f32, f32),
     at: (f32, f32),
     mods: Mods,
@@ -597,13 +599,15 @@ pub const TAP_SLOP: f32 = 8.0;
 /// Whether a touch that went past [`TAP_SLOP`] by (`dx`, `dy`) pans, where
 /// `pans` are the pans allowed across and up and down: along the larger
 /// delta, and a tie pans (SPEC §9.1, §9.6).
-fn pans_along(dx: f32, dy: f32, pans: (bool, bool)) -> bool {
+fn pans_along(dx: f32, dy: f32, pans: (bool, bool), v010: bool) -> bool {
     if dx.abs() > dy.abs() {
         pans.0
     } else if dy.abs() > dx.abs() {
         pans.1
     } else {
-        true
+        // A tie pans where either pan is allowed (SPEC §9.1); in hotty
+        // 0.9, always.
+        !v010 || pans.0 || pans.1
     }
 }
 
@@ -759,7 +763,13 @@ impl Host {
             button_hold: None,
             middle_paste: false,
             context_on_release: cfg!(target_os = "windows"),
-            finger: None,
+            fingers: Vec::new(),
+            recogniser: None,
+            wheel_sum: None,
+            wheel_route: fingers::WheelRoute::default(),
+            pointer_heard: None,
+            slot: (surface::MOUSE_SLOT, None),
+            pointers: Pointers::default(),
             cells_finger: None,
             areas: Default::default(),
             frame_log: FrameLog::open(),
@@ -1009,7 +1019,7 @@ impl Host {
             fonts::context(),
             (500, 100),
             0,
-            self.reduced_motion,
+            self.media(),
             self.frame,
         )
     }
@@ -1088,9 +1098,35 @@ impl Host {
             return;
         }
         self.reduced_motion = reduce;
+        self.media_changed();
+    }
+
+    /// The pointers of the device the host draws on (SPEC §8, HOST.md
+    /// §4.2), for the media features `pointer`, `any-pointer`, `hover` and
+    /// `any-hover`: a mouse's until the host says. Every surface is drawn
+    /// again when they change, a mouse plugged in or a tablet docked, as
+    /// for a new theme, in every session. The program hears nothing of
+    /// them: it hears the kind of the input as it comes (`pointer`, §9).
+    pub fn set_pointers(&mut self, pointers: Pointers) {
+        if pointers == self.pointers {
+            return;
+        }
+        self.pointers = pointers;
+        self.media_changed();
+    }
+
+    fn media(&self) -> surface::Media {
+        surface::Media {
+            reduced_motion: self.reduced_motion,
+            pointers: self.pointers,
+        }
+    }
+
+    fn media_changed(&mut self) {
+        let media = self.media();
         let own = self.menu.shown.as_mut().map(|(_, s)| s);
         for s in self.surfaces.values_mut().chain(own) {
-            s.set_reduced_motion(reduce);
+            s.set_media(media);
         }
     }
 
@@ -1253,6 +1289,7 @@ impl Host {
         // so do the `caps` that settings changed, and the menu.
         !self.lost.is_empty()
             || !self.owed.is_empty()
+            || self.owed_input()
             || self.inlet.lock().has_deltas()
             || !self.ready.is_empty()
             || self.away.values().any(|a| a.done())
@@ -1282,6 +1319,7 @@ impl Host {
         let now = std::time::Instant::now();
         if self.store.has_delivered()
             || !self.owed.is_empty()
+            || self.owed_input()
             || !self.ready.is_empty()
             || self.away.values().any(|a| a.done())
             || self.surfaces.values().any(|s| s.placed && s.pipe_done())
@@ -1398,6 +1436,9 @@ impl Host {
         let effects = self.delete_all();
         self.store = self.store.next_session();
         self.gesture = None;
+        self.fingers.clear();
+        self.cells_finger = None;
+        self.reset_input();
         effects
     }
 
@@ -1429,6 +1470,7 @@ impl Host {
 
     pub fn remove_surface(&mut self, name: &str) -> Option<Effect> {
         self.home(name);
+        self.end_touch_on(name, false);
         self.own_renderers.remove(name);
         self.costs.remove(name);
         self.workers.remove(name);
@@ -1671,7 +1713,11 @@ impl Host {
         };
         self.costs.insert(name.to_string(), b.cost);
         self.own_renderers.insert(name.to_string(), b.renderers);
-        self.surfaces.insert(name.to_string(), b.surface);
+        let mut surface = b.surface;
+        surface.v010 = self.v010();
+        // What changed while it was away (Host::set_pointers).
+        surface.set_media(self.media());
+        self.surfaces.insert(name.to_string(), surface);
         match b.damage {
             Ok(damage) => self.ready.push((name.to_string(), damage)),
             Err(_) => {
@@ -1885,6 +1931,7 @@ impl Host {
     /// shows, at most one each per surface, and a `caret` (§9) held back
     /// to this frame. Take them after [`Host::render_dirty`].
     pub fn take_events(&mut self) -> Vec<Effect> {
+        let input = self.take_input();
         let lost = std::mem::take(&mut self.lost);
         let owed = std::mem::take(&mut self.owed);
         let fits = std::mem::take(&mut self.fits)
@@ -1920,6 +1967,7 @@ impl Host {
         let menu = std::mem::take(&mut self.menu.effects);
         let carets = std::mem::take(&mut self.carets);
         lost.into_iter()
+            .chain(input)
             .chain(menu)
             .chain(owed)
             .chain(carets)
@@ -2086,6 +2134,12 @@ impl Host {
                     return Err(("EVERSION", hotty::VERSIONS.join(",")));
                 };
                 self.version = v;
+                // Each query starts the session's `pointer` again (SPEC §9).
+                self.pointer_heard = Some(None);
+                let v010 = self.v010();
+                for s in self.surfaces.values_mut() {
+                    s.v010 = v010;
+                }
                 let now = self.snapshot();
                 self.heard = Some(now.clone());
                 let caps = hotty::Caps {
@@ -2135,6 +2189,8 @@ impl Host {
                 if self.gesture.as_ref().is_some_and(|g| g.on(&name)) {
                     self.gesture = None;
                 }
+                // A gesture on the old document ends with it (SPEC §9.8).
+                effects.extend(self.end_touch_on(&name, !detached));
                 // The old document is dropped once the new one is built, so
                 // that the sheets they share stay parsed (net.rs).
                 let mut previous = self.surfaces.remove(&name);
@@ -2142,12 +2198,13 @@ impl Host {
                     match previous.as_mut() {
                         Some(old) => {
                             self.store.forget_document(old.doc_id());
-                            // A new document ends a drag under way (SPEC §9.1),
-                            // unless it detaches the surface (§5.5).
-                            if let Some(e) = old.cancel_drag(Mods::default())
-                                && !detached
-                            {
-                                effects.push(Effect::Reply(e.encode(&name)));
+                            // A new document ends every drag under way, each
+                            // finger's (SPEC §9.1), unless it detaches the
+                            // surface (§5.5).
+                            for e in old.cancel_drags() {
+                                if !detached {
+                                    effects.push(Effect::Reply(e.encode(&name)));
+                                }
                             }
                             (
                                 old.cols,
@@ -2188,7 +2245,7 @@ impl Host {
                     // Like `d`, the document's: without it, it does not
                     // scroll (SPEC §5.1).
                     scroll::axes(cmd.get("scroll")),
-                    self.reduced_motion,
+                    self.media(),
                     self.frame,
                 );
                 // A replaced document keeps its placement: `r=auto` is
@@ -2197,6 +2254,7 @@ impl Host {
                 s.placed = placed;
                 s.backdrop = backdrop;
                 s.window = window;
+                s.v010 = self.v010();
                 s.presses = presses;
                 s.fit = fit;
                 // `hover` goes on from what the program last heard (SPEC §9.4).
@@ -2572,6 +2630,13 @@ impl Host {
         mods: Mods,
         count: u32,
     ) -> ButtonOutcome {
+        // A touchpad's pinch on an element holds the pointer (SPEC §9.8).
+        if kind == PointerKind::Move && self.pinching() {
+            return ButtonOutcome {
+                taken: true,
+                effects: Vec::new(),
+            };
+        }
         if matches!(kind, PointerKind::Down | PointerKind::Up) {
             return self.route_button(surface, 0, kind, x, y, mods, false, count);
         }
@@ -2630,6 +2695,11 @@ impl Host {
         count: u32,
     ) -> Vec<Effect> {
         enter(&mut self.working, surface);
+        // The pointer whose drag and button the surface keeps (a finger's,
+        // or the mouse's).
+        if let Some(s) = self.surfaces.get_mut(surface) {
+            s.use_slot(self.slot.0, self.slot.1);
+        }
         // A backdrop takes no pointer (hotty 0.6, V6-06): the terminal hands
         // it to what is above, and what reaches one here anyway does
         // nothing. A gesture held on the surface before it became a
@@ -2756,40 +2826,8 @@ impl Host {
         effects
     }
 
-    /// A finger on `surface`, the one its touch began on, at device pixel
-    /// (`x`, `y`) of it, counted from its top left even outside it. `mods`
-    /// as for a pointer event. A terminal passes every phase of a touch that
-    /// begins over a surface here, and none of it to [`Host::pointer`].
-    ///
-    /// A touch drags an element that opts in to drags when the
-    /// `touch-action` of the touched element allows no pan along the
-    /// touch's first move past [`TAP_SLOP`] (SPEC §9.1); one that never
-    /// goes past it is a tap. hotty-blitz decides, and says whose the touch
-    /// is:
-    /// - `Down`: [`Touch::Undecided`] when it may drag, and the terminal
-    ///   then holds its moves; [`Touch::Terminal`] otherwise (no such
-    ///   element under it, Alt held, the surface detached or not placed),
-    ///   and the terminal may scroll with its moves.
-    /// - `Move`: `Undecided` until the finger has gone past the slop. Then
-    ///   [`Touch::Surface`] if it drags, and every move after is the
-    ///   surface's, wherever the finger goes; or `Terminal`, a pan: the
-    ///   terminal scrolls with it from where it began, as with any touch
-    ///   ([`Host::wheel`] first).
-    /// - `Up`: `Surface` when the surface took the touch: the end of a
-    ///   drag, or a tap, which it takes as a click where the finger lifted
-    ///   (a press there, never a drag). `Terminal` after a pan or a long
-    ///   press.
-    /// - `Cancel` (a second finger, or the platform cancelled the touch):
-    ///   a drag ends, with `dragend`; the rest of the gesture is the
-    ///   terminal's.
-    /// - `LongPress`: the terminal took the touch for one before it
-    ///   dragged. It never drags, nor taps. Over an element that takes
-    ///   the context gesture it is one.
-    ///
-    /// A touch that drags is a press when it does (SPEC §9.1), at the cell
-    /// where it began: `press`, `dragstart`, then what the press causes,
-    /// and a `drag` at once if the finger is already over another element.
-    /// A touch hovers nothing (§9.4).
+    /// [`Host::input`] for the one finger with id 0 on `surface`, the
+    /// one its touch began on, at device pixel (`x`, `y`) of it.
     pub fn touch(
         &mut self,
         surface: &str,
@@ -2798,124 +2836,27 @@ impl Host {
         y: f32,
         mods: Mods,
     ) -> TouchOutcome {
-        enter(&mut self.working, surface);
-        // A tap is a click of its own (SPEC §9).
-        self.click_run = None;
-        let mut out = TouchOutcome::default();
-        match phase {
-            TouchPhase::Down => {
-                // A touch that never lifted: its drag ends.
-                out.effects = self.cancel_touch();
-                // A backdrop takes no touch (hotty 0.6, V6-06): it is the
-                // terminal's, to scroll with, and taps nothing.
-                let backdrop = self.surfaces.get(surface).is_some_and(|s| s.backdrop);
-                let pans = if mods.alt || backdrop {
-                    None
-                } else {
-                    self.touch_pans(surface, x, y)
-                };
-                out.touch = if pans.is_some() {
-                    Touch::Undecided
-                } else {
-                    Touch::Terminal
-                };
-                self.finger = Some(Finger {
-                    surface: surface.to_string(),
-                    start: (x, y),
-                    mods,
-                    pans: pans.unwrap_or((true, true)),
-                    touch: out.touch,
-                    tap: !backdrop,
-                    context_menu: false,
-                });
-            }
-            TouchPhase::Move => {
-                let scale = self.config.metrics.scale.max(f32::EPSILON);
-                let Some(f) = self.finger.as_mut() else {
-                    return out;
-                };
-                if f.context_menu {
-                    out.touch = Touch::Surface;
-                    return out;
-                }
-                let (dx, dy) = ((x - f.start.0) / scale, (y - f.start.1) / scale);
-                if f.tap && dx.hypot(dy) >= TAP_SLOP {
-                    f.tap = false;
-                }
-                match f.touch {
-                    Touch::Terminal => {}
-                    Touch::Surface => {
-                        let s = f.surface.clone();
-                        out.touch = Touch::Surface;
-                        out.effects =
-                            self.pointer_with(&s, PointerKind::Move, x, y, mods, false, 0);
-                    }
-                    Touch::Undecided if f.tap => out.touch = Touch::Undecided,
-                    Touch::Undecided => {
-                        if pans_along(dx, dy, f.pans) {
-                            f.touch = Touch::Terminal;
-                        } else {
-                            f.touch = Touch::Surface;
-                            let (s, start, keys) = (f.surface.clone(), f.start, f.mods);
-                            out.touch = Touch::Surface;
-                            out.effects = self.touch_drag(&s, start, keys, (x, y), mods);
-                        }
-                    }
-                }
-            }
-            TouchPhase::Up => {
-                let Some(f) = self.finger.take() else {
-                    return out;
-                };
-                if f.context_menu {
-                    // The lift after a context gesture makes no click (SPEC §9.1).
-                    out.touch = Touch::Surface;
-                } else if f.touch == Touch::Surface {
-                    out.touch = Touch::Surface;
-                    out.effects =
-                        self.pointer_with(&f.surface, PointerKind::Up, x, y, mods, false, 0);
-                } else if f.tap && self.surfaces.get(&f.surface).is_some_and(|s| s.placed) {
-                    out.touch = Touch::Surface;
-                    out.effects = self.tap(&f.surface, x, y, f.mods);
-                }
-            }
-            TouchPhase::Cancel => {
-                out.effects = self.cancel_touch();
-                if let Some(f) = self.finger.as_mut() {
-                    f.tap = false;
-                }
-            }
-            TouchPhase::LongPress => {
-                let Some(f) = self.finger.as_ref() else {
-                    return out;
-                };
-                if f.context_menu || f.touch == Touch::Surface {
-                    out.touch = Touch::Surface;
-                    return out;
-                }
-                // An opted-in element takes the long press for a context
-                // menu, unless Shift or Alt makes it the terminal's.
-                let (name, tap) = (f.surface.clone(), f.tap);
-                let keys = f.mods;
-                let held = |m: Mods| m.shift || m.alt;
-                let taken = if tap && !held(mods) && !held(keys) {
-                    self.long_press_at(&name, x, y, mods)
-                } else {
-                    None
-                };
-                let f = self.finger.as_mut().expect("checked above");
-                f.tap = false;
-                match taken {
-                    Some(effects) => {
-                        f.context_menu = true;
-                        out.touch = Touch::Surface;
-                        out.effects = effects;
-                    }
-                    None => f.touch = Touch::Terminal,
-                }
-            }
+        let o = self.input(
+            Some(surface),
+            &PointerInput {
+                device: Device::Touch,
+                phase: match phase {
+                    TouchPhase::Down => Phase::Down,
+                    TouchPhase::Move => Phase::Move,
+                    TouchPhase::Up => Phase::Up,
+                    TouchPhase::Cancel => Phase::Cancel,
+                    TouchPhase::LongPress => Phase::Hold,
+                },
+                x,
+                y,
+                mods,
+                ..PointerInput::default()
+            },
+        );
+        TouchOutcome {
+            touch: o.touch,
+            effects: o.effects,
         }
-        out
     }
 
     /// A finger on the cells, at device pixel (`x`, `y`) counted from the
@@ -2974,10 +2915,8 @@ impl Host {
         let mut out = CellsTouchOutcome::default();
         match phase {
             TouchPhase::Down => {
-                // A touch that never lifted: a drag of a surface's ends,
-                // and the program's button is released.
-                out.effects = self.cancel_touch();
-                self.finger = None;
+                // A touch that never lifted: the program's button is
+                // released.
                 if let Some(f) = self.cells_finger.take()
                     && f.touch == CellsTouch::Mouse
                 {
@@ -3000,6 +2939,7 @@ impl Host {
                     CellsTouch::Terminal
                 };
                 self.cells_finger = Some(CellsFinger {
+                    id: 0,
                     start: (x, y),
                     at: (x, y),
                     mods,
@@ -3026,7 +2966,8 @@ impl Host {
                     }
                     CellsTouch::Undecided if f.tap => out.touch = CellsTouch::Undecided,
                     CellsTouch::Undecided => {
-                        if pans_along(dx, dy, f.pans.unwrap_or((true, true))) {
+                        // In an area a tie pans, in either session (SPEC §9.6).
+                        if pans_along(dx, dy, f.pans.unwrap_or((true, true)), false) {
                             f.touch = CellsTouch::Terminal;
                         } else {
                             f.touch = CellsTouch::Mouse;
@@ -3201,47 +3142,9 @@ impl Host {
         effects
     }
 
-    /// The touch under way is the terminal's from now: if it drags, its
-    /// drag ends, with `dragend` and no target (SPEC §9.1).
-    fn cancel_touch(&mut self) -> Vec<Effect> {
-        let Some(f) = self.finger.as_mut() else {
-            return Vec::new();
-        };
-        let dragged = f.touch == Touch::Surface;
-        f.touch = Touch::Terminal;
-        let name = f.surface.clone();
-        enter(&mut self.working, &name);
-        match self.surfaces.get_mut(&name) {
-            Some(s) if dragged => s
-                .touch_cancel()
-                .into_iter()
-                .map(|e| Effect::Reply(e.encode(&name)))
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// A wheel's turn, a touchpad's scroll or a touch drag over `surface`,
-    /// at device pixel (`x`, `y`) of it, by (`dx`, `dy`) device pixels:
-    /// positive scrolls towards the content's end, right and down (a
-    /// wheel's notch as far as it scrolls the cells). `surface` is empty
-    /// over the cells.
-    ///
-    /// `taken` is true if the surface took it: its document scrolled, or
-    /// `overscroll-behavior` stopped it there (SPEC §5.3). Otherwise the
-    /// host handles it as over the cells beneath (§9): scrollback, or the
-    /// program's wheel input.
-    ///
-    /// A gesture goes where its first wheel went: the box that scrolls
-    /// takes all of it, and it goes no further when that box reaches its
-    /// end, as in a browser. Wheels within 150 ms of each other are one
-    /// gesture, and a press or the pointer leaving ends one; a host that
-    /// knows when a gesture ends (a touchpad's phases) says so with
-    /// [`Host::end_gesture`]. Shift turns a wheel's vertical delta
-    /// horizontal, as browsers do. The `view` a gesture changes (SPEC
-    /// §9.5) waits for it to come to rest: [`Host::next_frame`] says when.
-    /// So does what it scrolled, where that snaps (CSS Scroll Snap): it
-    /// snaps then.
+    /// [`Host::scroll`] by (`dx`, `dy`) device pixels, a wheel's (a
+    /// finger's pan while a finger is down), at device pixel (`x`, `y`) of
+    /// `surface`.
     pub fn wheel(
         &mut self,
         surface: &str,
@@ -3250,6 +3153,40 @@ impl Host {
         dx: f32,
         dy: f32,
         mods: Mods,
+    ) -> WheelOutcome {
+        let scale = self.config.metrics.scale.max(f32::EPSILON);
+        let device = if self.fingers.is_empty() {
+            Device::Mouse
+        } else {
+            Device::Touch
+        };
+        self.scroll(
+            surface,
+            &ScrollInput {
+                device,
+                x,
+                y,
+                dx: f64::from(dx / scale),
+                dy: f64::from(dy / scale),
+                mods,
+                ..ScrollInput::default()
+            },
+        )
+    }
+
+    /// A scroll by (`dx`, `dy`) CSS pixels at device pixel (`x`, `y`) of
+    /// `surface`, through the gesture's route (Host::scroll); `pan`: a
+    /// finger's, which goes with its contact point and hovers nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn wheel_css(
+        &mut self,
+        surface: &str,
+        x: f32,
+        y: f32,
+        dx: f64,
+        dy: f64,
+        mods: Mods,
+        pan: bool,
     ) -> WheelOutcome {
         if dx == 0.0 && dy == 0.0 {
             return WheelOutcome::default();
@@ -3262,12 +3199,7 @@ impl Host {
         };
         let now = std::time::Instant::now();
         let scale = self.config.metrics.scale;
-        let (cx, cy, dx, dy) = (
-            x / scale,
-            y / scale,
-            (dx / scale) as f64,
-            (dy / scale) as f64,
-        );
+        let (cx, cy) = (x / scale, y / scale);
         let mut gesture = match self.gesture.take() {
             Some(g) if now.duration_since(g.at) < GESTURE => g,
             _ => {
@@ -3289,7 +3221,6 @@ impl Host {
         let slot = gesture.slot(axis);
         // A finger goes directly with its contact point. Re-evaluate
         // each pan move so it can chain after a box reaches its edge.
-        let pan = self.finger.is_some();
         let route = match slot {
             Some((_, scroll::Route::Terminal)) if !pan => scroll::Route::Terminal,
             Some((name, route @ scroll::Route::Doc(_))) if !pan && name == surface => *route,
@@ -3318,8 +3249,7 @@ impl Host {
                 let passthrough = self.passthrough;
                 // A finger's pan scrolls through here, and hovers nothing
                 // (SPEC §9.4: a touch's moves scroll, and hover nothing).
-                let hover = self.finger.is_none()
-                    && !self.button_hold.as_ref().is_some_and(|hold| hold.taken);
+                let hover = !pan && !self.button_hold.as_ref().is_some_and(|hold| hold.taken);
                 if let Some(s) = self.surfaces.get_mut(surface) {
                     s.wheel_scroll(scroller, cx, cy, dx, dy, hover);
                     // What the pointer is over changed under it (SPEC §9.4).
@@ -3488,7 +3418,8 @@ impl Host {
     pub fn unplaced(&mut self, surface: &str) -> Vec<Effect> {
         enter(&mut self.working, surface);
         self.menu.stale = true;
-        let mut effects = Vec::new();
+        // A gesture ends with the placement (SPEC §9.8).
+        let mut effects = self.end_touch_on(surface, true);
         let Some(s) = self.surfaces.get_mut(surface) else {
             return effects;
         };
@@ -3497,8 +3428,8 @@ impl Host {
                 effects.push(Effect::Reply(e.encode(surface)));
             }
         }
-        // A drag ends with the placement (SPEC §9.1).
-        if let Some(e) = s.cancel_drag(Mods::default()) {
+        // Every drag ends with the placement, each finger's (SPEC §9.1).
+        for e in s.cancel_drags() {
             effects.push(Effect::Reply(e.encode(surface)));
         }
         // What the program hears stays asked for (SPEC §5.2), and goes on
@@ -3612,6 +3543,9 @@ impl Host {
         context_gesture: bool,
         count: u32,
     ) -> ButtonOutcome {
+        if let Some(s) = self.surfaces.get_mut(surface) {
+            s.use_slot(self.slot.0, self.slot.1);
+        }
         let physical = PhysicalButton {
             number: button,
             context_gesture,
@@ -3786,10 +3720,7 @@ impl Host {
             return None;
         }
         let at = self.button_point(x, y, mods);
-        let event = self
-            .surfaces
-            .get_mut(surface)?
-            .context_at(&at)?;
+        let event = self.surfaces.get_mut(surface)?.context_at(&at)?;
         Some(vec![Effect::Reply(event.encode(surface))])
     }
 
@@ -3846,11 +3777,7 @@ impl Host {
         let focused = self.focused_surface().and_then(|n| self.surfaces.get(n));
         let found = focused
             .and_then(|s| s.copy_key(&names))
-            .or_else(|| {
-                self.surfaces
-                    .values()
-                    .find_map(|s| s.copy_key(&names))
-            });
+            .or_else(|| self.surfaces.values().find_map(|s| s.copy_key(&names)));
         match found {
             None => CopyKey::None,
             Some(Some(text)) => CopyKey::Copy(text),

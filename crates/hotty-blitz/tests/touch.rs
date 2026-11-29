@@ -126,13 +126,27 @@ fn touch_action_decides_which_way_a_touch_drags() {
 }
 
 #[test]
-fn a_tie_pans_and_a_move_within_the_slop_decides_nothing() {
+fn a_tie_drags_where_no_pan_is_allowed_and_a_move_within_the_slop_decides_nothing() {
+    let doc = "<div id=d data-on=drag style=\"touch-action:none\">d</div>";
+    // hotty 0.10: a tie pans only where a pan is allowed (SPEC §9.1).
     let mut h = host();
-    place(
-        &mut h,
-        None,
-        "<div id=d data-on=drag style=\"touch-action:none\">d</div>",
-    );
+    place(&mut h, None, doc);
+    let (moved, ev) = swipe(&mut h, 20.0, 20.0);
+    assert_eq!(moved, Touch::Surface);
+    assert_eq!(&ev[..2], ["press d", "dragstart d"], "{ev:?}");
+    for value in ["pan-x", "pan-y"] {
+        let mut h = host();
+        place(
+            &mut h,
+            None,
+            &format!("<div id=d data-on=drag style=\"touch-action:{value}\">d</div>"),
+        );
+        assert_eq!(swipe(&mut h, 20.0, 20.0).0, Touch::Terminal, "{value}");
+    }
+    // hotty 0.9: a tie pans.
+    let mut h = host();
+    h.handle(&cmd(&[("a", "q"), ("v", "0.9")], ""));
+    place(&mut h, None, doc);
     let (moved, ev) = swipe(&mut h, 20.0, 20.0);
     assert_eq!(moved, Touch::Terminal);
     assert!(ev.is_empty(), "{ev:?}");

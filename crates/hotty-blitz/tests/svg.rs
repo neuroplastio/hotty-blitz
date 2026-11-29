@@ -359,12 +359,27 @@ fn a_shape_appended_to_an_svg_group_is_svg_and_draws() {
     let html = "<style>body{margin:0;background:#000}</style>\
         <svg width=40 height=40><g id=g></g></svg>";
     h.handle(&cmd(&[("a", "doc"), ("s", "x")], html));
-    h.handle(&cmd(&[("a", "place"), ("s", "x"), ("c", "4"), ("r", "2")], ""));
+    h.handle(&cmd(
+        &[("a", "place"), ("s", "x"), ("c", "4"), ("r", "2")],
+        "",
+    ));
     render(&mut h);
     assert_eq!(pixel(&h, "x", 20, 20), [0, 0, 0]);
-    delta(&mut h, "append", "g", None, "<rect id=r width=40 height=40 fill=red></rect>");
+    delta(
+        &mut h,
+        "append",
+        "g",
+        None,
+        "<rect id=r width=40 height=40 fill=red></rect>",
+    );
     assert_eq!(pixel(&h, "x", 20, 20), RED);
     // Its own children are SVG's too: a rect replacing one in the group.
-    delta(&mut h, "replace", "r", None, "<rect width=40 height=40 fill=#0f0></rect>");
+    delta(
+        &mut h,
+        "replace",
+        "r",
+        None,
+        "<rect width=40 height=40 fill=#0f0></rect>",
+    );
     assert_eq!(pixel(&h, "x", 20, 20), GREEN);
 }
