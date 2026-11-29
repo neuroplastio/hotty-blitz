@@ -27,6 +27,9 @@ fn main() {
     // `VAR_COST_BG`: how a dot's colour is written: `shorthand` (herd's
     // `background: color-mix(… var(--w) …)`), `longhand`
     // (`background-color:` the same), or `plain` (no var).
+    // `VAR_COST_APPLY_ONLY=1`: apply the deltas and render nothing, to
+    // profile applying them alone.
+    let apply_only = std::env::var("VAR_COST_APPLY_ONLY").is_ok_and(|v| v == "1");
     let bg = match std::env::var("VAR_COST_BG").as_deref() {
         Ok("longhand") => {
             "background-color: color-mix(in srgb, #ffe8a0 calc(var(--w, 0) * 100%), #2a8ad0);"
@@ -108,6 +111,12 @@ fn main() {
         h.handle(&cmd(&[("a", "delta"), ("s", "f")], payload));
         let applied = t0.elapsed().as_micros() as u32;
         let mut got = None;
+        if apply_only {
+            if f >= warm {
+                apply.push(applied);
+            }
+            continue;
+        }
         h.render_dirty(&mut |_, fr, _| got = Some(fr.timings));
         if f >= warm
             && let Some(t) = got
