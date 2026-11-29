@@ -288,6 +288,10 @@ pub(crate) struct Surface {
     /// Pipes whatever the loop cache does, for the tests.
     #[cfg(test)]
     pub pipe_always: bool,
+    /// Never pipes, as a surface with a CSS animation for the loop cache
+    /// to watch, for the tests.
+    #[cfg(test)]
+    pub pipe_never: bool,
     #[cfg(test)]
     paint_modes: Vec<bool>,
     /// What to repaint at the next render (paint.rs).
@@ -944,6 +948,8 @@ impl Surface {
             #[cfg(test)]
             pipe_always: false,
             #[cfg(test)]
+            pipe_never: false,
+            #[cfg(test)]
             paint_modes: Vec::new(),
             damage: paint::Tracker::full(),
             shown_scroll: None,
@@ -1578,10 +1584,11 @@ impl Surface {
         // loop cache watches inline frames: a surface pipes when it has no
         // CSS animation for the cache to watch, or the cache is backing off.
         #[cfg(not(test))]
-        let always = false;
+        let (always, never) = (false, false);
         #[cfg(test)]
-        let always = self.pipe_always;
+        let (always, never) = (self.pipe_always, self.pipe_never);
         let can_pipe = self.piped.is_some()
+            && !never
             && (always || !self.doc.has_active_animations() || self.loops.waiting(self.doc_time()));
         if !can_pipe {
             self.reclaim();

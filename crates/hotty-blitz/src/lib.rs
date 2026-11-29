@@ -1495,6 +1495,12 @@ impl Host {
                 if s.placed {
                     s.redeliver = true;
                     s.set_dirty();
+                } else if damage.is_some() {
+                    // Hidden since it went: the embedder keeps the image
+                    // it had (SPEC §5.4) and shows it when the surface is
+                    // placed again, so what this frame changed goes out
+                    // whole with the frame of that placement.
+                    s.redeliver = true;
                 }
                 continue;
             }
@@ -4125,6 +4131,59 @@ mod away_tests {
         // the one the embedder places it from; the old one never goes out.
         assert_eq!(sizes(&mut h), vec![("x".to_string(), 200, 100)]);
         assert!(!h.away.contains_key("x"));
+    }
+
+    #[test]
+    fn a_frame_rendered_away_and_back_while_hidden_goes_out_when_placed_again() {
+        // Piped or not (a surface with a CSS animation never pipes).
+        for never in [true, false] {
+            let mut h = host();
+            send(
+                &mut h,
+                &[("a", "doc"), ("s", "x")],
+                b"<body style='margin:0;background:#123'><p id=p>a</p></body>",
+            );
+            let place = [("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")];
+            send(&mut h, &place, b"");
+            assert_eq!(sizes(&mut h), vec![("x".to_string(), 100, 100)]);
+            h.surfaces.get_mut("x").unwrap().pipe_never = never;
+            // Slow, and changed: its next render goes away, and paints.
+            h.costs.insert("x".into(), Duration::from_secs(1));
+            let ops = rmp_serde::to_vec_named(&serde_json::json!({
+                "ops": [{"op": "text", "t": "p", "v": "b"}]
+            }))
+            .unwrap();
+            send(&mut h, &[("a", "delta"), ("s", "x")], &ops);
+            assert_eq!(sizes(&mut h), vec![]);
+            assert!(h.away.contains_key("x"));
+            // Hidden while away: the hide waits for it, and its frame, of
+            // the change, comes back to a surface no longer placed.
+            send(&mut h, &[("a", "hide"), ("s", "x")], b"");
+            assert!(!h.away.contains_key("x"));
+            assert_eq!(sizes(&mut h), vec![]);
+            // Placed again at its size, the embedder shows the image it
+            // kept (hottyterm's `show`), which never had the change: the
+            // change goes out now.
+            h.costs.insert("x".into(), Duration::ZERO);
+            send(&mut h, &place, b"");
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                h.render_dirty(&mut |name, f, d| {
+                    let painted = match d {
+                        Damage::Full => true,
+                        Damage::Rects(r) => !r.is_empty(),
+                    };
+                    out.push((name.to_string(), f.width, f.height, painted))
+                });
+                h.home_all();
+            }
+            assert_eq!(
+                out,
+                vec![("x".to_string(), 100, 100, true)],
+                "piped: {}",
+                !never
+            );
+        }
     }
 
     #[test]
