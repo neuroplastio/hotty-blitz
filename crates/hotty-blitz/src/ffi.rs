@@ -422,11 +422,10 @@ pub unsafe extern "C" fn hotty_host_osc(
     let fx = unsafe { fx.as_ref() };
     guard_at(h, (), Home::None, |h| {
         let t0 = trace::now();
-        loop {
-            let Some(c) = h.host.inlet.lock().held.pop_front() else {
-                break;
-            };
-            command(h, &c, fx);
+        let held: Vec<Message> = h.host.inlet.lock().held.drain(..).collect();
+        if !held.is_empty() {
+            let effects = h.host.commands(held);
+            run_effects(effects, fx);
         }
         if let Some(body) = body {
             let c = h.host.inlet.lock().feed(body);

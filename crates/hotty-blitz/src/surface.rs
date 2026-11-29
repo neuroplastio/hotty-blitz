@@ -2344,6 +2344,19 @@ impl Surface {
     /// been checked ([`hotty::host::delta_of`]). An op whose target is
     /// missing changes nothing, and the ops after it still apply; the
     /// first that failed is returned, with its index.
+    /// The laid-out width and height of the element with id `id`.
+    #[cfg(test)]
+    pub(crate) fn size_of(&self, id: &str) -> (f32, f32) {
+        let n = self.doc.get_element_by_id(id).unwrap();
+        let size = self.doc.get_node(n).unwrap().final_layout().size;
+        (size.width, size.height)
+    }
+
+    /// Whether the document has an element with id `id`.
+    pub(crate) fn has_id(&self, id: &str) -> bool {
+        self.doc.get_element_by_id(id).is_some()
+    }
+
     pub fn apply(&mut self, ops: &[Op], m: &Metrics) -> Result<(), (usize, delta::DeltaError)> {
         let mut first = None;
         for (i, op) in ops.iter().enumerate() {

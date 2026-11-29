@@ -1675,10 +1675,8 @@ impl Host {
                 return;
             }
         }
-        for m in queued {
-            let fx = self.handle(&m);
-            self.owed.extend(fx);
-        }
+        let fx = self.commands(queued);
+        self.owed.extend(fx);
         if let Some((x, y, mods, count)) = moved
             && self.surfaces.contains_key(name)
         {
@@ -1758,13 +1756,94 @@ impl Host {
     /// The commands the inlet held, handled; what they owe the program
     /// goes out with the frame's events.
     fn drain_inlet(&mut self) {
-        loop {
-            let Some(c) = self.inlet.lock().held.pop_front() else {
-                break;
-            };
-            let fx = self.command(&c);
-            self.owed.extend(fx);
+        let held: Vec<Message> = self.inlet.lock().held.drain(..).collect();
+        let fx = self.commands(held);
+        self.owed.extend(fx);
+    }
+
+    /// Commands from the program, in order. Deltas in a row for one
+    /// surface that is home, which only set custom properties on elements
+    /// it has and ask for no reply, apply as one: a property set again
+    /// later in the row is set once, to its last value. No event or reply
+    /// comes between them, so nothing tells the two apart. The rest are
+    /// handled one by one.
+    pub(crate) fn commands(&mut self, msgs: Vec<Message>) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        let mut run: Option<(String, Vec<hotty::Op>)> = None;
+        for m in msgs {
+            match self.vars_only(&m) {
+                Some((name, ops)) => match &mut run {
+                    Some((on, all)) if *on == name => all.extend(ops),
+                    _ => {
+                        if let Some((on, all)) = run.replace((name, ops)) {
+                            self.apply_vars(&on, all);
+                        }
+                    }
+                },
+                None => {
+                    if let Some((on, all)) = run.take() {
+                        self.apply_vars(&on, all);
+                    }
+                    fx.extend(self.command(&m));
+                }
+            }
         }
+        if let Some((on, all)) = run {
+            self.apply_vars(&on, all);
+        }
+        fx
+    }
+
+    /// `m`'s surface and ops, if it is a delta `commands` may join.
+    fn vars_only(&self, m: &Message) -> Option<(String, Vec<hotty::Op>)> {
+        // No reply but an error (SPEC §3.6): none comes, since every target
+        // is found. `n` or `q=0` asks for one.
+        let quiet = match m.get("q") {
+            None => m.control.len() == 2,
+            Some("1" | "2") => m.control.len() == 3,
+            Some(_) => false,
+        };
+        if m.action() != "delta" || !quiet {
+            return None;
+        }
+        let name = m.get("s")?;
+        if self.away.contains_key(name) {
+            return None;
+        }
+        let s = self.surfaces.get(name)?;
+        let ops = hotty::host::delta_of(m).ok()?;
+        ops.iter()
+            .all(|o| o.op == "var" && s.has_id(&o.target))
+            .then(|| (name.to_string(), ops))
+    }
+
+    /// Custom properties set on surface `name`, each once, to its last
+    /// value. None can fail: every target was found (`vars_only`).
+    fn apply_vars(&mut self, name: &str, ops: Vec<hotty::Op>) {
+        let t0 = trace::now();
+        let n = ops.len();
+        let mut last = HashMap::with_capacity(n);
+        for (i, o) in ops.iter().enumerate() {
+            last.insert((o.target.as_str(), o.key.as_str()), i);
+        }
+        let keep: Vec<hotty::Op> = ops
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| last[&(o.target.as_str(), o.key.as_str())] == *i)
+            .map(|(_, o)| o.clone())
+            .collect();
+        if let Some(s) = self.surfaces.get_mut(name) {
+            let _ = s.apply(&keep, &self.config.metrics);
+        }
+        trace::span(
+            "blitz.vars",
+            t0,
+            &[
+                ("s", trace::Arg::S(name)),
+                ("ops", trace::Arg::U(n as u64)),
+                ("kept", trace::Arg::U(keep.len() as u64)),
+            ],
+        );
     }
 
     /// A command for a surface rendering away: a delta waits for it, and
@@ -4121,6 +4200,89 @@ mod away_tests {
         assert_eq!(h.inlet.lock().queued("x"), Some(1));
         h.home_all();
         assert_eq!(h.text_rows("x").concat().trim(), "b");
+    }
+
+    /// A delta of `var` ops: (element, property, value), with `q`.
+    fn vars(q: Option<&str>, sets: &[(&str, &str, &str)]) -> Message {
+        let ops: Vec<_> = sets
+            .iter()
+            .map(|(t, k, v)| serde_json::json!({"op": "var", "t": t, "k": k, "v": v}))
+            .collect();
+        let body = rmp_serde::to_vec_named(&serde_json::json!({ "ops": ops })).unwrap();
+        let mut pairs = vec![("a", "delta"), ("s", "x")];
+        if let Some(q) = q {
+            pairs.push(("q", q));
+        }
+        Message::new(pairs.into_iter().collect(), body)
+    }
+
+    /// Element `id`'s size, after a render, as a multiple of a pixel.
+    fn size_of(h: &mut Host, id: &str) -> (f32, f32) {
+        h.render_dirty(&mut |_, _, _| {});
+        // A slow render (a debug build) goes away: its surface with it.
+        h.home_all();
+        let (w, hh) = h.surfaces["x"].size_of(id);
+        let px = h.surfaces["x"].size_of("px").0;
+        (w / px, hh / px)
+    }
+
+    fn two_dots() -> Host {
+        let mut h = host();
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<style>b { display: block; width: calc(var(--t, 0) * 1px); \
+              height: calc(var(--w, 0) * 1px) }</style>\
+              <body style='margin:0'><b id=a></b><b id=b></b><i id=px \
+              style='display:block;width:1px'></i></body>",
+        );
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")],
+            b"",
+        );
+        sizes(&mut h);
+        h.home_all();
+        h
+    }
+
+    #[test]
+    fn deltas_that_only_set_properties_apply_once_each_to_its_last_value() {
+        let mut h = two_dots();
+        let fx = h.commands(vec![
+            vars(Some("2"), &[("a", "t", "1"), ("b", "t", "1")]),
+            vars(None, &[("a", "t", "2")]),
+            vars(Some("1"), &[("a", "t", "3"), ("a", "w", "9")]),
+        ]);
+        assert!(fx.is_empty());
+        assert_eq!(size_of(&mut h, "a"), (3.0, 9.0));
+        assert_eq!(size_of(&mut h, "b"), (1.0, 0.0));
+    }
+
+    #[test]
+    fn a_delta_that_can_answer_is_not_joined() {
+        let mut h = two_dots();
+        // A missing element: its error still goes out, after the delta
+        // before it applied.
+        let fx = h.commands(vec![
+            vars(None, &[("a", "t", "1")]),
+            vars(None, &[("gone", "t", "2")]),
+            vars(Some("0"), &[("a", "t", "3")]),
+        ]);
+        let replies: Vec<String> = fx
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Reply(r) => Some(String::from_utf8_lossy(r).into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(
+            replies[0].contains("a=err") && replies[0].contains("re=delta:i=0"),
+            "{replies:?}"
+        );
+        assert!(replies[1].contains("a=ok"), "{replies:?}");
+        assert_eq!(size_of(&mut h, "a").0, 3.0);
     }
 
     #[test]
