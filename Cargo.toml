@@ -13,7 +13,7 @@ repository = "https://github.com/neuroplastio/hotty-blitz"
 # by commit until it is published (gov P-5). Without its terminal, which
 # only programs need. To build against a checkout of hotty-rs beside this
 # one: `mise exec -- cargo build --config 'patch."https://github.com/neuroplastio/hotty-rs".hotty.path="../hotty-rs/crates/hotty"'`.
-hotty = { git = "https://github.com/neuroplastio/hotty-rs", rev = "60b69978eb7ae0d69fb6ac2a7bd030c400c2cec5", version = "0.9", default-features = false, features = ["zlib"] }
+hotty = { git = "https://github.com/neuroplastio/hotty-rs", rev = "7e3bba51355c2c8154520ebd7a04f4f7c38c29d9", version = "0.9", default-features = false, features = ["zlib"] }
 hotty-blitz = { path = "crates/hotty-blitz" }
 
 # Blitz is pinned by commit. Upgrade in a leg of its own.
