@@ -1829,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn a_secondary_press_and_a_long_press_through_the_c_abi() {
+    fn a_context_press_and_a_long_press_through_the_c_abi() {
         // Cells 16×34 device pixels, 2 per CSS pixel: #i is 10×2 cells.
         let h = host_new();
         let cmd = |pairs: &[(&str, &str)], payload: &str| {
@@ -1839,7 +1839,7 @@ mod tests {
         host.handle(&cmd(
             &[("a", "doc"), ("s", "x"), ("q", "2")],
             "<style>body{margin:0}b{position:absolute;display:block;left:0;width:80px;height:34px}\
-             </style><b id=i data-on='secondary contextmenu' style=\"top:0\">i</b><b id=n style=\"top:34px\">n</b>",
+             </style><b id=i data-on=contextmenu style=\"top:0\">i</b><b id=n style=\"top:34px\">n</b>",
         ));
         host.handle(&cmd(
             &[
@@ -1867,9 +1867,8 @@ mod tests {
             menu: None,
         };
         let s = c"x";
-        // Use the 0.8 session for the legacy event's wire shape.
-        let cmd08 = c"a=q:n=1:v=0.8;";
-        unsafe { hotty_host_osc(h, cmd08.as_ptr().cast(), cmd08.to_bytes().len(), &fx) };
+        let q = c"a=q:n=1:v=0.10;";
+        unsafe { hotty_host_osc(h, q.as_ptr().cast(), q.to_bytes().len(), &fx) };
         sent.clear();
         let press = |x: f32, y: f32, mods: u32| {
             let taken = unsafe { hotty_host_button(h, s.as_ptr(), 2, 1, x, y, mods, &fx) };
@@ -1879,9 +1878,9 @@ mod tests {
         let (taken, out) = press(40.0, 20.0, 0);
         assert!(taken);
         let text = String::from_utf8_lossy(&out).to_string();
-        assert!(text.contains("e=press") && text.contains("t=i"), "{text:?}");
-        // msgpack {"area": {..}, "button": 2, "c": 2, "r": 0}, with the
-        // control's `t` and the body behind it.
+        assert!(text.contains("e=contextmenu") && text.contains("t=i"), "{text:?}");
+        // msgpack {"area": {..}, "c": 2, "r": 0}, with the control's `t`
+        // and the body behind it.
         let mut bodies = Vec::new();
         hotty::host::Splitter::with_max(crate::MAX_COMMAND_BYTES).feed(&out, &mut |o| {
             if let hotty::host::Output::Command(c) = o {
@@ -1889,7 +1888,7 @@ mod tests {
             }
         });
         assert_eq!(bodies.len(), 1);
-        assert!(bodies[0].starts_with(b"\x84\xa4area\x84"));
+        assert!(bodies[0].starts_with(b"\x83\xa4area\x84"), "{:?}", bodies[0]);
         // Not taken, and nothing sent: no opt-in there, Shift, no surface.
         for (x, y, m) in [(40.0, 90.0, 0), (40.0, 20.0, 1)] {
             let (taken, out) = press(x, y, m);
@@ -1918,16 +1917,11 @@ mod tests {
             unsafe { hotty_host_osc(h, body.as_ptr(), body.len(), &fx) };
             std::mem::take(unsafe { &mut *sp })
         };
-        for v in ["0.8", "0.9", "0.8,0.9"] {
+        for v in ["0.9", "0.10", "0.9,0.10"] {
             assert!(String::from_utf8_lossy(&query(v)).contains("a=ok"));
             let (taken, bytes) = press(40.0, 20.0, 0);
             assert!(taken);
-            let event = if v == "0.8" {
-                "e=press"
-            } else {
-                "e=contextmenu"
-            };
-            assert!(String::from_utf8_lossy(&bytes).contains(event));
+            assert!(String::from_utf8_lossy(&bytes).contains("e=contextmenu"));
             phase(0, 20.0);
             assert_eq!(phase(4, 20.0).0, 2);
             assert_eq!(phase(2, 20.0), (2, Vec::new()));

@@ -88,7 +88,7 @@ fn reset_starts_a_fresh_store_but_keeps_the_terminals_network_policy() {
     // session's own. Its document receives that resource normally.
     resource(&mut h, 2);
     assert_eq!(rows(&mut h), 2);
-    let out = command(&mut h, &[("a", "q"), ("v", "0.8"), ("n", "3")], "");
+    let out = command(&mut h, &[("a", "q"), ("v", "0.10"), ("n", "3")], "");
     assert_eq!(
         body(&out[0].payload)["net"]["img-src"],
         serde_json::json!(["https:"])

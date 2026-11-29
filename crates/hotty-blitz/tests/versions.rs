@@ -1,4 +1,4 @@
-//! The host speaks 0.8 and 0.9 (SPEC §4, §15; HOST.md §5), answers
+//! The host speaks 0.9 and 0.10 (SPEC §4, §15; HOST.md §5), answers
 //! in the highest shared version, and reports each session's button events.
 
 mod common;
@@ -56,13 +56,13 @@ fn ask(h: &mut Host, v: &str) -> (String, Value) {
 #[test]
 fn a_query_is_answered_in_the_highest_version_it_shares() {
     for (v, want) in [
-        ("0.8,0.9", "0.9"),
-        ("0.9,0.8", "0.9"),
+        ("0.9,0.10", "0.10"),
+        ("0.10,0.9", "0.10"),
+        ("0.10", "0.10"),
         ("0.9", "0.9"),
-        ("0.8", "0.8"),
-        ("0.5,0.8", "0.8"),
-        ("0.8,99.0", "0.8"),
-        ("0.5,0.9,1.0", "0.9"),
+        ("0.8,0.9", "0.9"),
+        ("0.9,99.0", "0.9"),
+        ("0.5,0.10,1.0", "0.10"),
     ] {
         let mut h = host();
         assert_eq!(ask(&mut h, v), ("ok".into(), json!(want)), "{v}");
@@ -71,11 +71,11 @@ fn a_query_is_answered_in_the_highest_version_it_shares() {
 
 #[test]
 fn a_query_that_shares_no_version_is_eversion_with_the_versions_spoken_lowest_first() {
-    for v in ["0.5", "0.6", "0.7", "1.0", "", "0.70,0.80,0.90"] {
+    for v in ["0.5", "0.7", "0.8", "1.0", "", "0.90,0.100"] {
         let mut h = host();
         assert_eq!(
             ask(&mut h, v),
-            ("err".into(), json!(["EVERSION", "0.8,0.9"])),
+            ("err".into(), json!(["EVERSION", "0.9,0.10"])),
             "{v:?}"
         );
     }
@@ -84,14 +84,14 @@ fn a_query_that_shares_no_version_is_eversion_with_the_versions_spoken_lowest_fi
     let fx = h.handle(&cmd(&[("a", "q"), ("n", "1")], ""));
     let r = replies(&fx);
     assert_eq!(r[0].0, "err");
-    assert_eq!(r[0].1["detail"], "0.8,0.9");
+    assert_eq!(r[0].1["detail"], "0.9,0.10");
 }
 
 #[test]
 fn the_host_names_the_highest_version_it_speaks() {
-    assert_eq!(hotty_blitz::VERSION, "0.9");
+    assert_eq!(hotty_blitz::VERSION, "0.10");
     assert_eq!(hotty_blitz::VERSION, hotty::VERSION);
-    assert_eq!(hotty::VERSIONS, ["0.8", "0.9"]);
+    assert_eq!(hotty::VERSIONS, ["0.9", "0.10"]);
 }
 
 // Supported sessions.
@@ -104,7 +104,7 @@ const DOC: &str = "<style>body{margin:0}\
     #i{left:30px;top:20px;width:30px}\
     #n{left:100px;top:0;width:30px}\
     #f{left:100px;top:40px;width:60px}</style>\
-    <b id=o data-on=\"secondary contextmenu\"><u id=i data-on=\"secondary contextmenu\">i</u></b>\
+    <b id=o data-on=contextmenu><u id=i data-on=contextmenu>i</u></b>\
     <i id=n>n</i><input id=f type=text>";
 
 fn session(v: &str) -> Host {
@@ -149,7 +149,7 @@ fn press(h: &mut Host, c: u32, r: u32, mods: Mods) -> (bool, Vec<Effect>) {
 
 #[test]
 fn both_supported_sessions_take_context_gestures() {
-    for v in ["0.8", "0.9", "0.8,0.9"] {
+    for v in ["0.9", "0.10", "0.9,0.10"] {
         let mut h = session(v);
         h.pointer("x", PointerKind::Move, 45.0, 30.0, none());
         let (taken, fx) = press(&mut h, 4, 1, none());
@@ -179,11 +179,11 @@ fn both_supported_sessions_take_context_gestures() {
 
 #[test]
 fn the_next_query_changes_the_session_and_a_reset_ends_it() {
-    let mut h = session("0.8");
+    let mut h = session("0.9");
     assert!(press(&mut h, 4, 1, none()).0);
-    assert_eq!(ask(&mut h, "0.8,0.9"), ("ok".into(), json!("0.9")));
+    assert_eq!(ask(&mut h, "0.9,0.10"), ("ok".into(), json!("0.10")));
     assert!(press(&mut h, 4, 1, none()).0);
-    assert_eq!(ask(&mut h, "0.8"), ("ok".into(), json!("0.8")));
+    assert_eq!(ask(&mut h, "0.9"), ("ok".into(), json!("0.9")));
     assert!(press(&mut h, 4, 1, none()).0);
     // A query no version of which is shared leaves the session as it was.
     assert_eq!(ask(&mut h, "0.5").0, "err");
@@ -215,7 +215,7 @@ fn long_press(h: &mut Host, c: u32, r: u32, mods: Mods) -> (Touch, usize, Touch,
 
 #[test]
 fn a_long_press_is_a_context_gesture_in_both_supported_sessions() {
-    for v in ["0.8", "0.9"] {
+    for v in ["0.9", "0.10"] {
         let mut h = session(v);
         assert_eq!(
             long_press(&mut h, 4, 1, none()),

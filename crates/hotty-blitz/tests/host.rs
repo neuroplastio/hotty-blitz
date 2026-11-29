@@ -49,7 +49,7 @@ fn render(h: &mut Host) -> Vec<(String, u32, u32, hotty_blitz::Damage)> {
 #[test]
 fn query_answers_with_capabilities() {
     let mut h = host();
-    let r = replies(&h.handle(&cmd(&[("a", "q"), ("n", "7"), ("v", "0.8")], "")));
+    let r = replies(&h.handle(&cmd(&[("a", "q"), ("n", "7"), ("v", "0.10")], "")));
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].get("a"), Some("ok"));
     assert_eq!(r[0].get("n"), Some("7"));
@@ -57,7 +57,7 @@ fn query_answers_with_capabilities() {
     // Each field as its type (SPEC §3.3, §4): the sizes and scale floats
     // though whole, and nothing this host does not do, not even as false.
     let want = serde_json::json!({
-        "v": "0.8",
+        "v": "0.10",
         "cellcss": {"w": 10.0, "h": 20.0},
         "scale": 1.0,
         "scheme": "dark",
@@ -475,7 +475,7 @@ fn links_report_href_and_url_with_or_without_an_id() {
     );
 
     // This host fetches nothing from the network (SPEC §7.2), and says so.
-    let r = replies(&h.handle(&cmd(&[("a", "q"), ("n", "1"), ("v", "0.8")], "")));
+    let r = replies(&h.handle(&cmd(&[("a", "q"), ("n", "1"), ("v", "0.10")], "")));
     let caps = body(&r[0].payload);
     assert_eq!(caps["net"], serde_json::json!({}));
 }
@@ -2247,6 +2247,12 @@ fn drag(e: &str, t: &str, c: i32, r: i32, mods: u8) -> (String, String, serde_js
     (e.to_string(), t.to_string(), d)
 }
 
+/// A `dragend` that something other than the release ended (SPEC §9.1).
+fn cut(mut d: (String, String, serde_json::Value)) -> (String, String, serde_json::Value) {
+    d.2["cut"] = true.into();
+    d
+}
+
 /// Two cells three columns wide in row 1 of a 2-row surface, and one in
 /// row 0. The host's cells are 10×20 px.
 const CELLS: &str = "<style>body{margin:0}i{position:absolute;width:30px;height:20px}</style>
@@ -2342,7 +2348,7 @@ fn a_drag_has_no_target_outside_the_window_and_ends_when_the_pointer_is_lost() {
             drag("drag", "a", 1, 1, 0),
             drag("drag", "", 51, 3, 0),
             drag("drag", "", -1, -2, 0),
-            drag("dragend", "", -1, -2, 0),
+            cut(drag("dragend", "", -1, -2, 0)),
         ]
     );
 }
@@ -2413,7 +2419,7 @@ fn a_drag_selects_no_text_and_neither_does_user_select_none() {
 #[test]
 fn the_capabilities_name_the_host_and_its_version() {
     let mut h = host();
-    let r = replies(&h.handle(&cmd(&[("a", "q"), ("v", "0.8")], "")));
+    let r = replies(&h.handle(&cmd(&[("a", "q"), ("v", "0.10")], "")));
     let caps = body(&r[0].payload);
     assert_eq!(caps["host"], "hotty-blitz");
     assert_eq!(caps["version"], env!("CARGO_PKG_VERSION"));
@@ -2430,7 +2436,7 @@ fn the_capabilities_name_the_host_and_its_version() {
 fn passthrough_is_the_terminals_to_announce_and_pointer_events_decide_where() {
     let mut h = host();
     let caps = |h: &mut Host| {
-        let r = replies(&h.handle(&cmd(&[("a", "q"), ("v", "0.8")], "")));
+        let r = replies(&h.handle(&cmd(&[("a", "q"), ("v", "0.10")], "")));
         body(&r[0].payload)
     };
     let listed = |h: &mut Host| {
@@ -2992,7 +2998,7 @@ fn cells(w: u32, h: u32, scale: f32) -> Metrics {
 
 /// Ask for the capabilities, so the host tells what changes from then on.
 fn ask(h: &mut Host) {
-    h.handle(&cmd(&[("a", "q"), ("n", "1"), ("v", "0.8")], ""));
+    h.handle(&cmd(&[("a", "q"), ("n", "1"), ("v", "0.10")], ""));
 }
 
 /// The `caps` events the host owes after rendering, as their bodies.
@@ -3321,7 +3327,7 @@ fn losing_the_pointer_during_a_drag_ends_it_and_then_leaves() {
 #[test]
 fn hover_is_listed_in_the_capabilities() {
     let mut h = host();
-    let r = replies(&h.handle(&cmd(&[("a", "q"), ("v", "0.8")], "")));
+    let r = replies(&h.handle(&cmd(&[("a", "q"), ("v", "0.10")], "")));
     let caps = body(&r[0].payload);
     assert!(
         caps["features"]
@@ -4016,7 +4022,7 @@ fn counted_click(h: &mut Host, s: &str, x: f32, y: f32, n: u32) -> Vec<(String, 
 fn a_click_carries_the_platforms_count_kept_to_one_element() {
     let mut h = host();
     let counts = |h: &mut Host| {
-        let r = replies(&h.handle(&cmd(&[("a", "q"), ("n", "1"), ("v", "0.8")], "")));
+        let r = replies(&h.handle(&cmd(&[("a", "q"), ("n", "1"), ("v", "0.10")], "")));
         body(&r[0].payload)["features"]
             .as_array()
             .unwrap()

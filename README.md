@@ -10,18 +10,20 @@ host and program shares:
 
 | crate | what |
 | --- | --- |
-| `crates/hotty-blitz` | the host of hotty 0.9 (and 0.8): surfaces, deltas and morph, `cid:` resources and the network policy (animated GIF, APNG and WebP play, and CSS animations and transitions run; an infinite one, once seen through its period, plays from memory with nothing restyled or painted, and one whose period shows nothing at all asks for no frames), damage-proportional rendering into a caller's buffer, input and events (their bodies msgpack), and a **C ABI** (`include/hotty_blitz.h`) for terminals to link |
+| `crates/hotty-blitz` | the host of hotty 0.10 (and 0.9): surfaces, deltas and morph, `cid:` resources and the network policy (animated GIF, APNG and WebP play, and CSS animations and transitions run; an infinite one, once seen through its period, plays from memory with nothing restyled or painted, and one whose period shows nothing at all asks for no frames), damage-proportional rendering into a caller's buffer, input and events (their bodies msgpack), and a **C ABI** (`include/hotty_blitz.h`) for terminals to link |
 | `crates/hotty` | the `hotty` CLI (package `hotty-cli`): `render` and `show` a page, `run` (the kitty graphics polyfill), `send`, `dump`, `replay`, `bench`, `css` |
 | [`mods/`](mods/) | our patches on Blitz, parley (its text layout), vello_cpu (its renderer), glifo (vello_cpu's glyph renderer) and Stylo (its style engine), one set each, every patch with a page on what it changes, why we carry it and whether upstream might want it (gov P-7; neuroplast.io/modding lists them) |
 
-The host speaks hotty 0.9, and 0.8 as well (SPEC §15, HOST.md §5). It
-answers a query listing either (`a=q:n=1:v=0.8,0.9`, SPEC §4) in the
+The host speaks hotty 0.10, and 0.9 as well (SPEC §15, HOST.md §5). It
+answers a query listing either (`a=q:n=1:v=0.9,0.10`, SPEC §4) in the
 highest version the two share, and speaks that version until the session
 ends. Other queries, one with no `v` too, get `EVERSION`, its detail
-`0.8,0.9`.
+`0.9,0.10`. A 0.9 session hears what 0.9 sends: no `pointer`, `finger` or
+`cut`, no `wheel` or gestures, and a second finger ends a drag. The media
+features of §8 follow the device in either.
 
-0.9.x speaks hotty 0.9 and 0.8; the patch number is this repository's own.
-The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.9.0"`.
+0.10.x speaks hotty 0.10 and 0.9; the patch number is this repository's own.
+The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.10.0"`.
 
 A program can scroll with a `scroll` delta op, by the steps a bound key
 would take from its target, or from the root without one. `a=hit` asks
@@ -70,7 +72,7 @@ then its body as JSON with each value's type in sight, or what a program
 sent as its text.
 
 ```
-a=ok:n=1:re=q  {"v": "0.8", "cellcss": {"w": 10.0, "h": 21.0}, "scale": 2.0, …}
+a=ok:n=1:re=q  {"v": "0.10", "cellcss": {"w": 10.0, "h": 21.0}, "scale": 2.0, …}
 a=delta:s=form:q=2  {"ops": [{"op": "text", "t": "status", "v": "saved ✓"}]}
 a=ev:s=form:e=fit  {"r": 3}
 ```
@@ -173,8 +175,7 @@ cells with a null surface so the host can track which side owns the chord.
 buttons, and `rightbutton` takes the secondary button for an auxiliary
 click or drag. Configure release-time menus with
 `hotty_host_set_context_menu_on_release`. A terminal can offer ContextMenu
-and Shift+F10 with `hotty_host_menu_key` after normal key routing. A 0.8
-session reads `secondary` and sends a `press` with button 2.
+and Shift+F10 with `hotty_host_menu_key` after normal key routing.
 
 Where the terminal's middle button pastes, enable it with
 `hotty_host_set_middle_paste`. A press on a field can call the effects'
@@ -215,8 +216,7 @@ surface's (2).
 - A long press over or inside an element with `contextmenu` in its
   `data-on`, with neither Shift nor Alt, sends `contextmenu` at the
   finger's cell (SPEC §9.1). Phase 4 returns the surface's (2), and the
-  lift makes no click. A 0.8 session sends the same legacy event as its
-  secondary button.
+  lift makes no click.
 - A touch hovers nothing.
 
 A touch that begins on the cells, outside every surface or where one lets
@@ -245,8 +245,7 @@ A focused text field types and edits only as its program's keymap says
 Each reader takes the bindings it can use. A printable key a field types
 can be given to the program through its own `data-keys`. With nothing
 focused, use the root's and body's inner maps and the body's own map.
-Document selection copy reads those same maps over the defaults. In a 0.8
-session, `data-keys` supplies both scopes (HOST.md §5.1). Words, lines
+Document selection copy reads those same maps over the defaults. Words, lines
 and a password field are the spec's (`crates/hotty-blitz/src/edit.rs`);
 moves by rows and pages follow the field's layout. A terminal offers a key
 twice at most (SPEC §10.4), its keys named as myelin key names 0.1 names

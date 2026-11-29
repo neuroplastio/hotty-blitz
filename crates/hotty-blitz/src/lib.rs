@@ -44,9 +44,9 @@ pub use surface::{Damage, Frame, Timings};
 /// and the one a session is in until a query says otherwise. It is a string
 /// literal on one line, which hottyterm's scripts/versions.sh reads; a test
 /// holds it to the hotty crate's, which also lists the lower one it speaks
-/// ([`hotty::VERSIONS`]: 0.8 and 0.9, HOST.md §5). A query that lists
+/// ([`hotty::VERSIONS`]: 0.9 and 0.10, HOST.md §5). A query that lists
 /// neither is answered with `EVERSION`.
-pub const VERSION: &str = "0.9";
+pub const VERSION: &str = "0.10";
 
 /// The most bytes one command's payload decodes to, after base64 and zlib
 /// (SPEC §3.4): what the capabilities report as `limits.message` (§13). A
@@ -3368,7 +3368,7 @@ impl Host {
         };
         s.can_paste = self.paste;
         s.input_viewport(&self.config);
-        let (consumed, events) = s.key(key, offer, self.version == "0.8");
+        let (consumed, events) = s.key(key, offer);
         let mut effects: Vec<Effect> = events
             .into_iter()
             .map(|e| Effect::Reply(e.encode(surface)))
@@ -3564,9 +3564,6 @@ impl Host {
     /// routing, terminal selection shortcuts, and the program's taken edit
     /// commands.
     pub fn menu_key(&mut self, surface: &str, shift_f10: bool) -> Vec<Effect> {
-        if self.version == "0.8" {
-            return Vec::new();
-        }
         enter(&mut self.working, surface);
         self.surfaces
             .get_mut(surface)
@@ -3715,7 +3712,6 @@ impl Host {
                 s.button_down(
                     button,
                     &at,
-                    self.version == "0.8",
                     context_gesture,
                     self.context_on_release,
                     self.middle_paste,
@@ -3783,7 +3779,7 @@ impl Host {
         }
     }
 
-    /// A touch long press goes to the context-menu subscription in either session.
+    /// A touch long press goes to the context-menu subscription.
     fn long_press_at(&mut self, surface: &str, x: f32, y: f32, mods: Mods) -> Option<Vec<Effect>> {
         enter(&mut self.working, surface);
         if self.button_hold.is_some() || !self.button_over(surface, x, y, false) {
@@ -3793,7 +3789,7 @@ impl Host {
         let event = self
             .surfaces
             .get_mut(surface)?
-            .context_at(&at, self.version == "0.8")?;
+            .context_at(&at)?;
         Some(vec![Effect::Reply(event.encode(surface))])
     }
 
@@ -3849,11 +3845,11 @@ impl Host {
         }
         let focused = self.focused_surface().and_then(|n| self.surfaces.get(n));
         let found = focused
-            .and_then(|s| s.copy_key(&names, self.version == "0.8"))
+            .and_then(|s| s.copy_key(&names))
             .or_else(|| {
                 self.surfaces
                     .values()
-                    .find_map(|s| s.copy_key(&names, self.version == "0.8"))
+                    .find_map(|s| s.copy_key(&names))
             });
         match found {
             None => CopyKey::None,

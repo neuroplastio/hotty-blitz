@@ -1057,8 +1057,8 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
 
 /// The version is the spec's (gov P-5 rule 6): the package's MAJOR.MINOR,
 /// which the capabilities send in `version`, is the highest hotty version the
-/// host speaks and the one the vectors are for. hotty 0.9 is hotty-blitz
-/// 0.9.x, which speaks 0.8 as well (HOST.md §5).
+/// host speaks and the one the vectors are for. hotty 0.10 is hotty-blitz
+/// 0.10.x, which speaks 0.9 as well (HOST.md §5).
 #[test]
 fn the_version_is_the_specs() {
     let pkg = env!("CARGO_PKG_VERSION");
@@ -1087,7 +1087,7 @@ fn protocol_vectors() {
         // commands, shows menus, draws backdrops and reports the mouse as
         // hottyterm does, and hotty-blitz sends hover, scrolls, takes touch,
         // drags in steps, takes drop targets, tells `view`, keeps a history
-        // for its text fields and speaks 0.8 as well.
+        // for its text fields and speaks 0.9 as well.
         let has = |r: &Value| {
             matches!(
                 r.as_str(),
@@ -1106,7 +1106,7 @@ fn protocol_vectors() {
                         | "drop"
                         | "view"
                         | "pressed"
-                        | "speaks-0.8"
+                        | "speaks-0.9"
                         | "middle-paste"
                         | "paste-field"
                         | "menu-key"

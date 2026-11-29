@@ -53,15 +53,6 @@ pub enum Detail {
         area: Option<Area>,
         mods: Option<u8>,
     },
-    /// `press` of a secondary press (SPEC §9, §9.1): button 2, where the
-    /// element `t` names is (none without `t`), the pointer's cell, and the
-    /// modifier keys held.
-    Secondary {
-        area: Option<Area>,
-        c: i32,
-        r: i32,
-        mods: Option<u8>,
-    },
     /// A context menu or auxiliary click (SPEC §9).
     PointerButton {
         area: Option<Area>,
@@ -93,7 +84,9 @@ pub enum Detail {
     Fields { fields: Vec<(String, String)> },
     /// `dragstart`, `drag` and `dragend` (§9.1): the pointer's cell and
     /// the modifier keys held, its step in an element with `data-steps`,
-    /// and its step in a drop target with them (`tx`, `ty`).
+    /// and its step in a drop target with them (`tx`, `ty`); in a 0.10
+    /// session, a touch's `finger`, and `cut` on a `dragend` that
+    /// something other than the release ended.
     Drag {
         c: i32,
         r: i32,
@@ -103,7 +96,37 @@ pub enum Detail {
         tx: Option<u64>,
         ty: Option<u64>,
         button: Option<u32>,
+        finger: Option<u32>,
+        cut: bool,
     },
+    /// `gesturestart`, `gesture` and `gestureend` (§9.8): the cell under
+    /// the fingers' centre and its step in the element, the transform since
+    /// the start, how many fingers, and a `gesturestart`'s keys held.
+    Gesture {
+        c: i32,
+        r: i32,
+        x: Option<u64>,
+        y: Option<u64>,
+        scale: f64,
+        angle: f64,
+        fingers: u32,
+        mods: Option<u8>,
+    },
+    /// `wheel` (§9.9): the CSS pixels it would have scrolled, the
+    /// pointer's cell and step, the keys held, and whether the device
+    /// scrolls by pixels. Its pointer is always the mouse.
+    Wheel {
+        dx: f64,
+        dy: f64,
+        c: i32,
+        r: i32,
+        x: Option<u64>,
+        y: Option<u64>,
+        mods: Option<u8>,
+        precise: bool,
+    },
+    /// The terminal's `pointer` (§9): the kind of pointer the user moved to.
+    Pointer(&'static str),
     /// `fit`: the rows `r=auto` would choose now.
     Fit { r: u16 },
     /// `hover` over the window (§9.4): the pointer's cell.
@@ -163,6 +186,7 @@ pub fn event(
         return e;
     };
     let mods = |m: &Option<u8>| m.map_or(0, u32::from);
+    let step = |v: &Option<u64>| v.map(|v| v.min(MAX_INT as u64) as i64);
     match d {
         Detail::Click {
             area: a,
@@ -183,18 +207,6 @@ pub fn event(
         }
         Detail::Press { area: a, mods: m } => {
             e.area = a.as_ref().map(area);
-            e.mods = mods(m);
-        }
-        Detail::Secondary {
-            area: a,
-            c,
-            r,
-            mods: m,
-        } => {
-            e.button = Some(2);
-            e.area = a.as_ref().map(area);
-            e.c = Some(i64::from(*c));
-            e.r = Some(i64::from(*r));
             e.mods = mods(m);
         }
         Detail::PointerButton {
@@ -243,9 +255,10 @@ pub fn event(
             tx,
             ty,
             button,
+            finger,
+            cut,
         } => {
             e.button = *button;
-            let step = |v: &Option<u64>| v.map(|v| v.min(MAX_INT as u64) as i64);
             e.mods = mods(m);
             e.drag = Some(hotty::Drag {
                 c: i64::from(*c),
@@ -255,7 +268,53 @@ pub fn event(
                 tx: step(tx),
                 ty: step(ty),
             });
+            e.finger = *finger;
+            e.cut = *cut;
         }
+        Detail::Gesture {
+            c,
+            r,
+            x,
+            y,
+            scale,
+            angle,
+            fingers,
+            mods: m,
+        } => {
+            e.mods = mods(m);
+            e.gesture = Some(hotty::Gesture {
+                c: i64::from(*c),
+                r: i64::from(*r),
+                x: step(x),
+                y: step(y),
+                scale: *scale,
+                angle: *angle,
+                fingers: *fingers,
+            });
+        }
+        Detail::Wheel {
+            dx,
+            dy,
+            c,
+            r,
+            x,
+            y,
+            mods: m,
+            precise,
+        } => {
+            e.mods = mods(m);
+            e.pointer = hotty::POINTER_MOUSE.to_string();
+            e.wheel = Some(hotty::Wheel {
+                dx: *dx,
+                dy: *dy,
+                c: i64::from(*c),
+                r: i64::from(*r),
+                x: step(x),
+                y: step(y),
+                precise: *precise,
+            });
+        }
+        Detail::Pointer(kind) => e.pointer = kind.to_string(),
         Detail::Fit { r } => e.fit_rows = Some(u32::from(*r)),
         Detail::Hover { c, r } => {
             e.hover = Some(hotty::Hover {
@@ -328,6 +387,8 @@ mod tests {
             y: None,
             tx: None,
             ty: None,
+            finger: None,
+            cut: false,
         };
         assert_eq!(detail("drag", &drag), b"\x82\xa1c\xff\xa1r\xcd\x01\x2c");
         // {"fields": [["a", "1"], ["a", "2"]]}: pairs, a name twice.
@@ -357,50 +418,6 @@ mod tests {
         assert_eq!(
             detail("view", &Detail::View(view)),
             b"\x82\xa2in\x81\xa1a\x84\xa1c\x00\xa1r\xfe\xa1w\x04\xa1h\x01\xa3end\xc2"
-        );
-    }
-
-    /// What `secondary_body` wrote before the hotty crate's press had
-    /// `button`, `c` and `r` (hotty-blitz 0.6.9 to V7-01): a press of button 2
-    /// over an area at cell (2, 0) with Alt, key by key in that order.
-    const SECONDARY_BEFORE: &[u8] = b"\x85\xa6button\x02\xa4area\x84\xa1c\x01\xa1r\x02\xa1w\x03\xa1h\x04\xa1c\x02\xa1r\x00\xa4mods\x04";
-
-    #[test]
-    fn a_secondary_press_body_is_the_one_it_was_before_the_crate_wrote_it() {
-        let area = Area {
-            c: 1,
-            r: 2,
-            w: 3,
-            h: 4,
-        };
-        let press = |area: Option<Area>, mods: Option<u8>| Detail::Secondary {
-            area,
-            c: 2,
-            r: 0,
-            mods,
-        };
-        let body = detail("press", &press(Some(area), Some(4)));
-        // The same map as a msgpack reader sees it, whatever the order of
-        // its keys: the crate writes `area` and `mods` before `button`.
-        let read = |b: &[u8]| rmp_serde::from_slice::<serde_json::Value>(b).unwrap();
-        assert_eq!(read(&body), read(SECONDARY_BEFORE));
-        assert_eq!(read(&body).as_object().unwrap().len(), 5);
-        // Without an area or mods: {"button": 2, "c": 2, "r": 0}.
-        let bare = detail("press", &press(None, None));
-        assert_eq!(read(&bare), read(b"\x83\xa6button\x02\xa1c\x02\xa1r\x00"));
-        // A cell above or left of the surface is a negative int.
-        let neg = detail(
-            "press",
-            &Detail::Secondary {
-                area: None,
-                c: -3,
-                r: -200,
-                mods: None,
-            },
-        );
-        assert_eq!(
-            read(&neg),
-            read(b"\x83\xa6button\x02\xa1c\xfd\xa1r\xd1\xff\x38")
         );
     }
 

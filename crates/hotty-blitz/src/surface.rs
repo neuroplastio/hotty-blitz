@@ -346,9 +346,18 @@ pub(crate) struct Surface {
     /// The window its placement shows, in cells (SPEC §5.2): a drag's
     /// target is empty outside it (§9.1). None while it is not placed.
     pub window: Option<crate::Window>,
-    /// A drag under way (SPEC §9.1).
+    /// A drag under way (SPEC §9.1), the pointer's whose slot is in use.
     drag: Option<Drag>,
     other_press: Option<OtherPress>,
+    /// The pointer whose input the surface takes now (`use_slot`), its
+    /// finger's number in a 0.10 session, and the other pointers' parts.
+    slot: u64,
+    finger: Option<u32>,
+    parked: Vec<(u64, Slot)>,
+    /// The program's session is hotty 0.10's, not 0.9's (SPEC §15): what
+    /// its events carry, and the words of `data-on` it reads. The host
+    /// keeps it as the session's (`Host::set_session`).
+    pub v010: bool,
     /// A touch's tap is being passed as a press and a release
     /// (Host::touch): its press starts no drag (SPEC §9.1).
     pub tapping: bool,
@@ -598,7 +607,24 @@ struct Drag {
     keys: Mods,
     steps: Steps,
     in_target: Steps,
+    /// The finger dragging, in a 0.10 session (SPEC §9.1): none for a
+    /// mouse's or a pen's.
+    finger: Option<u32>,
 }
+
+/// One pointer's part of the surface's input: the mouse's, or a finger's,
+/// so that each finger drags on its own (SPEC §9.1). The document has one
+/// pointer, which each of them moves in turn (`Surface::use_slot`).
+struct Slot {
+    drag: Option<Drag>,
+    buttons: MouseEventButtons,
+    press: bool,
+    pointer_at: Option<(f32, f32)>,
+    finger: Option<u32>,
+}
+
+/// The slot of the mouse and the pen: a finger's is its number.
+pub(crate) const MOUSE_SLOT: u64 = u64::MAX;
 
 enum OtherAction {
     Context {
@@ -676,6 +702,7 @@ fn drag_event(
     keys: Mods,
     steps: Steps,
     in_target: Steps,
+    finger: Option<u32>,
 ) -> Event {
     Event {
         kind,
@@ -689,6 +716,8 @@ fn drag_event(
             tx: in_target.x,
             ty: in_target.y,
             button: None,
+            finger,
+            cut: false,
         }),
     }
 }
@@ -992,6 +1021,10 @@ impl Surface {
             window: None,
             drag: None,
             other_press: None,
+            slot: MOUSE_SLOT,
+            finger: None,
+            parked: Vec::new(),
+            v010: true,
             tapping: false,
             pointer_at: None,
             focus_value: None,
@@ -2894,7 +2927,7 @@ impl Surface {
     /// document outside a text field (SPEC §11): `None` when there is none,
     /// or a focused text field holds the selection; else its text when the
     /// document selection's keymap binds the key to `copy`, and `Some(None)` when it does not.
-    pub fn copy_key(&self, names: &[String], legacy: bool) -> Option<Option<String>> {
+    pub fn copy_key(&self, names: &[String]) -> Option<Option<String>> {
         if self
             .focused()
             .is_some_and(|id| self.doc.text_input_selection(id).is_some())
@@ -2902,7 +2935,7 @@ impl Surface {
             return None;
         }
         let text = self.selected_text()?;
-        let keymap = self.keymap(None, keys::Reader::Selection, legacy);
+        let keymap = self.keymap(None, keys::Reader::Selection);
         let copies = keymap.press(names).and_then(|n| keymap.lookup(n)) == Some("copy");
         Some(copies.then_some(text))
     }
@@ -3378,21 +3411,13 @@ impl Surface {
         let area = (!target.is_empty() || link.is_some())
             .then(|| scroll::area(&self.doc, node, self.cell, self.slack()))
             .flatten();
-        let detail = match (kind, cell) {
-            ("press", Some((c, r))) => Detail::Secondary {
-                area,
-                c,
-                r,
-                mods: mods.bits(),
-            },
-            _ => Detail::PointerButton {
-                area,
-                cell,
-                mods: mods.bits(),
-                button,
-                link,
-                value,
-            },
+        let detail = Detail::PointerButton {
+            area,
+            cell,
+            mods: mods.bits(),
+            button,
+            link,
+            value,
         };
         Event {
             kind,
@@ -3401,17 +3426,10 @@ impl Surface {
         }
     }
 
-    pub fn context_at(&mut self, at: &ButtonPoint, legacy: bool) -> Option<Event> {
+    pub fn context_at(&mut self, at: &ButtonPoint) -> Option<Event> {
         self.resolve();
-        let word = if legacy { "secondary" } else { "contextmenu" };
-        let node = self.listener(self.pointer_node(at)?, |id| self.listens(id, word))?;
-        Some(self.button_event(
-            node,
-            if legacy { "press" } else { "contextmenu" },
-            Some(at.cell),
-            at.mods,
-            legacy.then_some(2),
-        ))
+        let node = self.listener(self.pointer_node(at)?, |id| self.listens(id, "contextmenu"))?;
+        Some(self.button_event(node, "contextmenu", Some(at.cell), at.mods, None))
     }
 
     pub fn menu_key(&mut self, shift_f10: bool) -> Option<Event> {
@@ -3425,7 +3443,7 @@ impl Surface {
         } else {
             "context_menu"
         };
-        let keymap = self.keymap(Some(focus), self.control_kind(focus).reader(), false);
+        let keymap = self.keymap(Some(focus), self.control_kind(focus).reader());
         if keymap.program(key) || keymap.prefix(key) {
             return None;
         }
@@ -3437,7 +3455,6 @@ impl Surface {
         &mut self,
         button: u32,
         at: &ButtonPoint,
-        legacy: bool,
         context_gesture: bool,
         context_on_release: bool,
         middle_paste: bool,
@@ -3446,14 +3463,7 @@ impl Surface {
         let from = self.pointer_node(at)?;
         let mut events = Vec::new();
         let mut paste = false;
-        let (node, action) = if legacy {
-            if button != 2 {
-                return None;
-            }
-            let node = self.listener(from, |id| self.listens(id, "secondary"))?;
-            events.push(self.button_event(node, "press", Some(at.cell), at.mods, Some(2)));
-            (node, OtherAction::Context { on_release: false })
-        } else if button == 1
+        let (node, action) = if button == 1
             && middle_paste
             && let Some(field) = self.text_field_at(at.x, at.y)
             && self.can_focus(field, true, false)
@@ -3498,6 +3508,7 @@ impl Surface {
                             cell: at.cell,
                             keys: at.mods,
                             in_target: Steps::default(),
+                            finger: None,
                         }
                     });
                 (
@@ -3541,7 +3552,7 @@ impl Surface {
                     let steps = self.drag_steps(&drag, at.x, at.y);
                     let in_target = self.target_steps(&target, at.x, at.y);
                     events.push(drag_event(
-                        "dragend", target, at.cell, at.mods, steps, in_target,
+                        "dragend", target, at.cell, at.mods, steps, in_target, None,
                     ));
                 } else if self
                     .pointer_node(at)
@@ -3580,6 +3591,7 @@ impl Surface {
                 drag.keys,
                 drag.steps,
                 Steps::default(),
+                None,
             );
             if let Some(Detail::Drag { button, .. }) = &mut start.detail {
                 *button = Some(press.button);
@@ -3603,6 +3615,7 @@ impl Surface {
                     at.mods,
                     steps,
                     in_target,
+                    None,
                 ));
             }
             (
@@ -3804,6 +3817,7 @@ impl Surface {
                             mods,
                             steps,
                             none,
+                            self.finger,
                         ));
                         self.drag = Some(Drag {
                             start: start.clone(),
@@ -3813,6 +3827,7 @@ impl Surface {
                             keys: mods,
                             steps,
                             in_target: none,
+                            finger: self.finger,
                         });
                     }
                     // `user-select: none` (SPEC §11): Blitz anchored a
@@ -3835,7 +3850,8 @@ impl Surface {
                         || in_target != d.in_target
                     {
                         let t = target.clone();
-                        lead.push(drag_event("drag", t, cell, mods, steps, in_target));
+                        let finger = d.finger;
+                        lead.push(drag_event("drag", t, cell, mods, steps, in_target, finger));
                     }
                     (d.target, d.cell, d.keys) = (target, cell, mods);
                     (d.steps, d.in_target) = (steps, in_target);
@@ -3852,7 +3868,10 @@ impl Surface {
                     if self.drag_target_at(cell, false) != d.start {
                         events.retain(|e| e.kind != "click");
                     }
-                    lead.push(drag_event("dragend", target, cell, mods, steps, in_target));
+                    let finger = d.finger;
+                    lead.push(drag_event(
+                        "dragend", target, cell, mods, steps, in_target, finger,
+                    ));
                 }
             }
             PointerKind::Leave => {}
@@ -3862,7 +3881,8 @@ impl Surface {
 
     /// Ends a drag under way without a release (SPEC §9.1: the placement
     /// went away, a new document, or the host lost the pointer): `dragend`,
-    /// with no target, at the last cell the program heard of.
+    /// with no target, at the last cell the program heard of, and in a 0.10
+    /// session `cut`.
     pub fn cancel_drag(&mut self, keys: Mods) -> Option<Event> {
         self.other_press = None;
         let d = self.drag.take()?;
@@ -3872,14 +3892,65 @@ impl Surface {
             keys
         };
         let none = Steps::default();
-        Some(drag_event(
-            "dragend",
-            String::new(),
-            d.cell,
-            keys,
-            d.steps,
-            none,
-        ))
+        let mut e = drag_event("dragend", String::new(), d.cell, keys, d.steps, none, d.finger);
+        if let Some(Detail::Drag { cut, .. }) = &mut e.detail {
+            *cut = self.v010;
+        }
+        Some(e)
+    }
+
+    /// Ends every pointer's drag under way, each finger's too (SPEC §9.1:
+    /// the placement went away, or a new document): their `dragend`s.
+    /// The pointers are let go without a click.
+    pub fn cancel_drags(&mut self) -> Vec<Event> {
+        let mut out: Vec<Event> = self.cancel_drag(Mods::default()).into_iter().collect();
+        self.buttons = MouseEventButtons::None;
+        self.press = false;
+        let current = (self.slot, self.finger);
+        let keys: Vec<(u64, Option<u32>)> = self.parked.iter().map(|(k, p)| (*k, p.finger)).collect();
+        for (key, finger) in keys {
+            self.use_slot(key, finger);
+            out.extend(self.cancel_drag(Mods::default()));
+            self.buttons = MouseEventButtons::None;
+            self.press = false;
+        }
+        self.use_slot(current.0, current.1);
+        out
+    }
+
+    /// The pointer whose input the surface takes from now (SPEC §9.1: a
+    /// drag per finger): [`MOUSE_SLOT`] for the mouse and the pen, a
+    /// finger's number for it, and its `finger` in a 0.10 session. Each
+    /// keeps its own drag and button; the document's pointer is wherever
+    /// the last one moved it.
+    pub fn use_slot(&mut self, key: u64, finger: Option<u32>) {
+        if key == self.slot {
+            self.finger = finger;
+            return;
+        }
+        let now = Slot {
+            drag: self.drag.take(),
+            buttons: std::mem::replace(&mut self.buttons, MouseEventButtons::None),
+            press: std::mem::take(&mut self.press),
+            pointer_at: self.pointer_at.take(),
+            finger: self.finger,
+        };
+        self.parked.push((self.slot, now));
+        self.slot = key;
+        self.finger = finger;
+        if let Some(i) = self.parked.iter().position(|(k, _)| *k == key) {
+            let (_, p) = self.parked.swap_remove(i);
+            self.drag = p.drag;
+            self.buttons = p.buttons;
+            self.press = p.press;
+            self.pointer_at = p.pointer_at;
+        }
+    }
+
+    /// A finger lifted or was lost: its part goes. Its drag, if any, ended
+    /// already.
+    pub fn drop_slot(&mut self, key: u64) {
+        self.parked.retain(|(k, _)| *k != key);
     }
 
     /// The counts of the `data-steps` of the element with id `id`, (0, 0)
@@ -3949,6 +4020,64 @@ impl Surface {
         (pans != (true, true)).then_some(pans)
     }
 
+    /// The element that takes `word` (`gesture`, §9.8; `wheel`, §9.9) at
+    /// CSS pixel (`x`, `y`) of the surface, in its cell `cell`: the nearest
+    /// with `word` in its `data-on`, from the one there outward, by its id.
+    /// None where there is none or it has no id, outside the placement's
+    /// window, and on a detached surface.
+    pub fn listener_at(&mut self, x: f32, y: f32, cell: (i32, i32), word: &str) -> Option<String> {
+        if self.detached || !self.in_window(cell) {
+            return None;
+        }
+        self.resolve_for_input();
+        let (px, py) = self.page(x, y);
+        let hit = self.doc.hit(px, py)?.node_id;
+        let node = self.listener(hit, |id| self.listens(id, word))?;
+        self.id_of(node).filter(|id| !id.is_empty())
+    }
+
+    /// Whether what is at CSS pixel (`x`, `y`) is the element with id `id`,
+    /// or inside it.
+    pub fn within(&mut self, id: &str, x: f32, y: f32, cell: (i32, i32)) -> bool {
+        if self.detached || !self.in_window(cell) {
+            return false;
+        }
+        self.resolve_for_input();
+        let (px, py) = self.page(x, y);
+        let Some(el) = self.doc.get_element_by_id(id) else {
+            return false;
+        };
+        let hit = self.doc.hit(px, py).map(|h| h.node_id);
+        hit.and_then(|h| self.listener(h, |n| n == el)).is_some()
+    }
+
+    /// The step of CSS pixel (`x`, `y`) of the surface in the element with
+    /// id `id`, by its `data-steps` (SPEC §9.1): none without them.
+    pub fn steps_in(&self, id: &str, x: f32, y: f32) -> (Option<u64>, Option<u64>) {
+        let s = self
+            .steps_at(id, self.counts_of(id), x, y)
+            .unwrap_or_default();
+        (s.x, s.y)
+    }
+
+    /// The size of the element with id `id`, in CSS pixels: a page of the
+    /// wheel over it (SPEC §9.9). The viewport's without it.
+    pub fn page_of(&self, id: Option<&str>) -> (f64, f64) {
+        let doc: &BaseDocument = &self.doc;
+        id.and_then(|id| doc.get_client_bounding_rect(doc.get_element_by_id(id)?))
+            .map(|r| (r.width, r.height))
+            .unwrap_or_else(|| {
+                let (w, h, scale, ..) = self.viewport;
+                let scale = f64::from(scale.max(f32::EPSILON));
+                (f64::from(w) / scale, f64::from(h) / scale)
+            })
+    }
+
+    /// Whether the pointer whose slot is in use drags.
+    pub fn drags(&self) -> bool {
+        self.drag.is_some()
+    }
+
     /// A touch's drag ends before the finger lifts (SPEC §9.1: a second
     /// finger): `dragend`, with no target, at the last cell the program
     /// heard of, and the press it was is let go without a click.
@@ -3963,7 +4092,13 @@ impl Surface {
     /// its release the pointer is the gesture's, and nothing is hovered
     /// for the program (SPEC §9.4).
     pub fn held(&self) -> bool {
-        self.other_press.is_some() || self.drag.is_some() || !self.buttons.is_empty()
+        self.other_press.is_some()
+            || self.drag.is_some()
+            || !self.buttons.is_empty()
+            || self
+                .parked
+                .iter()
+                .any(|(_, p)| p.drag.is_some() || !p.buttons.is_empty())
     }
 
     /// Whether `cell` of the surface is in its placement's window.
@@ -4253,7 +4388,7 @@ impl Surface {
     /// reaches the program (§10.5); else the element, the scroll actions
     /// and the program take it in the order §10.2 gives. Whether the
     /// surface used it, and the events it sent.
-    pub fn key(&mut self, key: &Key, offer: Offer, legacy: bool) -> (bool, Vec<Event>) {
+    pub fn key(&mut self, key: &Key, offer: Offer) -> (bool, Vec<Event>) {
         if !self.keyboard {
             return (false, Vec::new());
         }
@@ -4265,7 +4400,7 @@ impl Surface {
             return (false, events);
         }
         let watched = self.watch(None);
-        let (used, next) = self.plain_key(key, offer, legacy);
+        let (used, next) = self.plain_key(key, offer);
         events.extend(next);
         self.carets(watched, &mut events);
         (used, events)
@@ -4275,7 +4410,7 @@ impl Surface {
     /// comes after the keys it gives to the program, which start a prefix
     /// when it is `prefix` and `offer` is the key as the program reads it
     /// (§10.5).
-    fn plain_key(&mut self, key: &Key, offer: Offer, legacy: bool) -> (bool, Vec<Event>) {
+    fn plain_key(&mut self, key: &Key, offer: Offer) -> (bool, Vec<Event>) {
         // A press given to the program as pressed stays the program's when
         // it comes again as bytes, whatever its one name is bound to now,
         // and a `prefix` binding starts its prefix then (SPEC §10.4).
@@ -4294,7 +4429,7 @@ impl Surface {
             .map(|id| self.control_kind(id))
             .unwrap_or(Control::None);
         let plain = !key.mods.ctrl && !key.mods.alt && !key.mods.super_;
-        let keymap = self.keymap(focused, kind.reader(), legacy);
+        let keymap = self.keymap(focused, kind.reader());
         let names = key.names();
         let gives = match keymap.press(&names) {
             Some(name) if keymap.prefix(name) => Gives::Prefix,
@@ -4400,7 +4535,7 @@ impl Surface {
         self.scroll_key(key, focused)
     }
 
-    fn keymap(&self, focused: Option<NodeId>, reader: keys::Reader, legacy: bool) -> keys::Keymap {
+    fn keymap(&self, focused: Option<NodeId>, reader: keys::Reader) -> keys::Keymap {
         let body = || {
             let html = self.doc.root_element();
             html.children.iter().copied().find(|&id| {
@@ -4411,11 +4546,7 @@ impl Surface {
             })
         };
         let node = focused.or_else(body).and_then(|id| self.doc.get_node(id));
-        let inner_attr = blitz_dom::LocalName::from(if legacy {
-            "data-keys"
-        } else {
-            "data-keys-inner"
-        });
+        let inner_attr = blitz_dom::LocalName::from("data-keys-inner");
         let own = node
             .and_then(|n| n.attr(blitz_dom::LocalName::from("data-keys")))
             .unwrap_or("");

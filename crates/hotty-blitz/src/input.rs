@@ -311,7 +311,236 @@ pub struct Event {
 impl Event {
     pub fn encode(&self, surface: &str) -> Vec<u8> {
         // `t` names an element, and is absent where none is meant (SPEC §9).
-        let e = body::event(self.kind, Some(surface), &self.target, self.detail.as_ref());
+        let mut e = body::event(self.kind, Some(surface), &self.target, self.detail.as_ref());
+        // The kind of pointer the input under way is of (SPEC §9), which
+        // the hotty crate writes on the kinds that carry it.
+        if e.pointer.is_empty()
+            && let Some(kind) = VIA.get()
+        {
+            e.pointer = kind.to_string();
+        }
         hotty::host::encode_event(&e).into_bytes()
+    }
+}
+
+thread_local! {
+    /// The kind of pointer of the input the host is handling (SPEC §9:
+    /// `pointer`), in a 0.10 session: none from the keyboard, and outside
+    /// an input.
+    static VIA: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// The input under way is of the kind of pointer `kind` until it is
+/// dropped ([`Event::encode`]).
+pub(crate) struct Via(Option<&'static str>);
+
+pub(crate) fn via(kind: Option<&'static str>) -> Via {
+    Via(VIA.replace(kind))
+}
+
+impl Drop for Via {
+    fn drop(&mut self) {
+        VIA.set(self.0);
+    }
+}
+
+/// What made a pointer's input (SPEC §9: the kind of pointer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Device {
+    /// A mouse, a trackpoint: `"mouse"`.
+    #[default]
+    Mouse,
+    /// A pen or a stylus: `"pen"`.
+    Pen,
+    /// A finger on a touchscreen: `"touch"`.
+    Touch,
+    /// A touchpad's pointer, its buttons, its scroll and its pinch:
+    /// `"mouse"`, as the DOM has it.
+    Touchpad,
+}
+
+impl Device {
+    /// The kind of pointer a program hears (SPEC §9).
+    pub fn kind(self) -> &'static str {
+        match self {
+            Device::Mouse | Device::Touchpad => hotty::POINTER_MOUSE,
+            Device::Pen => hotty::POINTER_PEN,
+            Device::Touch => hotty::POINTER_TOUCH,
+        }
+    }
+}
+
+/// A pointer's phase, as the platform reports it ([`crate::Host::input`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    /// A button pressed, or a finger touched.
+    Down,
+    /// It moved.
+    #[default]
+    Move,
+    /// The button released, or the finger lifted.
+    Up,
+    /// The platform cancelled the finger, or the host lost the pointer.
+    Cancel,
+    /// The mouse or the pen left the surface (onto the cells, another
+    /// surface, a part it lets through, or out of the window).
+    Leave,
+    /// The terminal took a finger for a long press.
+    Hold,
+}
+
+/// One pointer input ([`crate::Host::input`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PointerInput {
+    pub device: Device,
+    /// A finger's id, which the platform gives it from its touch to its
+    /// lift (GDK's event sequence, AppKit's touch identity); 0 for the
+    /// mouse and the pen.
+    pub id: u64,
+    pub phase: Phase,
+    /// Device pixels from the top left of the surface (of the one a touch
+    /// began on, or the screen's cells for one that began there), even
+    /// outside it.
+    pub x: f32,
+    pub y: f32,
+    /// The button pressed or released, as the DOM numbers it: 0 the
+    /// primary, 1 the middle, 2 the secondary, 3 back, 4 forward, 6 on.
+    pub button: u32,
+    pub mods: Mods,
+    /// The platform's count of a press and its release in a run of
+    /// clicks; 0 when it does not know.
+    pub count: u32,
+    /// A secondary press is the platform's context gesture rather than a
+    /// button: a pen's barrel, or Control with the primary on macOS.
+    pub context: bool,
+    /// A touch on the cells: the program has the terminal report the
+    /// mouse's buttons, and the terminal shows the screen, not its
+    /// scrollback (SPEC §9.6). Read at the touch.
+    pub reports: bool,
+    pub at_screen: bool,
+}
+
+/// What became of a pointer input ([`crate::Host::input`]).
+#[derive(Debug, Default)]
+pub struct InputOutcome {
+    /// Whose a finger is, so far; [`Touch::Terminal`] for the mouse and
+    /// the pen.
+    pub touch: Touch,
+    /// The mouse or the pen: a surface took the button, or swallowed it.
+    pub taken: bool,
+    /// The reports the terminal makes of its mouse for a finger in the
+    /// cells (SPEC §9.6), in order.
+    pub mouse: Vec<MouseReport>,
+    pub effects: Vec<Effect>,
+}
+
+/// What a scroll's deltas count ([`ScrollInput`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollUnit {
+    /// CSS pixels.
+    #[default]
+    Pixels,
+    /// Lines: a cell's height down and its width across (SPEC §9.9).
+    Lines,
+    /// Pages: the height or the width of what the wheel is over.
+    Pages,
+}
+
+/// A scroll's phase, where the platform has one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollPhase {
+    /// None: a wheel's notch. Scrolls within 150 ms of each other are one
+    /// gesture.
+    #[default]
+    None,
+    /// The fingers touched the touchpad: a gesture begins.
+    Begin,
+    Update,
+    /// The fingers lifted: the gesture ends, with their velocity.
+    End,
+    /// What the platform sends after a fling (AppKit's momentum phase): a
+    /// scroll like an update.
+    Momentum,
+}
+
+/// A wheel's turn, a touchpad's scroll, or a finger's pan the terminal
+/// scrolls with ([`crate::Host::scroll`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollInput {
+    /// The mouse for a wheel, the touchpad for its scroll, a touch for a
+    /// finger's pan.
+    pub device: Device,
+    /// Where the pointer or the finger is, in device pixels of the surface.
+    pub x: f32,
+    pub y: f32,
+    /// Positive towards the content's end: right and down.
+    pub dx: f64,
+    pub dy: f64,
+    pub unit: ScrollUnit,
+    /// The device scrolls by pixels (a touchpad, a free-spinning wheel),
+    /// not by a wheel's notches.
+    pub precise: bool,
+    pub phase: ScrollPhase,
+    /// At [`ScrollPhase::End`], the fingers' velocity as they lifted, in
+    /// CSS pixels a second; zero otherwise.
+    pub velocity: (f32, f32),
+    pub mods: Mods,
+}
+
+/// A touchpad's pinch's phase ([`PinchInput`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PinchPhase {
+    #[default]
+    Begin,
+    Update,
+    End,
+    Cancel,
+}
+
+/// A touchpad's pinch or rotation ([`crate::Host::pinch`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PinchInput {
+    pub phase: PinchPhase,
+    /// The pointer, in device pixels of the surface.
+    pub x: f32,
+    pub y: f32,
+    /// Since the begin: the fingers' spread over their spread then (1 at
+    /// the begin), and their turn in degrees, clockwise, counted on past a
+    /// whole turn.
+    pub scale: f64,
+    pub angle: f64,
+    /// How far the fingers' centre moved since the last call, in device
+    /// pixels, where the platform says (GTK); zero where it does not
+    /// (AppKit).
+    pub dx: f32,
+    pub dy: f32,
+    pub mods: Mods,
+}
+
+/// The pointers of the device the host draws on (SPEC §8, HOST.md §4.2),
+/// which the media features `pointer`, `any-pointer`, `hover` and
+/// `any-hover` follow ([`crate::Host::set_pointers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pointers {
+    /// The primary pointer: a mouse or a touchpad where the device has
+    /// one (fine, and hovers), a touchscreen where it has nothing else
+    /// (coarse, no hover). None: no pointer at all.
+    pub primary: Option<Device>,
+    /// Whether the device has a mouse, a touchpad or a trackpoint; a pen;
+    /// a touchscreen.
+    pub mouse: bool,
+    pub pen: bool,
+    pub touch: bool,
+}
+
+impl Default for Pointers {
+    /// A mouse's, as when the host cannot tell (SPEC §8).
+    fn default() -> Pointers {
+        Pointers {
+            primary: Some(Device::Mouse),
+            mouse: true,
+            pen: false,
+            touch: false,
+        }
     }
 }
