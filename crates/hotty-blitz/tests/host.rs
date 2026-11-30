@@ -4935,3 +4935,32 @@ fn an_editing_host_renders_its_descendants_and_replaces_only_editable_text() {
     );
     assert_eq!(h.frame("x").unwrap().rgba, h.frame("ref").unwrap().rgba);
 }
+
+/// As in a browser, a button pressed with the pointer takes focus without a
+/// ring, and one focused from the keyboard or by the program shows it.
+#[test]
+fn a_clicked_button_shows_no_focus_ring() {
+    let mut h = host();
+    h.handle(&cmd(
+        &[("a", "doc"), ("s", "x")],
+        r#"<style>body{margin:0} button{display:block;width:100px;height:40px;border:0;background:#fff;outline:none} button:focus-visible{background:#f00}</style><button id="b">b</button><button id="c">c</button>"#,
+    ));
+    h.handle(&cmd(
+        &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "4")],
+        "",
+    ));
+    render(&mut h);
+    let red = |h: &Host, y: usize| {
+        let f = h.frame("x").unwrap();
+        let p = &f.rgba[(y * f.width as usize + 50) * 4..][..4];
+        p[0] > 200 && p[1] < 50
+    };
+    for kind in [PointerKind::Move, PointerKind::Down, PointerKind::Up] {
+        h.pointer("x", kind, 50.0, 20.0, Mods::default());
+    }
+    render(&mut h);
+    assert!(!red(&h, 20), "a click shows the ring");
+    h.handle(&cmd(&[("a", "focus"), ("s", "x"), ("t", "c")], ""));
+    render(&mut h);
+    assert!(red(&h, 60), "the program's focus shows no ring");
+}

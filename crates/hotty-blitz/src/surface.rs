@@ -3193,6 +3193,13 @@ impl Surface {
 
     /// Focuses `want`, or nothing (also when a delta has removed it).
     fn move_focus(&mut self, want: Option<NodeId>) {
+        self.move_focus_by(want, false);
+    }
+
+    /// [`move_focus`](Self::move_focus), from a pointer's press when
+    /// `pointer`: as in a browser, `:focus-visible` then matches a text
+    /// field and not a button.
+    fn move_focus_by(&mut self, want: Option<NodeId>, pointer: bool) {
         let want = want.filter(|&id| self.doc.get_node(id).is_some());
         if self.focused() == want {
             return;
@@ -3201,6 +3208,9 @@ impl Surface {
         // stop below the root, which needs no repaint for focus.
         let before = self.doc.get_focussed_node_id();
         match want {
+            Some(id) if pointer => {
+                self.doc.set_focus_by_pointer(id);
+            }
             Some(id) => {
                 self.doc.set_focus_to(id);
             }
@@ -4391,7 +4401,7 @@ impl Surface {
             return Vec::new();
         }
         if let Some(want) = want {
-            self.move_focus(want);
+            self.move_focus_by(want, true);
             self.keyboard_follows_focus(&mut events);
         }
         let selecting = kind == PointerKind::Move
