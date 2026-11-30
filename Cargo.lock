@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "hotty-blitz"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
