@@ -3015,10 +3015,11 @@ fn changes(h: &mut Host) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn caps_follow_a_font_change_and_not_a_zoom() {
-    // SPEC §4.2: a new font changes a cell's size in CSS pixels, and the
-    // program hears the new `cellcss`; a zoom changes the scale with the
-    // cells, and nothing.
+fn caps_follow_a_cell_in_css_pixels_and_not_a_zoom_that_keeps_it() {
+    // SPEC §4: a new font changes a cell's size in CSS pixels, and the
+    // program hears the new `cellcss`; a zoom or another display changes
+    // the scale with the cells, and nothing, unless rounding the cell to
+    // whole device pixels moves its size in CSS pixels.
     let mut h = host();
     let mut c = h.config().clone();
     c.font_size = Some(16.0);
@@ -3032,21 +3033,24 @@ fn caps_follow_a_font_change_and_not_a_zoom() {
     c.metrics = cells(12, 24, 1.2);
     h.set_config(c);
     assert!(changes(&mut h).is_empty(), "a zoom");
-    // Rounding: 11x23 at 1.1 is not quite 10x20, and still a zoom.
+    // Another display, rounded: 11x23 at 1.1 is 10x20.909, and the
+    // program hears it, with the scale along.
     let mut c = h.config().clone();
     c.metrics = cells(11, 23, 1.1);
     h.set_config(c);
-    assert!(changes(&mut h).is_empty(), "a zoom, rounded");
+    assert_eq!(
+        changes(&mut h),
+        vec![serde_json::json!({"cellcss": {"w": 10.0, "h": 20.909}, "scale": 1.1})]
+    );
 
-    // A bigger font: 13x26 CSS px a cell. The zoom before is still not
-    // sent, so the scale is not along.
+    // A bigger font: 13x26 CSS px a cell, back at scale 1.
     let mut c = h.config().clone();
     c.metrics = cells(13, 26, 1.0);
     c.font_size = Some(18.0);
     h.set_config(c);
     assert_eq!(
         changes(&mut h),
-        vec![serde_json::json!({"cellcss": {"w": 13.0, "h": 26.0}})]
+        vec![serde_json::json!({"cellcss": {"w": 13.0, "h": 26.0}, "scale": 1.0})]
     );
     assert!(changes(&mut h).is_empty(), "heard once");
 }

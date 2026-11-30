@@ -72,9 +72,10 @@ typedef void (*hotty_frame_fn)(void *ctx, const char *surface, uint32_t w, uint3
 hotty_host *hotty_host_new(const hotty_config *cfg);
 void hotty_host_free(hotty_host *h);
 /* New cell size, theme or font. A new font changes a cell in CSS pixels
- * (SPEC 5.3), and a program that asked for the capabilities hears it, as it
- * hears a new theme, as a caps event (SPEC 4, 9) through the next
- * hotty_host_events; a zoom (the cell and scale together) tells it nothing. */
+ * (SPEC 5.3), as can a zoom or another display by rounding the cell's device
+ * pixels, and a program that asked for the capabilities hears it, as it hears
+ * a new theme, as a caps event (SPEC 4, 9) through the next
+ * hotty_host_events. A zoom that keeps the cell's CSS size tells it nothing. */
 void hotty_host_configure(hotty_host *h, const hotty_config *cfg);
 /* A drag target at the centre of a cell of this surface (SPEC 9.7), from
  * its own document even beneath other surfaces or the cells. No input state

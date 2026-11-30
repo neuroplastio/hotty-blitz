@@ -441,9 +441,9 @@ fn caps_list_backdrop_however_they_are_chunked() {
     );
 }
 
-/// A new font tells `caps` with the new `cellcss`; a zoom, which changes
-/// the cell in device pixels and `scale` together, and a program that did
-/// not ask, hear nothing (SPEC §4, §5.3).
+/// A new font tells `caps` with the new `cellcss`; a zoom that keeps the
+/// cell's size in CSS pixels, changing it in device pixels and `scale`
+/// together, and a program that did not ask, hear nothing (SPEC §4, §5.3).
 #[test]
 fn a_new_font_tells_caps_and_a_zoom_does_not() {
     let config = |cell_w, cell_h, scale, font_size| Config {
@@ -463,20 +463,20 @@ fn a_new_font_tells_caps_and_a_zoom_does_not() {
     let caps = body(&r[0].payload);
     assert_eq!(caps["cellcss"], serde_json::json!({"w": 12.0, "h": 24.0}));
     assert_eq!(caps["scale"], serde_json::json!(1.0));
-    // A zoom to 1.6: the cell in device pixels and `scale` move together.
+    // A zoom to 1.5: the cell in device pixels and `scale` move together.
     h.render_dirty(&mut |_, _, _| {});
-    h.set_config(config(19, 38, 1.6, 19.0));
+    h.set_config(config(18, 36, 1.5, 19.0));
     assert!(!h.has_dirty());
     assert!(h.take_events().is_empty());
     // A font of another size, at that zoom: `cellcss` and, with it, `scale`.
-    h.set_config(config(24, 50, 1.6, 24.0));
+    h.set_config(config(24, 50, 1.5, 24.0));
     assert!(h.has_dirty());
     let r = replies(&h.take_events());
     assert_eq!(r.len(), 1);
     assert_eq!((r[0].get("e"), r[0].get("s")), (Some("caps"), None));
     assert_eq!(
         body(&r[0].payload),
-        serde_json::json!({"cellcss": {"w": 15.0, "h": 31.25}, "scale": 1.6})
+        serde_json::json!({"cellcss": {"w": 16.0, "h": 33.333}, "scale": 1.5})
     );
     // A theme: `scheme` alone.
     let mut light = h.config().clone();

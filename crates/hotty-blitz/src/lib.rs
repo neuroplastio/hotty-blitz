@@ -809,7 +809,7 @@ impl Host {
             self.menu.alt = None;
             self.menu.seq = None;
         }
-        self.caps_changed(false)
+        self.caps_changed()
     }
 
     /// The capabilities that can change as they are now (SPEC §4).
@@ -840,18 +840,18 @@ impl Host {
 
     /// The `caps` event a program that asked for the capabilities is owed
     /// (SPEC §4, §9): the fields that differ from what it last heard, a
-    /// field that became absent as its type's empty value. `cell` is true
-    /// when the terminal's font changed, which alone changes `cellcss`: a
-    /// zoom moves a cell's device pixels and `scale` with it, and `scale`
-    /// is only sent along with a change of another field. None when
-    /// nothing is owed.
-    fn caps_changed(&mut self, cell: bool) -> Vec<Effect> {
+    /// field that became absent as its type's empty value. `cellcss` is
+    /// owed whenever a cell's size in CSS pixels differs: a new font, or a
+    /// zoom or another display whose device pixels round the cell to
+    /// another size (SPEC §4). `scale` is only sent along with a change of
+    /// another field. None when nothing is owed.
+    fn caps_changed(&mut self) -> Vec<Effect> {
         let Some(old) = self.heard.clone() else {
             return Vec::new();
         };
         let now = self.snapshot();
         let mut c = hotty::Caps {
-            cell_css: (cell && old.cellcss != now.cellcss).then_some(now.cellcss),
+            cell_css: (old.cellcss != now.cellcss).then_some(now.cellcss),
             scheme: (old.scheme != now.scheme).then(|| now.scheme.to_string()),
             modifier: (old.modifier != now.modifier).then(|| now.modifier.to_string()),
             features: (old.features != now.features).then(|| strings(&now.features)),
@@ -1072,18 +1072,18 @@ impl Host {
 
     /// New cell size, theme or font: every surface restyles and re-renders at
     /// the new pixel size, with no help from the program (PoC-2's promise).
-    /// A zoom (SPEC §5.3) changes `scale` with the cells, so a cell keeps its
-    /// size in CSS pixels and the layout stays: only `--hotty-px` (§8)
-    /// changes, and the program hears nothing. A new font changes the cell
-    /// in CSS pixels: each placed surface is laid out again, and a program
-    /// that asked for the capabilities hears `caps` with the new `cellcss`
-    /// (SPEC §4, §9), as does one whose terminal's theme changed. The event
-    /// goes out with [`Host::take_events`].
+    /// A zoom or another display (SPEC §5.3) changes `scale` with the cells,
+    /// so a cell keeps its size in CSS pixels, but for the rounding of its
+    /// device pixels: only `--hotty-px` (§8) changes, and the program hears
+    /// nothing unless that rounding moved the cell. A new font changes the
+    /// cell in CSS pixels. Either way each placed surface is laid out again,
+    /// and a program that asked for the capabilities hears `caps` with the
+    /// new `cellcss` (SPEC §4, §9), as does one whose terminal's theme
+    /// changed. The event goes out with [`Host::take_events`].
     pub fn set_config(&mut self, config: Config) {
         if config == self.config {
             return;
         }
-        let font = font_changed(&self.config, &config);
         let css = style::host_css(&config);
         let own = self.menu.shown.as_mut().map(|(_, s)| s);
         for s in self.surfaces.values_mut().chain(own) {
@@ -1092,7 +1092,7 @@ impl Host {
         }
         self.css = css;
         self.config = config;
-        let owed = self.caps_changed(font);
+        let owed = self.caps_changed();
         self.owed.extend(owed);
     }
 
@@ -1377,7 +1377,7 @@ impl Host {
     /// something arrives.
     pub fn set_network(&mut self, policy: &str) {
         self.store.set_host_policy(policy::Policy::parse(policy));
-        let owed = self.caps_changed(false);
+        let owed = self.caps_changed();
         self.owed.extend(owed);
     }
 
@@ -3529,7 +3529,7 @@ impl Host {
     /// change as `caps`, with [`Host::take_events`].
     pub fn set_passthrough(&mut self, on: bool) {
         self.passthrough = on;
-        let owed = self.caps_changed(false);
+        let owed = self.caps_changed();
         self.owed.extend(owed);
     }
 
@@ -3539,7 +3539,7 @@ impl Host {
     /// change as `caps`, with [`Host::take_events`].
     pub fn set_counts(&mut self, on: bool) {
         self.counts = on;
-        let owed = self.caps_changed(false);
+        let owed = self.caps_changed();
         self.owed.extend(owed);
     }
 
@@ -3550,7 +3550,7 @@ impl Host {
     /// Without it, `b` is a key the host does not know (SPEC §15).
     pub fn set_backdrops(&mut self, on: bool) {
         self.backdrops = on;
-        let owed = self.caps_changed(false);
+        let owed = self.caps_changed();
         self.owed.extend(owed);
     }
 
@@ -3947,21 +3947,6 @@ fn cellcss(m: &Metrics) -> hotty::CellCss {
         w: px(m.cell_w),
         h: px(m.cell_h),
     }
-}
-
-/// Whether a new config is the terminal's font changing a cell's size in
-/// CSS pixels, which `caps` tells (SPEC §4, §5.3). A zoom keeps the font's
-/// size in CSS pixels, and moves a cell's only by the rounding of device
-/// pixels, so it tells nothing. A font derived from the cell
-/// (`font_size: None`) changes with it.
-fn font_changed(old: &Config, new: &Config) -> bool {
-    let (ow, oh) = css_cell(&old.metrics);
-    let (nw, nh) = css_cell(&new.metrics);
-    let cell = (ow - nw).abs() > 1e-3 || (oh - nh).abs() > 1e-3;
-    let font = old.font_family != new.font_family
-        || old.font_size != new.font_size
-        || new.font_size.is_none();
-    cell && font
 }
 
 /// Numbers the clicks a release made (SPEC §9): `count` is the platform's

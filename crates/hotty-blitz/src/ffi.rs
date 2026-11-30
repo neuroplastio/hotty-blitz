@@ -417,10 +417,11 @@ pub unsafe extern "C" fn hotty_host_free(h: *mut HottyHost) {
 }
 
 /// New cell size, theme or font: every surface re-renders at the new size.
-/// A new font changes a cell in CSS pixels (SPEC §5.3), and a program that
+/// A new font changes a cell in CSS pixels (SPEC §5.3), as can a zoom or
+/// another display by rounding the cell's device pixels, and a program that
 /// asked for the capabilities hears it, as it hears a new theme, as `caps`
-/// (SPEC §4, §9): with `hotty_host_events`, after the render. A zoom tells
-/// it nothing.
+/// (SPEC §4, §9): with `hotty_host_events`, after the render. A zoom that
+/// keeps the cell's size in CSS pixels tells it nothing.
 ///
 /// # Safety
 /// `h` and `cfg` must be valid.
