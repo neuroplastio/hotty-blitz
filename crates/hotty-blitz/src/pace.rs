@@ -32,6 +32,9 @@ pub struct Pacer {
     /// step's `t` counts from it.
     starts: HashMap<(String, String, i64), Instant>,
     decoder: Decoder,
+    /// What answers released, to go out first at the next [`Pacer::pace`],
+    /// past the holding it was released from.
+    released: Vec<Effect>,
 }
 
 #[derive(Default)]
@@ -55,7 +58,7 @@ struct Held {
 
 impl Pacer {
     pub fn any(&self) -> bool {
-        !self.surfaces.is_empty()
+        !self.surfaces.is_empty() || !self.released.is_empty()
     }
 
     pub fn is_paced(&self, surface: &str) -> bool {
@@ -63,32 +66,32 @@ impl Pacer {
     }
 
     /// A command from the program. It answers the surface it names, which
-    /// sends what it held; a placement turns pacing on or off (`P`).
-    pub fn command(&mut self, cmd: &Message) -> Vec<Effect> {
+    /// releases what it held to the next [`Pacer::pace`]; a placement turns
+    /// pacing on or off (`P`).
+    pub fn command(&mut self, cmd: &Message) {
         let Some(surface) = cmd.get("s") else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::new();
+        let out = &mut self.released;
         match (cmd.action(), cmd.get("P")) {
             ("place", Some("1")) => {
                 self.surfaces.entry(surface.to_string()).or_default();
             }
             ("place", Some("0")) => {
                 if let Some(mut p) = self.surfaces.remove(surface) {
-                    flush(surface, &mut p, &mut out);
+                    flush(surface, &mut p, out);
                 }
-                return out;
+                return;
             }
             _ => {}
         }
         if let Some(p) = self.surfaces.get_mut(surface) {
             p.waiting = false;
             if !p.held.is_empty() {
-                flush(surface, p, &mut out);
+                flush(surface, p, out);
                 p.waiting = true;
             }
         }
-        out
     }
 
     /// The effects the host made, paced: what a paced surface holds stays
@@ -99,10 +102,12 @@ impl Pacer {
         effects: Vec<Effect>,
         precise: &dyn Fn(&str, &str) -> bool,
     ) -> Vec<Effect> {
+        let mut out = std::mem::take(&mut self.released);
         if self.surfaces.is_empty() {
-            return effects;
+            out.extend(effects);
+            return out;
         }
-        let mut out = Vec::with_capacity(effects.len());
+        out.reserve(effects.len());
         for e in effects {
             let Effect::Reply(bytes) = &e else {
                 out.push(e);
