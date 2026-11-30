@@ -2131,9 +2131,10 @@ impl Host {
         let t0 = trace::now();
         self.menu.stale = true;
         enter(&mut self.working, cmd.get("s").unwrap_or_default());
-        let mut effects = self.handle_command(cmd);
-        // An answer on a paced surface sends what it held (pace.rs).
-        effects.extend(self.pacer.command(cmd));
+        let effects = self.handle_command(cmd);
+        // An answer on a paced surface releases what it held, to go out
+        // with the next effects the embedder paces (pace.rs).
+        self.pacer.command(cmd);
         // The animated images the command had documents load start now.
         let now = std::time::Instant::now();
         for (name, s) in self.surfaces.iter_mut() {

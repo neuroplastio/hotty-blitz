@@ -65,8 +65,32 @@ fn pointer(h: &mut Host, kind: PointerKind, x: f32) -> Vec<(String, Value)> {
     events(&h.pace(fx))
 }
 
+/// The program's answer, as an embedder passes the host's effects on:
+/// through `Host::pace`, which the released events go out by.
 fn ready(h: &mut Host) -> Vec<(String, Value)> {
-    events(&h.handle(&cmd(&[("a", "ready"), ("s", "x"), ("q", "2")], "")))
+    let fx = h.handle(&cmd(&[("a", "ready"), ("s", "x"), ("q", "2")], ""));
+    events(&h.pace(fx))
+}
+
+/// After an answer, moves go out one round at a time: each answer sends
+/// what came since, then holds again.
+#[test]
+fn every_answer_sends_what_came_since() {
+    let mut h = host("drag", "1");
+    pointer(&mut h, PointerKind::Move, 10.0);
+    pointer(&mut h, PointerKind::Down, 10.0);
+    for round in 0..5 {
+        let base = 11 + round * 10;
+        for x in base..base + 10 {
+            pointer(&mut h, PointerKind::Move, x as f32);
+        }
+        let got = ready(&mut h);
+        assert_eq!(got.len(), 1, "round {round}: {got:?}");
+        assert_eq!(got[0].1["x"], base + 9, "round {round}");
+    }
+    // Nothing held: the answer sends nothing, and the next move goes at once.
+    assert!(ready(&mut h).is_empty());
+    assert_eq!(pointer(&mut h, PointerKind::Move, 70.0).len(), 1);
 }
 
 #[test]
