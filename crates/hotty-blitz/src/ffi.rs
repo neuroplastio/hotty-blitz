@@ -853,6 +853,10 @@ pub unsafe extern "C" fn hotty_host_input(
         reports: i.flags & HOTTY_INPUT_REPORTS != 0,
         at_screen: i.flags & HOTTY_INPUT_AT_SCREEN != 0,
     };
+    let meta = pace::Meta {
+        time: (i.time != 0).then_some(i.time),
+        pressure: (i.pressure >= 0.0).then_some(i.pressure),
+    };
     guard_at(h, 0, Home::None, |h| {
         if let Some(name) = surface {
             // A mouse's move over a surface rendering away waits for it
@@ -860,7 +864,7 @@ pub unsafe extern "C" fn hotty_host_input(
             // for the render.
             if p.device != Device::Touch
                 && phase == Phase::Move
-                && h.host.move_if_away(name, p.x, p.y, p.mods, p.count)
+                && h.host.move_if_away(name, p.x, p.y, p.mods, p.count, meta)
             {
                 return 2;
             }
@@ -868,10 +872,7 @@ pub unsafe extern "C" fn hotty_host_input(
         }
         let t0 = trace::now();
         let out = h.host.input(surface, &p);
-        h.host.input_meta = Some(pace::Meta {
-            time: (i.time != 0).then_some(i.time),
-            pressure: (i.pressure >= 0.0).then_some(i.pressure),
-        });
+        h.host.input_meta = Some(meta);
         run_paced(h, out.effects, fx);
         h.host.input_meta = None;
         if !mouse.is_null() {
