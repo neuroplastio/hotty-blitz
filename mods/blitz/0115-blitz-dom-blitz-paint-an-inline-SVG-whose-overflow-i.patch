@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 16:19:51 +0100
+Subject: [PATCH] blitz-dom, blitz-paint: an inline SVG whose overflow is
+ visible is not culled where it draws past its box
+
+The painter culled an element by its box, its scrollable overflow and its
+shadows and outline. An inline <svg> with overflow: visible draws its
+drawing past its box too, so a repaint of a region its drawing reaches,
+and its box doesn't, left it out.
+
+Node::svg_ink gives the drawing's bounds, strokes and filters included,
+and the culling counts them.
+---
+ packages/blitz-dom/src/node/node.rs | 40 +++++++++++++++++++++++++++++
+ packages/blitz-paint/src/render.rs  |  7 ++++-
+ 2 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index bd79b2c1f..272d92d3b 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -300,6 +300,46 @@ impl Node {
+     }
+ 
+     #[inline]
++    /// What an inline `<svg>` whose overflow is visible draws, past its
++    /// box or not: the bounds of its drawing, strokes and filters included,
++    /// in CSS pixels from its border box's top left, with a pixel's margin
++    /// for antialiasing. None for any other element, and for one that clips.
++    #[cfg(feature = "svg")]
++    pub fn svg_ink(&self) -> Option<KurboRect> {
++        let el = self.element_data()?;
++        if el.name.local != local_name!("svg") {
++            return None;
++        }
++        let visible = self.primary_styles().is_some_and(|style| {
++            let b = style.get_box();
++            matches!(b.overflow_x, Overflow::Visible) && matches!(b.overflow_y, Overflow::Visible)
++        });
++        if !visible {
++            return None;
++        }
++        let svg = el.svg_image_data()?;
++        let l = self.final_layout();
++        let (x, y) = (l.border.left + l.padding.left, l.border.top + l.padding.top);
++        let w = l.size.width - x - l.border.right - l.padding.right;
++        let h = l.size.height - y - l.border.bottom - l.padding.bottom;
++        // As blitz-paint draws it: with no viewBox, user units are CSS pixels.
++        let t = if svg.viewbox_aspect_ratio().is_none() {
++            usvg::Transform::identity()
++        } else {
++            svg.viewport_transform(w, h)
++        };
++        let r = svg.tree.root().abs_layer_bounding_box()?.transform(t)?;
++        Some(
++            KurboRect::new(
++                (r.left() + x) as f64,
++                (r.top() + y) as f64,
++                (r.right() + x) as f64,
++                (r.bottom() + y) as f64,
++            )
++            .inflate(1.0, 1.0),
++        )
++    }
++
+     pub fn final_layout(&self) -> &Layout {
+         &self.layout_data().final_layout
+     }
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index 7f4ef5670..5c9e980f3 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -467,7 +467,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+         }) * transform;
+         // What the element paints past its border box (shadows, an outline)
+         // counts, or a rectangle painted just past it would lose that part.
+-        let inked = border_box + ink_outset(&styles, self.scale);
++        let mut inked = border_box + ink_outset(&styles, self.scale);
++        // An inline <svg> whose overflow is visible draws past its box too.
++        #[cfg(feature = "svg")]
++        if let Some(ink) = node.svg_ink() {
++            inked = inked.union(ink.scale_from_origin(self.scale));
++        }
+         let screen_bbox = screen_transform.transform_rect_bbox(overflow.union(inked));
+ 
+         // Cull elements that fall entirely outside the current clip rectangle. In addition to

@@ -689,6 +689,15 @@ pub fn extent(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) 
             x1: x + r.width * scale + ink.x1,
             y1: y + r.height * scale + ink.y1,
         });
+        // And an inline <svg> whose overflow is visible, its drawing.
+        if let Some(svg) = node.svg_ink() {
+            d = d.union(DevRect {
+                x0: x + svg.x0 * scale,
+                y0: y + svg.y0 * scale,
+                x1: x + svg.x1 * scale,
+                y1: y + svg.y1 * scale,
+            });
+        }
     }
     transformed(doc, id, scale, d)
 }
