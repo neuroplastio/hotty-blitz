@@ -4228,6 +4228,13 @@ impl Surface {
         Some(event)
     }
 
+    /// Whether the element with the id `id` lists `what` in its `data-on`.
+    pub(crate) fn listens_id(&self, id: &str, what: &str) -> bool {
+        self.doc
+            .get_element_by_id(id)
+            .is_some_and(|n| self.listens(n, what))
+    }
+
     /// Whether `id`'s `data-on` lists `what`.
     fn listens(&self, id: NodeId, what: &str) -> bool {
         self.doc

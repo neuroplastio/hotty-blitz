@@ -46,6 +46,8 @@ kurbo = "0.13.1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 peniko = "0.6"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+# Paced events' bodies, merged (pace.rs, V11-01's vertical).
+rmp-serde.workspace = true
 
 [features]
 # Blitz prints how long each resolve phase took (for profiling deltas).
@@ -53,7 +55,6 @@ phase-times = ["blitz-dom/log-phase-times"]
 
 [dev-dependencies]
 # Bodies a test writes by hand, as a program would send them.
-rmp-serde.workspace = true
 serde.workspace = true
 # An APNG for the tests (`image` writes their GIFs).
 png.workspace = true
