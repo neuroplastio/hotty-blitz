@@ -138,6 +138,42 @@ fn a_precise_drag_sends_every_step_with_its_time() {
     assert!(end.last().unwrap().1["pts"].is_array());
 }
 
+/// With the device's times, a precise drag's steps are timed by them, and
+/// a pen's pressures go with them.
+#[test]
+fn a_precise_drag_takes_the_device_time_and_pressure() {
+    use hotty_blitz::pace::Meta;
+    let mut h = host("drag path", "1");
+    let mut at = |h: &mut Host, kind, x: f32, time: u32| {
+        let fx = h.pointer("x", kind, x, 40.0, Mods::default());
+        let meta = Meta {
+            time: Some(time),
+            pressure: Some(x / 100.0),
+        };
+        events(&h.pace_input(fx, meta))
+    };
+    at(&mut h, PointerKind::Move, 10.0, 1000);
+    at(&mut h, PointerKind::Down, 10.0, 1000);
+    // The first step starts the drag, which goes at once; the steps are held.
+    at(&mut h, PointerKind::Move, 20.0, 1004);
+    for (i, x) in (21..25).enumerate() {
+        at(&mut h, PointerKind::Move, x as f32, 1005 + i as u32);
+    }
+    let got = ready(&mut h);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let ts: Vec<i64> = got[0].1["pts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p[2].as_i64().unwrap())
+        .collect();
+    // Since the press at 1000, by the device's clock.
+    assert_eq!(ts, vec![4, 5, 6, 7, 8]);
+    let pr = got[0].1["pr"].as_array().expect("pr");
+    assert_eq!(pr.len(), 5);
+    assert!((pr[0].as_f64().unwrap() - 0.2).abs() < 1e-6);
+}
+
 #[test]
 fn an_unpaced_surface_sends_every_move() {
     let mut h = host("drag", "0");

@@ -25,12 +25,27 @@ const HELD: [&str; 8] = [
     "drag", "wheel", "gesture", "hover", "caret", "view", "fit", "input",
 ];
 
+/// What the device said of the input under way: its event time in ms, on
+/// a clock of the platform's, and a pen's pressure.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Meta {
+    pub time: Option<u32>,
+    pub pressure: Option<f32>,
+}
+
+/// When a drag started: on the host's clock, and on the device's.
+#[derive(Clone, Copy)]
+struct Start {
+    at: Instant,
+    device: Option<u32>,
+}
+
 #[derive(Default)]
 pub struct Pacer {
     surfaces: HashMap<String, Paced>,
     /// When each drag started, by surface, element and finger: a precise
     /// step's `t` counts from it.
-    starts: HashMap<(String, String, i64), Instant>,
+    starts: HashMap<(String, String, i64), Start>,
     decoder: Decoder,
     /// What answers released, to go out first at the next [`Pacer::pace`],
     /// past the holding it was released from.
@@ -101,7 +116,9 @@ impl Pacer {
         &mut self,
         effects: Vec<Effect>,
         precise: &dyn Fn(&str, &str) -> bool,
+        meta: Option<Meta>,
     ) -> Vec<Effect> {
+        let meta = meta.unwrap_or_default();
         let mut out = std::mem::take(&mut self.released);
         if self.surfaces.is_empty() {
             out.extend(effects);
@@ -135,8 +152,13 @@ impl Pacer {
             match kind.as_str() {
                 "dragstart" => {
                     flush(&surface, p, &mut out);
-                    self.starts
-                        .insert((surface.clone(), target.clone(), finger), now);
+                    self.starts.insert(
+                        (surface.clone(), target.clone(), finger),
+                        Start {
+                            at: now,
+                            device: meta.time,
+                        },
+                    );
                     if precise(&surface, &target) {
                         p.precise.insert((target.clone(), finger));
                     }
@@ -152,9 +174,7 @@ impl Pacer {
                     flush(&surface, p, &mut out);
                     if p.precise.remove(&(target.clone(), finger)) {
                         let mut body = body;
-                        if let Some(pt) = point(&body, start, now) {
-                            body["pts"] = json!([pt]);
-                        }
+                        add_point(&mut body, start, now, meta);
                         out.push(Effect::Reply(encode(&m.control, &body)));
                     } else {
                         out.push(e);
@@ -170,9 +190,7 @@ impl Pacer {
                             .starts
                             .get(&(surface.clone(), target.clone(), finger))
                             .copied();
-                        if let Some(pt) = point(&body, start, now) {
-                            body["pts"] = json!([pt]);
-                        }
+                        add_point(&mut body, start, now, meta);
                     }
                     if !p.waiting {
                         out.push(if is_precise {
@@ -229,12 +247,30 @@ fn flush(surface: &str, p: &mut Paced, out: &mut Vec<Effect>) {
     );
 }
 
-/// A precise drag's step: its x and y, and the milliseconds since `start`.
-fn point(body: &Value, start: Option<Instant>, now: Instant) -> Option<Value> {
-    let x = body.get("x")?.as_i64()?;
-    let y = body.get("y")?.as_i64()?;
-    let t = start.map_or(0, |s| now.duration_since(s).as_millis() as i64);
-    Some(json!([x, y, t]))
+/// A precise drag's step into its body: `pts` with its x and y and the
+/// milliseconds since `start`, by the device's times where both have one,
+/// and `pr` with a pen's pressure.
+fn add_point(body: &mut Value, start: Option<Start>, now: Instant, meta: Meta) {
+    let (Some(x), Some(y)) = (
+        body.get("x").and_then(Value::as_i64),
+        body.get("y").and_then(Value::as_i64),
+    ) else {
+        return;
+    };
+    let t = match (start, meta.time) {
+        (
+            Some(Start {
+                device: Some(d0), ..
+            }),
+            Some(d),
+        ) => i64::from(d.wrapping_sub(d0)),
+        (Some(s), _) => now.duration_since(s.at).as_millis() as i64,
+        (None, _) => 0,
+    };
+    body["pts"] = json!([[x, y, t]]);
+    if let Some(p) = meta.pressure {
+        body["pr"] = json!([p]);
+    }
 }
 
 /// `next` merged into `held`: a precise drag's steps add up, a wheel's
@@ -249,9 +285,26 @@ fn merge(kind: &str, held: &mut Value, next: Value) {
             if let (Some(pts), Some(more)) = (&mut pts, next.get("pts").and_then(Value::as_array)) {
                 pts.extend(more.iter().cloned());
             }
+            // Pressures go with the steps only while every step has one.
+            let mut pr = held
+                .get_mut("pr")
+                .map(Value::take)
+                .and_then(|v| v.as_array().cloned());
+            match (&mut pr, next.get("pr").and_then(Value::as_array)) {
+                (Some(pr), Some(more)) => pr.extend(more.iter().cloned()),
+                _ => pr = None,
+            }
             *held = next;
             if let Some(pts) = pts {
                 held["pts"] = Value::Array(pts);
+            }
+            match pr {
+                Some(pr) => held["pr"] = Value::Array(pr),
+                None => {
+                    if let Some(m) = held.as_object_mut() {
+                        m.remove("pr");
+                    }
+                }
             }
         }
         "wheel" => {
