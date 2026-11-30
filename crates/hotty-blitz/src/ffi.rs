@@ -3,6 +3,7 @@
 //! from one thread at a time, and hands it OSC 7279 bodies as its parser
 //! finishes them. Everything the host must do comes back through callbacks.
 
+use crate::pace;
 use crate::trace::{self, Arg};
 use crate::{
     Config, CopyKey, Damage, Device, Effect, Host, Metrics, Mods, Phase, PinchInput, PinchPhase,
@@ -789,6 +790,10 @@ pub struct HottyInput {
     pub mods: u32,
     pub count: u32,
     pub flags: u32,
+    /// The platform's event time in ms, 0 when unknown (V11-01).
+    pub time: u32,
+    /// A pen's pressure, 0 to 1; negative when unknown.
+    pub pressure: f32,
 }
 
 fn device(kind: u32) -> Device {
@@ -863,7 +868,12 @@ pub unsafe extern "C" fn hotty_host_input(
         }
         let t0 = trace::now();
         let out = h.host.input(surface, &p);
+        h.host.input_meta = Some(pace::Meta {
+            time: (i.time != 0).then_some(i.time),
+            pressure: (i.pressure >= 0.0).then_some(i.pressure),
+        });
         run_paced(h, out.effects, fx);
+        h.host.input_meta = None;
         if !mouse.is_null() {
             let to = unsafe { std::slice::from_raw_parts_mut(mouse, HOTTY_MOUSE_MAX) };
             let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;

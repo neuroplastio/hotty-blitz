@@ -259,6 +259,11 @@ typedef struct {
                      (SPEC 9); 0 when it does not know (and see
                      hotty_host_set_counts) */
   uint32_t flags; /* HOTTY_INPUT_* */
+  uint32_t time;  /* the platform's event time in milliseconds (GTK's
+                     gdk_event_get_time, AppKit's timestamp), on any clock of
+                     its own; 0 when it does not know. A precise drag's steps
+                     are timed by it (V11-01, provisional). */
+  float pressure; /* a pen's pressure from 0 to 1; negative when unknown */
 } hotty_input;
 
 /* A report of the mouse's primary button for a finger in the cells (SPEC

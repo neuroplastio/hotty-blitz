@@ -265,6 +265,9 @@ pub struct Rect {
 pub struct Host {
     /// Paced surfaces' held events (V11-01, provisional).
     pacer: pace::Pacer,
+    /// The device's time and pressure of the input the embedder is passing
+    /// on, for a precise drag's steps (pace.rs).
+    pub(crate) input_meta: Option<pace::Meta>,
     config: Config,
     css: String,
     store: Arc<net::Store>,
@@ -792,6 +795,7 @@ impl Host {
             version: VERSION,
             owed: Vec::new(),
             pacer: pace::Pacer::default(),
+            input_meta: None,
             menu: MenuState::default(),
         }
     }
@@ -2015,9 +2019,20 @@ impl Host {
             return effects;
         }
         let surfaces = &self.surfaces;
-        self.pacer.pace(effects, &|s, t| {
-            surfaces.get(s).is_some_and(|s| s.listens_id(t, "path"))
-        })
+        self.pacer.pace(
+            effects,
+            &|s, t| surfaces.get(s).is_some_and(|s| s.listens_id(t, "path")),
+            self.input_meta,
+        )
+    }
+
+    /// [`Host::pace`] for the effects of one pointer input, with what its
+    /// device said of it: a precise drag's steps take its time and pressure.
+    pub fn pace_input(&mut self, effects: Vec<Effect>, meta: pace::Meta) -> Vec<Effect> {
+        self.input_meta = Some(meta);
+        let out = self.pace(effects);
+        self.input_meta = None;
+        out
     }
 
     pub fn take_events(&mut self) -> Vec<Effect> {
