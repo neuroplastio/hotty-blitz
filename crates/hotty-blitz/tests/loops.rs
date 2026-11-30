@@ -139,6 +139,22 @@ fn a_pulsing_dot_plays_from_memory() {
 }
 
 #[test]
+fn a_pseudo_elements_pulse_plays_from_memory() {
+    // The animation is the `::after`'s: the element it belongs to is the
+    // one restyled, with no animation of its own.
+    let n = plays_as_painted(
+        "<style>.pd{display:inline-block;position:relative;width:10px;height:10px}\
+         .pd::after{content:'';position:absolute;inset:0;border-radius:50%;background:#6c6;\
+         animation:p 400ms ease-in-out infinite}</style>\
+         <div class=bar><span class=pd></span><span>agent working</span></div>",
+        "30",
+        "2",
+        Duration::from_millis(400),
+    );
+    assert!(n >= 20, "{n} frames from memory");
+}
+
+#[test]
 fn a_spinner_plays_from_memory() {
     let n = plays_as_painted(
         &format!("<div class=bar>{SPIN}<span>building</span></div>"),

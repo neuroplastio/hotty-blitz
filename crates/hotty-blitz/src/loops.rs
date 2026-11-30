@@ -170,8 +170,18 @@ impl Loops {
         let mut timed = Vec::with_capacity(animated.len());
         let (mut moving, mut moved) = (Vec::new(), Vec::new());
         for &id in animated {
-            if !transition_only(doc, id) {
+            if names_animation(doc, id) {
                 timed.push(id);
+                continue;
+            }
+            // An animation of its `::before` or `::after` restyles the
+            // element it belongs to, which names none: what animates is the
+            // pseudo-element's node, with its own style and box. Taken for
+            // a transition, it was a change every frame, and watching never
+            // waited between its stops.
+            let len = timed.len();
+            timed.extend(pseudo_animated(doc, id));
+            if timed.len() > len {
                 continue;
             }
             moved.push(id);
@@ -833,15 +843,25 @@ fn whole_timing(doc: &BaseDocument) -> Option<(f64, f64)> {
     Some((period?, most))
 }
 
-/// Whether only a transition moves the element: it names no animation.
-fn transition_only(doc: &BaseDocument, id: NodeId) -> bool {
+/// Whether the node's style names an animation: else only a transition
+/// moves it, or an animation of a pseudo-element of it.
+fn names_animation(doc: &BaseDocument, id: NodeId) -> bool {
     doc.get_node(id)
         .and_then(|n| n.primary_styles())
         .is_some_and(|s| {
-            !s.get_ui()
+            s.get_ui()
                 .animation_name_iter()
                 .any(|a| a.as_atom().is_some())
         })
+}
+
+/// The element's `::before` and `::after` that name an animation.
+fn pseudo_animated(doc: &BaseDocument, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let el = doc.get_node(id).and_then(|n| n.element_data());
+    [el.and_then(|e| e.before), el.and_then(|e| e.after)]
+        .into_iter()
+        .flatten()
+        .filter(move |&p| names_animation(doc, p))
 }
 
 /// The longest transition delay the document's styles declare.
