@@ -401,8 +401,9 @@ typedef struct {
   uint32_t phase;
   float x, y;       /* the pointer, in device pixels of the surface */
   double scale;     /* since the begin: the fingers' spread over their spread
-                       then, 1 at the begin (GTK's scale; AppKit: 1 plus the
-                       magnification summed since the begin) */
+                       then, 1 at the begin (GTK's scale; AppKit: each
+                       event's 1 plus magnification multiplied since the
+                       begin), always above 0 */
   double angle;     /* since the begin, in degrees, clockwise as the user
                        sees it, counted on past a whole turn (GTK's angle
                        delta summed, in degrees; AppKit: minus the rotation
