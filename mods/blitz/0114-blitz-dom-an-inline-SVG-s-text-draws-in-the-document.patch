@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 14:42:15 +0100
+Subject: [PATCH] blitz-dom: an inline SVG's text draws in the document's font,
+ and the generic families are the system's
+
+usvg reads only the markup, so an inline <svg>'s <text> was drawn in
+usvg's default font, Times New Roman, whatever font the document gives
+it; and fontdb names the generic families after Arial, Times New Roman and
+Courier New, which most Linux systems lack. usvg draws no text in a family
+it can't find, so on such a system no SVG text drew at all.
+
+Each element's markup now carries its computed font-family (with
+sans-serif after it, as a browser falls back to a default font), size,
+weight and style, and the font database's generic families are the ones
+the system's font configuration gives (fontique), as HTML text uses.
+---
+ packages/blitz-dom/src/node/svg_source.rs | 36 ++++++++++++++++++--
+ packages/blitz-dom/src/util.rs            | 41 +++++++++++++++++++++++
+ 2 files changed, 74 insertions(+), 3 deletions(-)
+
+diff --git a/packages/blitz-dom/src/node/svg_source.rs b/packages/blitz-dom/src/node/svg_source.rs
+index 7aea3263d..1169b1795 100644
+--- a/packages/blitz-dom/src/node/svg_source.rs
++++ b/packages/blitz-dom/src/node/svg_source.rs
+@@ -10,6 +10,7 @@ use html_escape::{encode_quoted_attribute_to_string, encode_text_minimal_to_stri
+ use markup5ever::{QualName, local_name, ns};
+ use style::properties::ComputedValues;
+ use style::values::computed::url::ComputedUrl;
++use style::values::computed::font::FontStyle;
+ use style::values::computed::{LengthPercentage, SVGPaint};
+ use style::values::generics::svg::{SVGLength, SVGOpacity, SVGPaintKind, SVGStrokeDashArray};
+ use style_traits::values::ToCss;
+@@ -23,7 +24,7 @@ fn is_xlink_ns_decl(name: &QualName) -> bool {
+ }
+ 
+ /// The properties written, all inherited.
+-const NAMES: [&str; 11] = [
++const NAMES: [&str; 15] = [
+     "fill",
+     "fill-opacity",
+     "fill-rule",
+@@ -35,11 +36,15 @@ const NAMES: [&str; 11] = [
+     "stroke-miterlimit",
+     "stroke-dasharray",
+     "stroke-dashoffset",
++    "font-family",
++    "font-size",
++    "font-weight",
++    "font-style",
+ ];
+ 
+ /// Their initial values, as [`values`] writes them: what usvg takes for the
+ /// svg's root when it is given nothing.
+-const INITIAL: [&str; 11] = [
++const INITIAL: [&str; 15] = [
+     "rgb(0, 0, 0)",
+     "1",
+     "nonzero",
+@@ -51,11 +56,15 @@ const INITIAL: [&str; 11] = [
+     "4",
+     "none",
+     "0px",
++    "Times New Roman",
++    "12px",
++    "400",
++    "normal",
+ ];
+ 
+ /// An element's values of [`NAMES`]; `None` where usvg has nothing to read
+ /// for it (`context-fill`, a `calc()` of a length and a percentage).
+-type Values = [Option<String>; 11];
++type Values = [Option<String>; 15];
+ 
+ fn values(style: &ComputedValues) -> Values {
+     let current = style.clone_color();
+@@ -76,6 +85,7 @@ fn values(style: &ComputedValues) -> Values {
+         _ => None,
+     };
+     let length = |l: &LengthPercentage| Some(l.to_css_string()).filter(|s| !s.contains('('));
++    let font = style.get_font();
+     [
+         paint(style.slow_clone_fill()),
+         opacity(style.slow_clone_fill_opacity()),
+@@ -102,6 +112,21 @@ fn values(style: &ComputedValues) -> Values {
+             SVGLength::LengthPercentage(l) => length(&l),
+             SVGLength::ContextValue => None,
+         },
++        // An svg's text is in the document's font, as in a browser, where
++        // usvg's own default is Times New Roman. sans-serif after the list,
++        // since usvg draws no text when no family in it matches, where a
++        // browser falls back to its default font.
++        Some(format!("{}, sans-serif", font.font_family.to_css_string())),
++        Some(format!("{}px", font.font_size.computed_size().px())),
++        Some(font.font_weight.value().to_string()),
++        Some(
++            match font.font_style {
++                FontStyle::NORMAL => "normal",
++                FontStyle::ITALIC => "italic",
++                _ => "oblique",
++            }
++            .to_string(),
++        ),
+     ]
+ }
+ 
+@@ -179,6 +204,11 @@ impl Node {
+         if let Some(own) = &own {
+             for (i, name) in NAMES.iter().enumerate() {
+                 let Some(value) = &own[i] else { continue };
++                // The cascade doesn't read a font's presentation attributes
++                // (`font-size="50"`): usvg reads the attribute itself.
++                if name.starts_with("font-") && data.attrs().iter().any(|a| &*a.name.local == *name) {
++                    continue;
++                }
+                 let parent = match inherited {
+                     Some(values) => values[i].as_deref(),
+                     None => Some(INITIAL[i]),
+diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
+index 298bcf6f3..b4bad171b 100644
+--- a/packages/blitz-dom/src/util.rs
++++ b/packages/blitz-dom/src/util.rs
+@@ -47,9 +47,50 @@ use usvg::fontdb;
+ pub(crate) static FONT_DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
+     let mut db = fontdb::Database::new();
+     db.load_system_fonts();
++    generic_families(&mut db);
+     Arc::new(db)
+ });
+ 
++/// fontdb names the generic families after Windows' and macOS' fonts (Arial,
++/// Times New Roman, Courier New), which most Linux systems lack, and usvg
++/// draws no text in a family it can't find. Each generic takes the family
++/// the system's font configuration gives it, as the document's HTML text
++/// does, where fontdb has it.
++#[cfg(feature = "svg")]
++fn generic_families(db: &mut fontdb::Database) {
++    use parley::fontique::{Collection, GenericFamily};
++    let mut fonts = Collection::new(Default::default());
++    let mut pick = |generic| {
++        let ids: Vec<_> = fonts.generic_families(generic).collect();
++        ids.into_iter().find_map(|id| {
++            let name = fonts.family_name(id)?.to_string();
++            db.faces()
++                .any(|f| f.families.iter().any(|(n, _)| *n == name))
++                .then_some(name)
++        })
++    };
++    let serif = pick(GenericFamily::Serif);
++    let sans = pick(GenericFamily::SansSerif);
++    let mono = pick(GenericFamily::Monospace);
++    let cursive = pick(GenericFamily::Cursive);
++    let fantasy = pick(GenericFamily::Fantasy);
++    if let Some(f) = serif {
++        db.set_serif_family(f);
++    }
++    if let Some(f) = sans {
++        db.set_sans_serif_family(f);
++    }
++    if let Some(f) = mono {
++        db.set_monospace_family(f);
++    }
++    if let Some(f) = cursive {
++        db.set_cursive_family(f);
++    }
++    if let Some(f) = fantasy {
++        db.set_fantasy_family(f);
++    }
++}
++
+ /// Which kind of CSS image layer list (`background-image` or `mask-image`) to
+ /// flush from style to dedicated storage on the node.
+ #[derive(Clone, Copy, Debug)]
