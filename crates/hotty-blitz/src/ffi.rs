@@ -262,6 +262,25 @@ unsafe fn config(c: &HottyConfig) -> Config {
     }
 }
 
+/// [`run_effects`] for a host's effects, paced (`Host::pace`).
+fn run_paced(h: &mut HottyHost, effects: Vec<Effect>, fx: Option<&HottyEffects>) {
+    let effects = h.host.pace(effects);
+    if trace::on() {
+        // What the program hears, for its rate and bytes (V11-01).
+        let (mut n, mut bytes) = (0u64, 0u64);
+        for e in &effects {
+            if let Effect::Reply(b) = e {
+                n += 1;
+                bytes += b.len() as u64;
+            }
+        }
+        if n > 0 {
+            trace::instant("blitz.send", &[("n", Arg::U(n)), ("bytes", Arg::U(bytes))]);
+        }
+    }
+    run_effects(effects, fx);
+}
+
 fn run_effects(effects: Vec<Effect>, fx: Option<&HottyEffects>) {
     let Some(fx) = fx else { return };
     for e in effects {
@@ -459,7 +478,7 @@ pub unsafe extern "C" fn hotty_host_osc(
         let held: Vec<Message> = h.host.inlet.lock().held.drain(..).collect();
         if !held.is_empty() {
             let effects = h.host.commands(held);
-            run_effects(effects, fx);
+            run_paced(h, effects, fx);
         }
         if let Some(body) = body {
             let c = h.host.inlet.lock().feed(body);
@@ -473,7 +492,7 @@ pub unsafe extern "C" fn hotty_host_osc(
 
 fn command(h: &mut HottyHost, c: &Message, fx: Option<&HottyEffects>) {
     let effects = h.host.command(c);
-    run_effects(effects, fx);
+    run_paced(h, effects, fx);
 }
 
 /// A host's inlet: takes OSC bodies on the embedder's stream thread while
@@ -665,7 +684,10 @@ pub unsafe extern "C" fn hotty_host_render(h: *mut HottyHost, ctx: *mut c_void, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_events(h: *mut HottyHost, fx: *const HottyEffects) {
     let fx = unsafe { fx.as_ref() };
-    guard_at(h, (), Home::None, |h| run_effects(h.host.take_events(), fx))
+    guard_at(h, (), Home::None, |h| {
+        let fx_ = h.host.take_events();
+        run_paced(h, fx_, fx)
+    })
 }
 
 fn rect(r: crate::Rect) -> HottyRect {
@@ -685,7 +707,10 @@ fn rect(r: crate::Rect) -> HottyRect {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_reset(h: *mut HottyHost, fx: *const HottyEffects) {
     let fx = unsafe { fx.as_ref() };
-    guard(h, (), |h| run_effects(h.host.reset(), fx))
+    guard(h, (), |h| {
+        let fx_ = h.host.reset();
+        run_paced(h, fx_, fx)
+    })
 }
 
 /// The terminal removed the surface's placement on its own and keeps the
@@ -709,7 +734,8 @@ pub unsafe extern "C" fn hotty_host_unplaced(
     };
     let fx = unsafe { fx.as_ref() };
     guard_at(h, (), Home::Named(surface), |h| {
-        run_effects(h.host.unplaced(surface), fx)
+        let fx_ = h.host.unplaced(surface);
+        run_paced(h, fx_, fx)
     })
 }
 
@@ -837,7 +863,7 @@ pub unsafe extern "C" fn hotty_host_input(
         }
         let t0 = trace::now();
         let out = h.host.input(surface, &p);
-        run_effects(out.effects, fx);
+        run_paced(h, out.effects, fx);
         if !mouse.is_null() {
             let to = unsafe { std::slice::from_raw_parts_mut(mouse, HOTTY_MOUSE_MAX) };
             let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
@@ -859,7 +885,15 @@ pub unsafe extern "C" fn hotty_host_input(
                 *n = out.mouse.len().min(HOTTY_MOUSE_MAX);
             }
         }
-        trace::span("blitz.input", t0, &[("phase", Arg::U(u64::from(i.phase)))]);
+        trace::span(
+            "blitz.input",
+            t0,
+            &[
+                ("phase", Arg::U(u64::from(i.phase))),
+                ("x", Arg::U(i.x.max(0.0) as u64)),
+                ("y", Arg::U(i.y.max(0.0) as u64)),
+            ],
+        );
         match out.touch {
             Touch::Terminal if out.taken => 2,
             Touch::Terminal => 0,
@@ -940,7 +974,7 @@ pub unsafe extern "C" fn hotty_host_scroll(
     guard_at(h, false, Home::Named(surface), |h| {
         let t0 = trace::now();
         let out = h.host.scroll(surface, &input);
-        run_effects(out.effects, fx);
+        run_paced(h, out.effects, fx);
         trace::span("blitz.wheel", t0, &[("taken", Arg::U(out.taken as u64))]);
         out.taken
     })
@@ -997,7 +1031,7 @@ pub unsafe extern "C" fn hotty_host_pinch(
     };
     guard_at(h, false, Home::Named(surface), |h| {
         let out = h.host.pinch(surface, &input);
-        run_effects(out.effects, fx);
+        run_paced(h, out.effects, fx);
         out.taken
     })
 }
@@ -1061,7 +1095,7 @@ pub unsafe extern "C" fn hotty_host_menu_key(
     guard_at(h, false, Home::Named(surface), |h| {
         let effects = h.host.menu_key(surface, shift_f10);
         let taken = !effects.is_empty();
-        run_effects(effects, fx);
+        run_paced(h, effects, fx);
         taken
     })
 }
@@ -1148,7 +1182,7 @@ pub unsafe extern "C" fn hotty_host_key_pressed(
         h.host.set_paste(fx.is_some_and(|f| f.paste.is_some()));
         let t0 = trace::now();
         let outcome = h.host.key_pressed(&surface, physical, other);
-        run_effects(outcome.effects, fx);
+        run_paced(h, outcome.effects, fx);
         trace::span(
             "blitz.key",
             t0,
@@ -1187,7 +1221,7 @@ pub unsafe extern "C" fn hotty_host_key_bytes(
         h.host.set_paste(fx.is_some_and(|f| f.paste.is_some()));
         let t0 = trace::now();
         let outcome = h.host.key_bytes(&surface, bytes);
-        run_effects(outcome.effects, fx);
+        run_paced(h, outcome.effects, fx);
         trace::span(
             "blitz.keybytes",
             t0,
@@ -1212,7 +1246,8 @@ pub unsafe extern "C" fn hotty_host_blur(
     };
     let fx = unsafe { fx.as_ref() };
     guard_at(h, (), Home::Named(surface), |h| {
-        run_effects(h.host.blur(surface), fx)
+        let fx_ = h.host.blur(surface);
+        run_paced(h, fx_, fx)
     })
 }
 
@@ -1386,7 +1421,7 @@ pub unsafe extern "C" fn hotty_host_paste(
     };
     guard_at(h, false, Home::Focused, |h| match h.host.paste(&text) {
         Some(effects) => {
-            run_effects(effects, fx);
+            run_paced(h, effects, fx);
             true
         }
         None => false,
@@ -1625,7 +1660,7 @@ pub unsafe extern "C" fn hotty_host_set_keys(
     };
     guard(h, (), |h| {
         let effects = h.host.set_keys(k);
-        run_effects(effects, fx);
+        run_paced(h, effects, fx);
     })
 }
 
@@ -1807,7 +1842,7 @@ pub unsafe extern "C" fn hotty_host_pick(
     };
     guard(h, false, |h| match h.host.menu_pick(name) {
         Some(event) => {
-            run_effects(vec![Effect::Reply(event)], fx);
+            run_paced(h, vec![Effect::Reply(event)], fx);
             true
         }
         None => false,

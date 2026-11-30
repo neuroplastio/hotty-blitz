@@ -20,6 +20,7 @@ mod loops;
 pub use loops::Handed;
 mod menu;
 pub mod net;
+pub mod pace;
 pub mod paint;
 pub mod policy;
 mod rec;
@@ -262,6 +263,8 @@ pub struct Rect {
 }
 
 pub struct Host {
+    /// Paced surfaces' held events (V11-01, provisional).
+    pacer: pace::Pacer,
     config: Config,
     css: String,
     store: Arc<net::Store>,
@@ -788,6 +791,7 @@ impl Host {
             heard: None,
             version: VERSION,
             owed: Vec::new(),
+            pacer: pace::Pacer::default(),
             menu: MenuState::default(),
         }
     }
@@ -2003,6 +2007,19 @@ impl Host {
     /// with the rows of the last frame drawn, `view` (§9.5), with what it
     /// shows, at most one each per surface, and a `caret` (§9) held back
     /// to this frame. Take them after [`Host::render_dirty`].
+    /// `effects` paced (pace.rs): what a surface placed with `P=1` holds
+    /// stays until the program answers it. The embedder passes every
+    /// effect through it on the way to the program.
+    pub fn pace(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        if !self.pacer.any() {
+            return effects;
+        }
+        let surfaces = &self.surfaces;
+        self.pacer.pace(effects, &|s, t| {
+            surfaces.get(s).is_some_and(|s| s.listens_id(t, "path"))
+        })
+    }
+
     pub fn take_events(&mut self) -> Vec<Effect> {
         let input = self.take_input();
         let lost = std::mem::take(&mut self.lost);
@@ -2114,7 +2131,9 @@ impl Host {
         let t0 = trace::now();
         self.menu.stale = true;
         enter(&mut self.working, cmd.get("s").unwrap_or_default());
-        let effects = self.handle_command(cmd);
+        let mut effects = self.handle_command(cmd);
+        // An answer on a paced surface sends what it held (pace.rs).
+        effects.extend(self.pacer.command(cmd));
         // The animated images the command had documents load start now.
         let now = std::time::Instant::now();
         for (name, s) in self.surfaces.iter_mut() {
@@ -2541,6 +2560,12 @@ impl Host {
                     .get_mut(&name)
                     .ok_or(("ENOENT", format!("no surface {name}")))?;
                 s.detach();
+                Ok((Vec::new(), None))
+            }
+            // A paced surface's answer when nothing changed (pace.rs): any
+            // command to it answers.
+            "ready" => {
+                surface_name()?;
                 Ok((Vec::new(), None))
             }
             "focus" | "blur" => {
