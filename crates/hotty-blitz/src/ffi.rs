@@ -108,6 +108,32 @@ pub type HottyFrameFn = extern "C" fn(
     full: bool,
 );
 
+/// A region of a surface's frame that repeats, handed to the terminal to
+/// play (`Host::set_hand_over`); the header says what each field means.
+/// Its pointers are valid only during the call.
+#[repr(C)]
+pub struct HottyLoop {
+    pub rect: HottyRect,
+    pub period: f64,
+    pub now: f64,
+    pub fade: bool,
+    pub nimages: usize,
+    pub images: *const *const u8,
+    pub nkeys: usize,
+    pub at: *const f64,
+    pub index: *const u32,
+    pub weight: *const f32,
+}
+
+/// Called during `hotty_host_render`, with its ctx: a surface's loops
+/// handed over (`n` > 0), or taken off (`n` == 0) before its next frame.
+pub type HottyLoopsFn = extern "C" fn(
+    ctx: *mut c_void,
+    surface: *const c_char,
+    loops: *const HottyLoop,
+    n: usize,
+) -> bool;
+
 /// A borrowed hit result. An absent step is -1; `t` is empty for no target.
 #[repr(C)]
 pub struct HottyHit {
@@ -132,6 +158,11 @@ pub struct HottyHost {
     selected: Option<CString>,
     /// The target returned by `hotty_host_hit`.
     hit: Option<CString>,
+    /// Where loops go (`hotty_host_set_loops`).
+    loops: Option<HottyLoopsFn>,
+    /// The one before, turned off: it hears what it played taken off at
+    /// the next render.
+    loops_off: Option<HottyLoopsFn>,
 }
 
 /// Runs `f` on a live host, catching panics at the C boundary. A panic
@@ -368,6 +399,8 @@ pub unsafe extern "C" fn hotty_host_new(cfg: *const HottyConfig) -> *mut HottyHo
         hyperlink: None,
         selected: None,
         hit: None,
+        loops: None,
+        loops_off: None,
     }))
 }
 
@@ -555,24 +588,63 @@ pub unsafe extern "C" fn hotty_host_redeliver(h: *mut HottyHost, surface: *const
 pub unsafe extern "C" fn hotty_host_render(h: *mut HottyHost, ctx: *mut c_void, cb: HottyFrameFn) {
     guard_at(h, (), Home::None, |h| {
         let t0 = trace::now();
-        h.host.render_dirty(&mut |name, frame, damage| {
-            let Ok(name) = CString::new(name) else { return };
-            let (rects, full): (Vec<HottyRect>, bool) = match damage {
-                Damage::Full => (vec![rect(frame.full())], true),
-                Damage::Rects(rs) => (rs.iter().map(|r| rect(*r)).collect(), false),
+        let to = h.loops.or(h.loops_off.take());
+        let mut loops = |name: &str, handed: &[crate::Handed]| {
+            let Some(f) = to else { return false };
+            let Ok(name) = CString::new(name) else {
+                return false;
             };
-            cb(
-                ctx,
-                name.as_ptr(),
-                frame.width,
-                frame.height,
-                frame.rgba.as_ptr(),
-                frame.width as usize * 4,
-                rects.as_ptr(),
-                rects.len(),
-                full,
-            );
-        });
+            let images: Vec<Vec<*const u8>> = handed
+                .iter()
+                .map(|l| l.images.iter().map(|i| i.as_ptr()).collect())
+                .collect();
+            let out: Vec<HottyLoop> = handed
+                .iter()
+                .zip(&images)
+                .map(|(l, images)| HottyLoop {
+                    rect: rect(l.rect),
+                    period: l.period,
+                    now: l.now,
+                    fade: l.fade,
+                    nimages: images.len(),
+                    images: images.as_ptr(),
+                    nkeys: l.at.len(),
+                    at: l.at.as_ptr(),
+                    index: if l.fade {
+                        std::ptr::null()
+                    } else {
+                        l.index.as_ptr()
+                    },
+                    weight: if l.fade {
+                        l.weight.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                })
+                .collect();
+            f(ctx, name.as_ptr(), out.as_ptr(), out.len())
+        };
+        h.host.render_dirty_loops(
+            &mut |name, frame, damage| {
+                let Ok(name) = CString::new(name) else { return };
+                let (rects, full): (Vec<HottyRect>, bool) = match damage {
+                    Damage::Full => (vec![rect(frame.full())], true),
+                    Damage::Rects(rs) => (rs.iter().map(|r| rect(*r)).collect(), false),
+                };
+                cb(
+                    ctx,
+                    name.as_ptr(),
+                    frame.width,
+                    frame.height,
+                    frame.rgba.as_ptr(),
+                    frame.width as usize * 4,
+                    rects.as_ptr(),
+                    rects.len(),
+                    full,
+                );
+            },
+            &mut loops,
+        );
         trace::span("blitz.render", t0, &[]);
     })
 }
@@ -1430,6 +1502,26 @@ pub unsafe extern "C" fn hotty_host_set_backdrops(h: *mut HottyHost, on: bool) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_set_reduced_motion(h: *mut HottyHost, reduce: bool) {
     guard(h, (), |h| h.host.set_reduced_motion(reduce))
+}
+
+/// The terminal plays loops itself (Host::set_hand_over): `hotty_host_render`
+/// hands a surface's over through `f` once they are seen whole, and takes
+/// them off through it before anything else of the surface is drawn. NULL,
+/// as a host starts: hotty-blitz draws them; turned off, the old `f`
+/// hears what it played taken off at the next render.
+///
+/// # Safety
+/// `h` must be valid; `f`, when not NULL, callable until it is replaced
+/// and one more render has run.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_loops(h: *mut HottyHost, f: Option<HottyLoopsFn>) {
+    guard(h, (), |h| {
+        if f.is_none() && h.loops.is_some() {
+            h.loops_off = h.loops;
+        }
+        h.loops = f;
+        h.host.set_hand_over(f.is_some());
+    })
 }
 
 /// The refresh rate of the display the terminal's window is on, in

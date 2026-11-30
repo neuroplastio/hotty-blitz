@@ -518,6 +518,130 @@ impl Loops {
         }
         out
     }
+
+    /// What the regions keep, for an embedder to play itself from document
+    /// time `t` on, as `draw` would draw it: `None` when one cannot be
+    /// played as `Handed` says (a fade with neither end opaque), or there
+    /// are none.
+    pub(crate) fn handed(&self, t: f64) -> Option<Vec<Handed<'_>>> {
+        if self.regions.is_empty() {
+            return None;
+        }
+        self.regions.iter().map(|r| r.handed(t)).collect()
+    }
+}
+
+/// A region of a surface's frame that repeats, handed to the embedder to
+/// play (`hotty_loop` in the C ABI, which says what each field means).
+pub struct Handed<'a> {
+    pub rect: Rect,
+    pub period: f64,
+    /// Seconds into the period at the document time it was handed at.
+    pub now: f64,
+    pub fade: bool,
+    pub images: Vec<&'a [u8]>,
+    /// Seconds into the period of each key.
+    pub at: Vec<f64>,
+    /// A flipbook's: the image each key shows.
+    pub index: Vec<u32>,
+    /// A fade's: the opacity of `images[1]` over `images[0]` at each key.
+    pub weight: Vec<f32>,
+}
+
+impl Region {
+    fn handed(&self, t: f64) -> Option<Handed<'_>> {
+        let period = self.period;
+        let mut out = Handed {
+            rect: self.rect,
+            period,
+            now: t.rem_euclid(period),
+            fade: false,
+            images: Vec::new(),
+            at: Vec::new(),
+            index: Vec::new(),
+            weight: Vec::new(),
+        };
+        match &self.kind {
+            Kind::Frames(frames) => {
+                let (at, index) = flipbook(frames.iter().map(|f| f.0), period)?;
+                out.images = frames.iter().map(|f| f.1.as_slice()).collect();
+                out.at = at;
+                out.index = index;
+            }
+            Kind::Fade(f) => {
+                let (lo, hi) = (f.lo.as_ref()?, f.hi.as_ref()?);
+                // The opaque one goes over: at opacity u over the other it
+                // is the blend `draw` makes, whatever lies under the frame.
+                let (under, over, flip) = if opaque(&hi.1) {
+                    (lo, hi, false)
+                } else if opaque(&lo.1) {
+                    (hi, lo, true)
+                } else {
+                    return None;
+                };
+                out.fade = true;
+                out.images = vec![under.1.as_slice(), over.1.as_slice()];
+                let u = |a: f32| {
+                    let u = weight(lo.0, hi.0, a);
+                    if flip { 1.0 - u } else { u }
+                };
+                let first = u(alpha_at(&f.alphas, 0.0, period));
+                if f.alphas.first().is_none_or(|s| s.0 > 0.0) {
+                    out.at.push(0.0);
+                    out.weight.push(first);
+                }
+                for s in &f.alphas {
+                    out.at.push(s.0);
+                    out.weight.push(u(s.1));
+                }
+                out.at.push(period);
+                out.weight.push(first);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// The keys that show, at each phase of `period`, the frame whose phase is
+/// the nearest (as `nearest` picks it): each key's start in seconds into
+/// the period, from 0 up, and the frame it shows. `None` with no frames.
+fn flipbook(phases: impl Iterator<Item = f64>, period: f64) -> Option<(Vec<f64>, Vec<u32>)> {
+    let phases: Vec<f64> = phases.collect();
+    let n = phases.len();
+    if n == 0 {
+        return None;
+    }
+    // Frame i shows from halfway between its phase and the one before it,
+    // around the period's end for the first.
+    let from = |i: usize| {
+        let before = if i == 0 {
+            phases[n - 1] - period
+        } else {
+            phases[i - 1]
+        };
+        ((before + phases[i]) / 2.0).rem_euclid(period)
+    };
+    let mut keys: Vec<(f64, u32)> = (0..n).map(|i| (from(i), i as u32)).collect();
+    keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The period starts in what the last of them shows.
+    if keys[0].0 > 0.0 {
+        let last = keys[n - 1].1;
+        keys.insert(0, (0.0, last));
+    }
+    // Of keys that start together, the last shows.
+    let mut out: Vec<(f64, u32)> = Vec::with_capacity(keys.len());
+    for k in keys {
+        match out.last_mut() {
+            Some(l) if l.0 == k.0 => *l = k,
+            _ => out.push(k),
+        }
+    }
+    Some(out.into_iter().unzip())
+}
+
+/// Whether every pixel of premultiplied RGBA pixels is opaque.
+fn opaque(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
 }
 
 impl Region {
@@ -1047,5 +1171,47 @@ fn union(a: Rect, b: Rect) -> Rect {
         y,
         w: (a.x + a.w).max(b.x + b.w) - x,
         h: (a.y + a.h).max(b.y + b.h) - y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame a flipbook's keys show at `phase`.
+    fn shown(at: &[f64], index: &[u32], phase: f64) -> u32 {
+        index[at.partition_point(|&a| a <= phase) - 1]
+    }
+
+    #[test]
+    fn a_flipbooks_keys_show_the_nearest_frame() {
+        let cases: &[(&[f64], f64)] = &[
+            (&[0.0, 0.25, 0.5, 0.75], 1.0),
+            (&[0.1, 0.3, 0.55, 0.9], 1.0),
+            (&[0.004, 0.011, 0.018], 0.021),
+            (&[0.4], 1.2),
+            (&[0.0, 1.0 / 144.0, 2.0 / 144.0], 3.0 / 144.0),
+        ];
+        for &(phases, period) in cases {
+            let (at, index) = flipbook(phases.iter().copied(), period).unwrap();
+            assert_eq!(at[0], 0.0, "{phases:?}");
+            assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+            assert!(*at.last().unwrap() < period);
+            for k in 0..2000 {
+                let phase = period * (k as f64 + 0.5) / 2000.0;
+                let want = nearest(phases.iter().copied(), phase, period).unwrap() as u32;
+                let got = shown(&at, &index, phase);
+                // At a boundary either neighbour is as near.
+                let tie = (circular(phases[want as usize], phase, period)
+                    - circular(phases[got as usize], phase, period))
+                .abs()
+                    < 1e-9;
+                assert!(
+                    got == want || tie,
+                    "{phases:?} at {phase}: {got}, not {want}"
+                );
+            }
+        }
+        assert!(flipbook(std::iter::empty(), 1.0).is_none());
     }
 }

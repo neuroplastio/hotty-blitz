@@ -111,9 +111,67 @@ bool hotty_host_has_dirty(const hotty_host *h);
  * hands the host input, and keep one timer. */
 int64_t hotty_host_next_frame(hotty_host *h);
 /* The next render delivers the surface's whole frame, for an adapter that
- * must show it anew and no longer has its pixels. */
+ * must show it anew and no longer has its pixels. Loops it played on the
+ * surface (hotty_host_set_loops) end with that, without a call. */
 void hotty_host_redeliver(hotty_host *h, const char *surface);
 void hotty_host_render(hotty_host *h, void *ctx, hotty_frame_fn cb);
+
+/* A surface's infinite CSS animations, handed to a terminal that plays
+ * them itself (hottyterm's docs/compositor.md, stage 2a): one region of
+ * the surface's frame that repeats every `period` seconds, seen through
+ * whole and checked against full paints. When the call is made it is
+ * `now` seconds into its period.
+ *
+ * A flipbook (!fade): key k shows images[index[k]] from at[k] seconds into
+ * the period until at[k + 1], the last key until the period ends; at[0] is
+ * 0 and the keys ascend. Each image is rect.w x rect.h premultiplied
+ * RGBA8, rect.w * 4 bytes a row: what the frame holds there at that
+ * phase, in place of the frame's pixels (not drawn over them).
+ *
+ * A fade: images[1] over images[0] at opacity weight[k] at at[k], linearly
+ * between keys; at[0] is 0 and at[nkeys - 1] is the period, with at[0]'s
+ * weight. images[1] is opaque on every pixel, so over images[0] at
+ * opacity u it is (1 - u) of images[0] and u of images[1], as hotty-blitz
+ * draws it. index is NULL.
+ *
+ * Every pointer is valid only during the call: copy what is kept. */
+typedef struct {
+  hotty_rect rect; /* in the surface's frame, device pixels */
+  double period;   /* seconds */
+  double now;      /* seconds into the period when the call is made */
+  bool fade;
+  size_t nimages;
+  const uint8_t *const *images;
+  size_t nkeys;
+  const double *at;      /* seconds into the period of each key */
+  const uint32_t *index; /* flipbook: the image key k shows */
+  const float *weight;   /* fade: images[1]'s opacity at key k */
+} hotty_loop;
+
+/* Called during hotty_host_render, with its ctx, after the surface's frame
+ * (when one is delivered). n > 0: an offer. Taken (true), the surface's
+ * frame stays what the last hotty_frame_fn delivered for it, and the
+ * terminal plays `loops` in it, each in place of the frame's pixels in its
+ * rect, until the next call for the surface; while it does, nothing plays
+ * on the surface in hotty-blitz, and hotty_host_next_frame asks for no
+ * frames for it. Not taken (false: the terminal cannot play loops on that
+ * surface, as a kitty image), hotty-blitz goes on drawing them, and offers
+ * them again once something else changes or the whole frame is delivered
+ * again (hotty_host_redeliver). n == 0: the terminal takes them off (the
+ * result is ignored); the surface's next frame follows in the same
+ * hotty_host_render, and the terminal shows the two together (one
+ * transaction), so no frame shows the loops stopped over stale pixels.
+ * Without a call, a surface loses its loops with its placement (removed,
+ * hidden, unplaced), and with hotty_host_redeliver, whose whole frame
+ * follows. */
+typedef bool (*hotty_loops_fn)(void *ctx, const char *surface, const hotty_loop *loops, size_t n);
+/* The terminal plays loops itself: hotty_host_render offers a surface's
+ * through `fn` once they are seen whole, and draws no frames of those it
+ * takes.
+ * NULL, as a new host starts: hotty-blitz draws them. Turned off while loops
+ * are handed over, the old fn hears n == 0 for each such surface at the
+ * next hotty_host_render. */
+void hotty_host_set_loops(hotty_host *h, hotty_loops_fn fn);
 /* What rendering and the terminal's settings found for the program, through
  * fx->reply: caps events (SPEC 4, 9) after hotty_host_configure,
  * hotty_host_set_network, hotty_host_set_passthrough, hotty_host_set_counts or

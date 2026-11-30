@@ -17,6 +17,7 @@ pub mod fonts;
 mod inlet;
 pub mod input;
 mod loops;
+pub use loops::Handed;
 mod menu;
 pub mod net;
 pub mod paint;
@@ -358,6 +359,11 @@ pub struct Host {
     /// Surfaces rendering on threads of their own (away.rs), out of
     /// `surfaces` until they are back.
     away: BTreeMap<String, away::Away>,
+    /// The embedder plays loops itself (`set_hand_over`).
+    hand_over: bool,
+    /// The surfaces whose loops it plays now: a surface replaced under the
+    /// same name has them taken off as the old one would.
+    handed: BTreeSet<String>,
     /// What the program sends, decoded, and the deltas for surfaces
     /// rendering away (`inlet`).
     pub(crate) inlet: inlet::Shared,
@@ -740,6 +746,8 @@ impl Host {
             css,
             surfaces: BTreeMap::new(),
             away: BTreeMap::new(),
+            hand_over: false,
+            handed: BTreeSet::new(),
             inlet: inlet::Shared::new(MAX_COMMAND_BYTES),
             ready: Vec::new(),
             own_renderers: HashMap::new(),
@@ -1152,6 +1160,23 @@ impl Host {
         }
     }
 
+    /// The embedder plays a surface's infinite animations itself once
+    /// they are seen whole (hottyterm's docs/compositor.md, stage 2a):
+    /// [`Host::render_dirty_loops`] hands them over rather than drawing
+    /// their frames. Off, as a host starts. Turned off, what it plays is
+    /// taken off at the next render.
+    pub fn set_hand_over(&mut self, on: bool) {
+        self.hand_over = on;
+        if !on {
+            for name in &self.handed {
+                if let Some(s) = self.surfaces.get_mut(name) {
+                    s.not_only_animation();
+                    s.set_dirty();
+                }
+            }
+        }
+    }
+
     pub fn set_refresh_rate(&mut self, millihertz: u32) {
         let frame = surface::interval_at(millihertz);
         if frame == self.frame {
@@ -1275,6 +1300,11 @@ impl Host {
         if let Some(s) = self.surfaces.get_mut(surface).filter(|s| s.placed) {
             s.redeliver = true;
             s.set_dirty();
+            // What the embedder played over the frame it lost goes with it,
+            // and it may take them again.
+            s.handed = false;
+            s.declined = false;
+            self.handed.remove(surface);
         }
     }
 
@@ -1517,6 +1547,31 @@ impl Host {
     /// longer than the budget (away.rs) renders on a thread of its own, and
     /// a later call delivers its frame.
     pub fn render_dirty(&mut self, out: &mut dyn FnMut(&str, &Frame, &Damage)) {
+        self.render_dirty_loops(out, &mut |_, _| false);
+    }
+
+    /// As [`Host::render_dirty`], and with [`Host::set_hand_over`] on, the
+    /// surfaces' loops through `loops` (`hotty_loops_fn` in the C ABI
+    /// says when): handed over once seen whole, and taken off (empty)
+    /// before anything else of the surface is drawn, in the render whose
+    /// frame shows it. `loops` says whether it took what it was handed;
+    /// what it did not take is drawn here, and offered again once something
+    /// else changes or the whole frame is delivered again.
+    pub fn render_dirty_loops(
+        &mut self,
+        out: &mut dyn FnMut(&str, &Frame, &Damage),
+        loops: &mut dyn FnMut(&str, &[Handed]) -> bool,
+    ) {
+        // A surface that lost its placement lost what was played over it.
+        for (name, s) in self.surfaces.iter_mut() {
+            s.hand_over = self.hand_over;
+            if s.handed && !s.placed {
+                s.handed = false;
+                self.handed.remove(name);
+            }
+        }
+        self.handed
+            .retain(|n| self.surfaces.get(n).is_some_and(|s| s.placed));
         self.drain_inlet();
         self.collect();
         let metrics = self.config.metrics;
@@ -1584,6 +1639,13 @@ impl Host {
                 if !((s.dirty || s.pipe_done()) && s.placed) {
                     return;
                 }
+                // Loops the embedder plays come off first: the frame this
+                // render delivers shows with that, so it draws here.
+                let took_off = self.handed.remove(name);
+                if took_off {
+                    s.handed = false;
+                    loops(name, &[]);
+                }
                 let moving = scrolling(&self.gesture, name, now);
                 // A surface owed a whole frame, as a new placement is, draws
                 // here: the embedder places it from this render's frame, and
@@ -1594,6 +1656,7 @@ impl Host {
                 );
                 let owed = s.redeliver || (s.frame.width, s.frame.height) != size;
                 if !owed
+                    && !took_off
                     && s.dirty
                     && budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b))
                 {
@@ -1622,6 +1685,16 @@ impl Host {
                     damage,
                     out,
                 );
+                if std::mem::take(&mut s.offer) {
+                    match s.handed_loops() {
+                        Some(h) if loops(name, &h) => {
+                            s.handed = true;
+                            s.loop_why = surface::Why::Handed;
+                            self.handed.insert(name.clone());
+                        }
+                        _ => s.declined = true,
+                    }
+                }
             }));
             match drawn {
                 Ok(()) => {}

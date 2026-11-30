@@ -404,6 +404,17 @@ pub(crate) struct Surface {
     /// Whether the last frame was played from `loops`, or why not: the
     /// trace's `blitz.deliver`.
     pub(crate) loop_why: Why,
+    /// Its loops go to the embedder once seen whole (`Host::set_hand_over`).
+    pub(crate) hand_over: bool,
+    /// They went: the embedder plays them, and nothing here asks for
+    /// frames for them until something else changes.
+    pub(crate) handed: bool,
+    /// This frame played them from memory: they are offered after it.
+    pub(crate) offer: bool,
+    /// The embedder did not take them, or they cannot be handed over: not
+    /// offered again until something else changes or the whole frame is
+    /// delivered again.
+    pub(crate) declined: bool,
     /// The document's base URL (SPEC §7.3), when it declares an absolute
     /// http(s) one, for the `url` of link clicks (SPEC §9). It grants nothing:
     /// this host fetches nothing from the network.
@@ -1039,6 +1050,10 @@ impl Surface {
             animated: Vec::new(),
             loops: Default::default(),
             loop_why: Why::Changed,
+            hand_over: false,
+            handed: false,
+            offer: false,
+            declined: false,
             anim_only: false,
             asked_rects: None,
             changed_rects: None,
@@ -1126,6 +1141,12 @@ impl Surface {
         self.anim_only = false;
     }
 
+    /// Its loops, to hand over: as far into their periods as the frame
+    /// being rendered is (its time, the clock's or a little ahead of it).
+    pub(crate) fn handed_loops(&self) -> Option<Vec<crate::loops::Handed<'_>>> {
+        self.loops.handed(self.doc_time())
+    }
+
     fn doc_time(&self) -> f64 {
         self.tick
             .saturating_duration_since(self.started)
@@ -1155,9 +1176,15 @@ impl Surface {
         } else {
             Why::Played
         };
+        if matches!(self.loop_why, Why::Changed | Why::Redeliver | Why::Viewport) {
+            self.declined = false;
+        }
         if self.loop_why != Why::Played {
             return None;
         }
+        // Drawn here as ever, and offered to the embedder after this frame
+        // (Host::render_dirty_loops): taken, nothing is drawn from then on.
+        self.offer = self.hand_over && !self.declined;
         let t0 = Instant::now();
         self.anim_only = false;
         self.dirty = false;
@@ -1199,7 +1226,7 @@ impl Surface {
     /// answers resolves again; when none is left it stops asking, and one
     /// paused stops too.
     fn css_due(&self) -> Option<Instant> {
-        if !self.doc.has_active_animations() || self.loops.still {
+        if !self.doc.has_active_animations() || self.loops.still || self.handed {
             return None;
         }
         let at = self.doc.next_animation_change()?;
@@ -6622,6 +6649,8 @@ pub(crate) enum Why {
     Watching = 5,
     /// Backing off after a stop (`blitz.loops.stop`).
     Waiting = 6,
+    /// Handed to the embedder, which plays it (`Host::set_hand_over`).
+    Handed = 7,
 }
 
 /// What a rectangle drawn from a shared recording costs besides its

@@ -501,3 +501,328 @@ fn a_change_away_from_the_loop_keeps_it() {
         assert!(worst <= 3, "frame {k}: {worst} off");
     }
 }
+
+/// A loop as the embedder is handed it, copied.
+#[derive(Clone)]
+struct Played {
+    rect: hotty_blitz::Rect,
+    period: f64,
+    now: f64,
+    fade: bool,
+    images: Vec<Vec<u8>>,
+    at: Vec<f64>,
+    index: Vec<u32>,
+    weight: Vec<f32>,
+}
+
+/// What a render told the embedder, in order: a frame of the surface, or
+/// its loops (empty: taken off).
+enum Told {
+    Frame,
+    Loops(Vec<Played>),
+}
+
+fn render_told(h: &mut Host) -> Vec<Told> {
+    render_taking(h, true)
+}
+
+/// As `render_told`, with the embedder taking what it is handed or not.
+fn render_taking(h: &mut Host, take: bool) -> Vec<Told> {
+    let told = std::cell::RefCell::new(Vec::new());
+    h.render_dirty_loops(
+        &mut |_, _, _| told.borrow_mut().push(Told::Frame),
+        &mut |_, handed| {
+            told.borrow_mut().push(Told::Loops(
+                handed
+                    .iter()
+                    .map(|l| Played {
+                        rect: l.rect,
+                        period: l.period,
+                        now: l.now,
+                        fade: l.fade,
+                        images: l.images.iter().map(|i| i.to_vec()).collect(),
+                        at: l.at.clone(),
+                        index: l.index.clone(),
+                        weight: l.weight.clone(),
+                    })
+                    .collect(),
+            ));
+            take
+        },
+    );
+    told.into_inner()
+}
+
+/// The surface's frame `dt` seconds after the loops were handed over, as
+/// an embedder plays them over `base`, the frame it had.
+fn play(base: &[u8], w: usize, loops: &[Played], dt: f64) -> Vec<u8> {
+    let mut out = base.to_vec();
+    for l in loops {
+        let phase = (l.now + dt).rem_euclid(l.period);
+        let (rw, rh) = (l.rect.w as usize, l.rect.h as usize);
+        let px = |x: usize, y: usize| ((l.rect.y as usize + y) * w + l.rect.x as usize + x) * 4;
+        if l.fade {
+            let k =
+                l.at.partition_point(|&a| a <= phase)
+                    .clamp(1, l.at.len() - 1);
+            let (a0, a1) = (l.at[k - 1], l.at[k]);
+            let u = l.weight[k - 1]
+                + (l.weight[k] - l.weight[k - 1]) * ((phase - a0) / (a1 - a0)) as f32;
+            for y in 0..rh {
+                for x in 0..rw {
+                    for c in 0..4 {
+                        let i = (y * rw + x) * 4 + c;
+                        let (under, over) = (l.images[0][i] as f32, l.images[1][i] as f32);
+                        out[px(x, y) + c] = (under + (over - under) * u).round() as u8;
+                    }
+                }
+            }
+        } else {
+            let k = l.at.partition_point(|&a| a <= phase) - 1;
+            let img = &l.images[l.index[k] as usize];
+            for y in 0..rh {
+                let at = px(0, y);
+                out[at..at + rw * 4].copy_from_slice(&img[y * rw * 4..(y + 1) * rw * 4]);
+            }
+        }
+    }
+    out
+}
+
+/// Hands `body`'s loops over once seen whole, then checks that nothing is
+/// drawn or asked for, and that what the embedder plays from them is, for
+/// a period of frames, what a full paint at the same moment paints.
+fn hands_over_as_painted(body: &str, cols: &str, rows: &str, period: Duration) {
+    let mut h = host();
+    h.set_hand_over(true);
+    h.handle(&cmd(&[("a", "doc"), ("s", "x")], &format!("{STYLE}{body}")));
+    h.handle(&cmd(
+        &[("a", "place"), ("s", "x"), ("c", cols), ("r", rows)],
+        "",
+    ));
+    render_told(&mut h);
+    let fi = h.frame_interval();
+    let per = (period.as_secs_f64() / fi.as_secs_f64()).round() as u32;
+    let mut t = Instant::now() + AHEAD;
+    let mut handed = None;
+    for _ in 0..4 * per {
+        t += fi;
+        h.animate(t);
+        for told in render_told(&mut h) {
+            match told {
+                Told::Loops(l) => {
+                    assert!(!l.is_empty(), "nothing was handed over to take off");
+                    assert!(handed.is_none(), "handed over twice");
+                    handed = Some((l, t));
+                }
+                Told::Frame => assert!(handed.is_none(), "a frame after the loops went"),
+            }
+        }
+        if handed.is_some() {
+            break;
+        }
+    }
+    let (loops, at) = handed.expect("handed over within four periods");
+    assert!(
+        h.next_frame().is_none(),
+        "frames asked for loops the embedder plays"
+    );
+    let base = h.frame("x").unwrap().rgba.clone();
+    let w = h.frame("x").unwrap().width as usize;
+    // Two periods on: still nothing drawn here.
+    for _ in 0..2 * per {
+        t += fi;
+        h.animate(t);
+        assert!(render_told(&mut h).is_empty());
+    }
+    // Off: taken off at the next render, with the surface's frame after.
+    h.set_hand_over(false);
+    t += fi;
+    h.animate(t);
+    let told = render_told(&mut h);
+    assert!(
+        matches!(told.as_slice(), [Told::Loops(l), Told::Frame] if l.is_empty()),
+        "taken off, then the frame"
+    );
+    for k in 0..per {
+        t += fi;
+        h.repaint();
+        h.animate(t);
+        render_told(&mut h);
+        let painted = &h.frame("x").unwrap().rgba;
+        let played = play(&base, w, &loops, (t - at).as_secs_f64());
+        let worst = played
+            .iter()
+            .zip(painted)
+            .enumerate()
+            .map(|(i, (a, b))| ((*a as i32 - *b as i32).abs(), i))
+            .max()
+            .unwrap();
+        assert!(
+            worst.0 <= 3,
+            "frame {k}: {} off at pixel ({}, {}) channel {}",
+            worst.0,
+            worst.1 / 4 % w,
+            worst.1 / 4 / w,
+            worst.1 % 4,
+        );
+    }
+}
+
+#[test]
+fn a_pulsing_dot_handed_over_plays_as_painted() {
+    hands_over_as_painted(
+        "<div class=bar><span class=dot></span><span>agent working</span></div>",
+        "30",
+        "2",
+        Duration::from_millis(400),
+    );
+}
+
+#[test]
+fn a_spinner_handed_over_plays_as_painted() {
+    hands_over_as_painted(
+        &format!("<div class=bar>{SPIN}<span>building</span></div>"),
+        "30",
+        "2",
+        Duration::from_millis(400),
+    );
+}
+
+#[test]
+fn typing_dots_handed_over_play_as_painted() {
+    hands_over_as_painted(
+        "<div class=bar><span class=t><i class=d1></i><i class=d2></i><i class=d3></i></span><span>typing</span></div>",
+        "30",
+        "2",
+        Duration::from_millis(400),
+    );
+}
+
+#[test]
+fn a_large_fade_handed_over_plays_as_painted() {
+    let minis: String = (0..3)
+        .map(|i| {
+            format!("<div class=mini><div class=tint></div><b>pane {i}</b><p>output line</p></div>")
+        })
+        .collect();
+    hands_over_as_painted(&minis, "40", "20", Duration::from_millis(800));
+}
+
+#[test]
+fn a_change_takes_handed_loops_off_before_its_frame() {
+    let mut h = host();
+    h.set_hand_over(true);
+    h.handle(&cmd(
+        &[("a", "doc"), ("s", "x")],
+        &format!("{STYLE}<div class=bar><span class=dot></span><span id=s>one</span></div>"),
+    ));
+    h.handle(&cmd(
+        &[("a", "place"), ("s", "x"), ("c", "30"), ("r", "2")],
+        "",
+    ));
+    render_told(&mut h);
+    let fi = h.frame_interval();
+    let mut t = Instant::now() + AHEAD;
+    let mut step = |h: &mut Host| {
+        t += fi;
+        h.animate(t);
+        render_told(h)
+    };
+    let handed = (0..200).any(|_| {
+        step(&mut h)
+            .iter()
+            .any(|e| matches!(e, Told::Loops(l) if !l.is_empty()))
+    });
+    assert!(handed, "handed over");
+    h.handle(&common::delta_cmd(
+        &[("s", "x")],
+        "text",
+        Some("s"),
+        None,
+        "two",
+    ));
+    let told = step(&mut h);
+    assert!(
+        matches!(told.as_slice(), [Told::Loops(l), Told::Frame] if l.is_empty()),
+        "taken off, then the frame"
+    );
+    // A new document under the same name takes them off too.
+    let again = (0..200).any(|_| {
+        step(&mut h)
+            .iter()
+            .any(|e| matches!(e, Told::Loops(l) if !l.is_empty()))
+    });
+    assert!(again, "handed over again");
+    h.handle(&cmd(
+        &[("a", "doc"), ("s", "x")],
+        &format!("{STYLE}<div class=bar><span class=dot></span><span>other</span></div>"),
+    ));
+    let told = step(&mut h);
+    assert!(
+        matches!(told.first(), Some(Told::Loops(l)) if l.is_empty()),
+        "a new document takes them off first"
+    );
+}
+
+#[test]
+fn loops_the_embedder_does_not_take_play_here() {
+    let mut h = host();
+    h.set_hand_over(true);
+    h.handle(&cmd(
+        &[("a", "doc"), ("s", "x")],
+        &format!("{STYLE}<div class=bar><span class=dot></span><span>agent working</span></div>"),
+    ));
+    h.handle(&cmd(
+        &[("a", "place"), ("s", "x"), ("c", "30"), ("r", "2")],
+        "",
+    ));
+    render_told(&mut h);
+    let fi = h.frame_interval();
+    let mut t = Instant::now() + AHEAD;
+    let mut offers = 0;
+    for _ in 0..200 {
+        t += fi;
+        h.animate(t);
+        offers += render_taking(&mut h, false)
+            .iter()
+            .filter(|e| matches!(e, Told::Loops(_)))
+            .count();
+    }
+    assert_eq!(offers, 1, "offered once, not again while nothing changes");
+    let before = h.loop_frames("x");
+    t += fi;
+    h.animate(t);
+    let told = render_taking(&mut h, false);
+    assert!(
+        matches!(told.as_slice(), [Told::Frame]),
+        "drawn from memory here"
+    );
+    assert_eq!(h.loop_frames("x"), before + 1);
+    // The whole frame again (the terminal made it a layer): offered again,
+    // and taken.
+    h.redeliver("x");
+    let mut taken = false;
+    for _ in 0..200 {
+        t += fi;
+        h.animate(t);
+        if render_told(&mut h)
+            .iter()
+            .any(|e| matches!(e, Told::Loops(l) if !l.is_empty()))
+        {
+            taken = true;
+            break;
+        }
+    }
+    assert!(taken, "offered again after the whole frame");
+    // Asked for the whole frame again while handed over: it ends without
+    // a call, and the frame comes whole.
+    h.redeliver("x");
+    t += fi;
+    h.animate(t);
+    let told = render_told(&mut h);
+    assert!(
+        matches!(told.as_slice(), [Told::Frame]),
+        "the frame, no take-off"
+    );
+}
