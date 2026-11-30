@@ -1775,11 +1775,11 @@ impl Host {
     /// it. Its frame goes out with the next render, and the deltas that
     /// waited for it are applied.
     pub(crate) fn home(&mut self, name: &str) {
-        let Some(a) = self.away.remove(name) else {
+        let Some(mut a) = self.away.remove(name) else {
             return;
         };
         let t0 = trace::now();
-        let moved = a.moved;
+        let moved = std::mem::take(&mut a.moved);
         let mut back = a.wait();
         let queued = self.inlet.lock().back(name);
         if let Some(b) = back.as_mut() {
@@ -1810,11 +1810,20 @@ impl Host {
         }
         let fx = self.commands(queued);
         self.owed.extend(fx);
-        if let Some((x, y, mods, count)) = moved
-            && self.surfaces.contains_key(name)
-        {
+        let paced = self.pacer.paced(name);
+        for (x, y, mods, count, meta) in moved {
+            if !self.surfaces.contains_key(name) {
+                break;
+            }
             let out = self.pointer_routed(name, PointerKind::Move, x, y, mods, count);
-            self.owed.extend(out.effects);
+            if paced {
+                // Paced now, with the move's own time, and passed out as
+                // it is: paced again, it would be held a second time.
+                let fx = self.pace_input(out.effects, meta);
+                self.pacer.pass(fx);
+            } else {
+                self.owed.extend(out.effects);
+            }
         }
     }
 
@@ -1865,11 +1874,17 @@ impl Host {
         y: f32,
         mods: Mods,
         count: u32,
+        meta: pace::Meta,
     ) -> bool {
+        const MOVES_MAX: usize = 4096;
+        let paced = self.pacer.paced(name);
         let Some(a) = self.away.get_mut(name) else {
             return false;
         };
-        a.moved = Some((x, y, mods, count));
+        if !paced || a.moved.len() >= MOVES_MAX {
+            a.moved.pop();
+        }
+        a.moved.push((x, y, mods, count, meta));
         true
     }
 
@@ -4412,6 +4427,79 @@ mod away_tests {
         assert_eq!(h.inlet.lock().queued("x"), Some(1));
         h.home_all();
         assert_eq!(h.text_rows("x").concat().trim(), "b");
+    }
+
+    /// A paced surface rendering away keeps every move of a precise drag,
+    /// with its device time, and sends them all once it is back.
+    #[test]
+    fn a_paced_surface_away_keeps_every_move_of_a_precise_drag() {
+        let mut h = host();
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x"), ("q", "2")],
+            b"<body style='margin:0'><div id=c data-on='drag path' data-steps='200 80' style='width:200px;height:80px'></div></body>",
+        );
+        send(
+            &mut h,
+            &[
+                ("a", "place"),
+                ("s", "x"),
+                ("c", "20"),
+                ("r", "4"),
+                ("P", "1"),
+                ("q", "2"),
+            ],
+            b"",
+        );
+        sizes(&mut h);
+        let at = |h: &mut Host, kind, x: f32, time: u32| {
+            let fx = h.pointer("x", kind, x, 40.0, Mods::default());
+            let meta = pace::Meta {
+                time: Some(time),
+                pressure: None,
+            };
+            h.pace_input(fx, meta)
+        };
+        at(&mut h, PointerKind::Move, 10.0, 1000);
+        at(&mut h, PointerKind::Down, 10.0, 1000);
+        at(&mut h, PointerKind::Move, 20.0, 1001);
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        h.surfaces.get_mut("x").unwrap().set_dirty();
+        sizes(&mut h);
+        assert!(h.away.contains_key("x"));
+        for k in 0..20u32 {
+            let meta = pace::Meta {
+                time: Some(1002 + k),
+                pressure: None,
+            };
+            assert!(h.move_if_away("x", 21.0 + k as f32, 40.0, Mods::default(), 0, meta));
+        }
+        h.home_all();
+        // The program answers: what was held goes out, every step in it.
+        let fx = h.handle(&Message::new(
+            [("a", "ready"), ("s", "x"), ("q", "2")]
+                .into_iter()
+                .collect(),
+            Vec::new(),
+        ));
+        let out = h.pace(fx);
+        let mut pts = Vec::new();
+        let mut sp = hotty::host::Splitter::with_max(MAX_COMMAND_BYTES);
+        for e in &out {
+            if let Effect::Reply(b) = e {
+                sp.feed(b, &mut |o| {
+                    if let hotty::host::Output::Command(c) = o
+                        && c.get("e") == Some("drag")
+                    {
+                        let v: serde_json::Value = rmp_serde::from_slice(&c.payload).unwrap();
+                        pts.extend(v["pts"].as_array().cloned().unwrap_or_default());
+                    }
+                });
+            }
+        }
+        let ts: Vec<i64> = pts.iter().map(|p| p[2].as_i64().unwrap()).collect();
+        // The step before it went away, then the twenty while it was.
+        assert_eq!(ts, (1..22).collect::<Vec<i64>>());
     }
 
     /// A delta of `var` ops: (element, property, value), with `q`.

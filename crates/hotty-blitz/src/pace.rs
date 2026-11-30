@@ -72,6 +72,16 @@ struct Held {
 }
 
 impl Pacer {
+    /// Whether surface `s` is paced.
+    pub fn paced(&self, s: &str) -> bool {
+        self.surfaces.contains_key(s)
+    }
+
+    /// Effects already paced, to go out first at the next [`Pacer::pace`].
+    pub fn pass(&mut self, effects: Vec<Effect>) {
+        self.released.extend(effects);
+    }
+
     pub fn any(&self) -> bool {
         !self.surfaces.is_empty() || !self.released.is_empty()
     }
