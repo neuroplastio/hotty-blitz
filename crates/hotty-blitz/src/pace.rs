@@ -283,11 +283,12 @@ impl Pacer {
 /// The window is the shortest answer latency lately over the program's
 /// pace, or a frame if that is longer: a far link holds that many rounds,
 /// and more would only queue in the program. The pace is measured from
-/// rounds out together: answers further apart than their rounds went
-/// show the program's pace; answers as far apart as their rounds show
-/// only that it keeps up, and count as a frame. With no pace measured
-/// lately, the window is two while the latency is over a frame, to
-/// measure one, and one otherwise.
+/// rounds out together: an answer later than the shortest latency waited
+/// in the program, so the gap since the answer before is its pace. While
+/// no answer waited lately, the program keeps up, and the window is the
+/// latency over a frame (two at least, so a round that waits shows), or
+/// one if the latency is under a frame. It grows by one an answer and
+/// shrinks at once.
 ///
 /// Answers are counted in order, one a round, but a program may read
 /// several rounds at once and answer them once. So what goes within a
@@ -301,18 +302,23 @@ pub struct Window {
     w: u32,
     /// The latest answer latencies, for their shortest.
     latencies: VecDeque<Duration>,
-    /// The program's pace, smoothed, and when it was last measured.
+    /// The program's latest paces, and the shortest with when it was last
+    /// measured: an answer paired with a round it didn't answer only
+    /// looks slower.
+    paces: VecDeque<Duration>,
     gap: Option<(Duration, Instant)>,
-    /// The last answer, and when its round went.
-    last_answer: Option<(Instant, Instant)>,
+    last_answer: Option<Instant>,
 }
 
 /// How many latencies the shortest is taken over.
 const LATENCIES: usize = 32;
+/// How many paces the shortest is taken over.
+const PACES: usize = 8;
 /// The most rounds in flight.
 const WINDOW_MAX: u32 = 16;
-/// How much further apart answers come than their rounds went before
-/// the program, not the link, sets their pace.
+/// How much later than the shortest latency an answer is before it waited
+/// in the program, at least: an eighth of the shortest is the link's
+/// jitter.
 const PACE_SLACK: Duration = Duration::from_millis(2);
 /// A gap older than this is measured again.
 const GAP_STALE: Duration = Duration::from_secs(5);
@@ -371,27 +377,27 @@ impl Window {
     pub fn answer(&mut self, now: Instant, frame: Duration) -> Option<u32> {
         self.expire(now, frame);
         let at = self.sent.pop_front()?;
-        self.latencies.push_back(now.duration_since(at));
+        let latency = now.duration_since(at);
+        self.latencies.push_back(latency);
         if self.latencies.len() > LATENCIES {
             self.latencies.pop_front();
         }
         // The round answered went before the last answer came: the two
         // were out together.
-        if let Some((prev, prev_at)) = self.last_answer.filter(|&(prev, _)| at < prev) {
-            let apart = now.duration_since(prev);
-            let g = if apart > at.duration_since(prev_at) + PACE_SLACK {
-                apart.max(frame)
-            } else {
-                frame
-            };
-            let smooth = match self.gap {
-                Some((old, _)) => (old * 3 + g) / 4,
-                None => g,
-            };
-            self.gap = Some((smooth, now));
+        if let Some(prev) = self.last_answer.filter(|&prev| at < prev) {
+            let base = self.base();
+            if latency > base + PACE_SLACK.max(base / 8) {
+                let g = now.duration_since(prev).max(frame);
+                self.paces.push_back(g);
+                if self.paces.len() > PACES {
+                    self.paces.pop_front();
+                }
+                let shortest = self.paces.iter().min().copied().unwrap_or(g);
+                self.gap = Some((shortest, now));
+            }
         }
-        self.last_answer = Some((now, at));
-        let w = self.target(now, frame);
+        self.last_answer = Some(now);
+        let w = self.target(now, frame).min(self.w.max(1) + 1);
         (w != self.w).then(|| {
             self.w = w;
             w
@@ -404,11 +410,12 @@ impl Window {
 
     fn target(&self, now: Instant, frame: Duration) -> u32 {
         let base = self.base();
+        let over = |d: Duration| (base.as_secs_f64() / d.as_secs_f64()).round() as u32;
         match self.gap {
             Some((gap, at)) if now.duration_since(at) < GAP_STALE && !gap.is_zero() => {
-                ((base.as_secs_f64() / gap.as_secs_f64()).round() as u32).clamp(1, WINDOW_MAX)
+                over(gap).clamp(1, WINDOW_MAX)
             }
-            _ if base > frame => 2,
+            _ if base > frame => over(frame).clamp(2, WINDOW_MAX),
             _ => 1,
         }
     }
@@ -537,29 +544,40 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// Rounds sent whenever there is room, at most one a frame, answered
-    /// `latency` after they went but no closer than `pace` apart; the
-    /// window after `run`.
-    fn settle(latency: Duration, pace: Duration, run: Duration) -> u32 {
+    /// The window after `run`, rounds sent whenever there is room, at
+    /// most one a frame, to a program `oneway` away that reads every round
+    /// arrived, handles them in `service`, and answers once.
+    fn settle(oneway: Duration, service: Duration, run: Duration) -> (u32, Duration) {
         let t0 = Instant::now();
         let mut w = Window::default();
+        let mut arriving: VecDeque<Instant> = VecDeque::new();
         let mut answers: VecDeque<Instant> = VecDeque::new();
-        let mut last_answer = t0;
+        let mut busy_until = t0;
+        let mut worst = Duration::ZERO;
         let mut now = t0;
         while now < t0 + run {
             while answers.front().is_some_and(|&a| a <= now) {
                 answers.pop_front();
                 w.answer(now, FRAME);
             }
+            if now >= busy_until && arriving.front().is_some_and(|&a| a <= now) {
+                // Everything arrived is read at once; the oldest waited
+                // longest.
+                let first = arriving.pop_front().unwrap();
+                worst = worst.max(now - first);
+                while arriving.front().is_some_and(|&a| a <= now) {
+                    arriving.pop_front();
+                }
+                busy_until = now + service;
+                answers.push_back(busy_until + oneway);
+            }
             if w.room(now, FRAME) {
                 w.send(now, FRAME);
-                let a = (now + latency).max(last_answer + pace);
-                last_answer = a;
-                answers.push_back(a);
+                arriving.push_back(now + oneway);
             }
             now += ms(1);
         }
-        w.w.max(1)
+        (w.w.max(1), worst)
     }
 
     #[test]
@@ -589,23 +607,32 @@ mod tests {
 
     #[test]
     fn a_near_program_that_keeps_up_has_one_round_out() {
-        assert_eq!(settle(ms(3), ms(2), ms(2000)), 1);
+        assert_eq!(settle(ms(1), ms(3), ms(3000)).0, 1);
     }
 
     #[test]
     fn a_near_slow_program_has_one_round_out() {
-        assert_eq!(settle(ms(52), ms(50), ms(4000)), 1);
+        assert_eq!(settle(ms(1), ms(50), ms(3000)).0, 1);
+    }
+
+    #[test]
+    fn a_slower_program_than_its_link_queues_at_most_a_round() {
+        // 20 ms away and 60 ms a round: rounds must not wait in it.
+        let (w, worst) = settle(ms(20), ms(60), ms(5000));
+        assert!(w <= 2, "{w}");
+        assert!(worst < ms(60 * 2 + 17), "{worst:?}");
     }
 
     #[test]
     fn a_far_program_that_keeps_up_fills_the_link_a_round_a_frame() {
-        let w = settle(ms(163), ms(3), ms(4000));
+        let (w, _) = settle(ms(80), ms(3), ms(5000));
         assert!((9..=11).contains(&w), "{w}");
     }
 
     #[test]
     fn a_far_slow_program_gets_what_the_link_holds_at_its_pace() {
-        let w = settle(ms(210), ms(50), ms(4000));
+        let (w, worst) = settle(ms(80), ms(50), ms(5000));
         assert!((3..=5).contains(&w), "{w}");
+        assert!(worst < ms(50 * 2 + 17), "{worst:?}");
     }
 }
