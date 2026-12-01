@@ -51,10 +51,10 @@ pub(crate) struct Away {
     done: Arc<AtomicBool>,
     /// It had the keyboard when it went: keys wait for it.
     pub focused: bool,
-    /// The pointer's moves over it while it was away: the latest only,
-    /// or every one with its device's time on a paced surface, whose
-    /// precise drags carry each step (pace.rs).
-    pub moved: Vec<(f32, f32, crate::Mods, u32, crate::pace::Meta)>,
+    /// The pointer's and its dragging fingers' moves over it while it was
+    /// away: each one's latest, or every one with its device's time on a
+    /// paced surface, whose precise drags carry each step (pace.rs).
+    pub moved: Vec<(crate::PointerInput, crate::pace::Meta)>,
 }
 
 /// A surface back from rendering away.
