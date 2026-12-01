@@ -48,10 +48,13 @@ pub enum Detail {
         count: Option<u32>,
     },
     /// `press`: where the element `t` names is, and the modifier keys
-    /// held; each is left out when the press has none.
+    /// held; each is left out when the press has none. A tap's has its
+    /// steps in `t` when `t` has `data-steps` (V11, provisional).
     Press {
         area: Option<Area>,
         mods: Option<u8>,
+        x: Option<u64>,
+        y: Option<u64>,
     },
     /// A context menu or auxiliary click (SPEC §9).
     PointerButton {
@@ -205,9 +208,21 @@ pub fn event(
             e.value = value.clone();
             e.count = *count;
         }
-        Detail::Press { area: a, mods: m } => {
+        Detail::Press {
+            area: a,
+            mods: m,
+            x,
+            y,
+        } => {
             e.area = a.as_ref().map(area);
             e.mods = mods(m);
+            if x.is_some() || y.is_some() {
+                e.drag = Some(hotty::Drag {
+                    x: step(x),
+                    y: step(y),
+                    ..Default::default()
+                });
+            }
         }
         Detail::PointerButton {
             area: a,

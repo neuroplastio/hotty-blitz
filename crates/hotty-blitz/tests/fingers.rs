@@ -425,3 +425,49 @@ fn the_media_features_follow_the_devices_pointers() {
     h.set_pointers(Pointers::default());
     assert_eq!(pixel(&mut h), Some((0, 0, 0)));
 }
+
+/// Surface x, 30×8 cells, placed with `p=1`, showing `body`.
+fn pressing(body: &str) -> Host {
+    let mut h = host();
+    h.handle(&cmd(&[("a", "q"), ("v", "0.10")], ""));
+    let html = format!("<style>body{{margin:0}}div{{position:absolute}}</style>{body}");
+    h.handle(&cmd(&[("a", "doc"), ("s", "x"), ("q", "2")], &html));
+    h.handle(&cmd(
+        &[
+            ("a", "place"),
+            ("s", "x"),
+            ("c", "30"),
+            ("r", "8"),
+            ("p", "1"),
+            ("q", "2"),
+        ],
+        "",
+    ));
+    h.render_dirty(&mut |_, _, _| {});
+    h
+}
+
+#[test]
+fn a_taps_press_carries_its_steps_in_an_element_with_data_steps() {
+    let doc = "<div id=c data-on=drag data-steps='20 8' \
+               style='touch-action:none;width:200px;height:80px'></div>";
+    let mut h = pressing(doc);
+    finger(&mut h, 1, Phase::Down, (55.0, 30.0));
+    let (_, ev) = finger(&mut h, 1, Phase::Up, (55.0, 30.0));
+    let press: Vec<_> = ev.iter().filter(|(e, _, _)| e == "press").collect();
+    assert_eq!(press.len(), 1, "{ev:?}");
+    let (_, t, b) = press[0];
+    assert_eq!(t, "c");
+    assert_eq!((&b["x"], &b["y"]), (&json!(6), &json!(3)), "{b}");
+    assert!(!ev.iter().any(|(e, _, _)| e == "dragstart"), "{ev:?}");
+}
+
+#[test]
+fn a_taps_press_has_no_steps_without_data_steps() {
+    let doc = "<div id=c data-on=drag style='touch-action:none;width:200px;height:80px'></div>";
+    let mut h = pressing(doc);
+    finger(&mut h, 1, Phase::Down, (55.0, 30.0));
+    let (_, ev) = finger(&mut h, 1, Phase::Up, (55.0, 30.0));
+    let (_, _, b) = ev.iter().find(|(e, _, _)| e == "press").expect("a press");
+    assert!(b.get("x").is_none() && b.get("y").is_none(), "{b}");
+}

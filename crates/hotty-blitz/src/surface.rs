@@ -3396,13 +3396,26 @@ impl Surface {
             }
             node = self.doc.get_node(n).and_then(|x| x.parent);
         }
+        // A tap's step in the target, when it has `data-steps`: a canvas
+        // that takes drags hears where a tap was (V11, provisional).
+        let steps = match self.pointer_at {
+            Some((x, y)) if self.tapping && !target.is_empty() => {
+                let counts = self.counts_of(&target);
+                (counts != (0, 0))
+                    .then(|| self.steps_at(&target, counts, x, y))
+                    .flatten()
+            }
+            _ => None,
+        };
+        let (x, y) = steps.map_or((None, None), |s| (s.x, s.y));
         // Where the element is (SPEC §9: `area`), and the keys held; a press
         // on no element with an id, with none held, has no detail.
         let mods = mods.bits();
+        let some = area.is_some() || mods.is_some() || x.is_some() || y.is_some();
         Some(Event {
             kind: "press",
             target,
-            detail: (area.is_some() || mods.is_some()).then_some(Detail::Press { area, mods }),
+            detail: some.then_some(Detail::Press { area, mods, x, y }),
         })
     }
 
