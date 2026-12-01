@@ -1191,6 +1191,7 @@ impl Host {
             return;
         }
         self.frame = frame;
+        self.pacer.set_frame(frame);
         let own = self.menu.shown.as_mut().map(|(_, s)| s);
         for s in self.surfaces.values_mut().chain(own) {
             s.set_frame_interval(frame);
