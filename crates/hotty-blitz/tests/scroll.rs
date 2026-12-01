@@ -770,3 +770,55 @@ fn a_zero_wheel_does_not_claim_the_vertical_route_over_cells() {
     assert!(!h.wheel("", 0.0, 0.0, 0.0, 0.0, m).taken);
     assert!(h.wheel("x", 10.0, 10.0, 0.0, 15.0, m).taken);
 }
+
+/// Dark pixels of the frame in rows `y0..y1` of device pixels.
+fn ink(h: &Host, y0: u32, y1: u32) -> usize {
+    let f = h.frame("x").unwrap();
+    f.rgba
+        .chunks(4)
+        .enumerate()
+        .filter(|(i, p)| {
+            let y = (*i as u32) / f.width;
+            (y0..y1).contains(&y) && p[0] < 100 && p[1] < 100 && p[2] < 100
+        })
+        .count()
+}
+
+#[test]
+fn a_textarea_grown_to_fit_its_text_shows_its_first_line() {
+    // A text box sized to its text, as a whiteboard's is: Enter puts the
+    // caret on a second line the one-line box scrolls to, then the program
+    // grows the box to two lines, which fit with no scroll.
+    let mut h = host();
+    place(
+        &mut h,
+        None,
+        "<style>body{margin:0;background:#fff}\
+         textarea{display:block;border:0;padding:0;margin:0;resize:none;\
+         font:16px/20px monospace;color:#000;background:#fff;\
+         width:180px;height:20px;overflow:hidden;white-space:pre}</style>\
+         <textarea id=t wrap=off></textarea>",
+        "20",
+        "4",
+    );
+    h.handle(&cmd(
+        &[("a", "focus"), ("s", "x"), ("t", "t"), ("q", "2")],
+        "",
+    ));
+    render(&mut h);
+    for c in "hello world".chars() {
+        key(&mut h, KeyName::Char(c.to_string()));
+    }
+    key(&mut h, KeyName::Enter);
+    render(&mut h);
+    h.handle(&delta_cmd(
+        &[("a", "delta"), ("s", "x"), ("q", "2")],
+        "attr",
+        Some("t"),
+        Some("style"),
+        "height:40px",
+    ));
+    render(&mut h);
+    assert!(ink(&h, 0, 20) > 20, "the first line is shown");
+    assert_eq!(differs_from_a_full_paint(&mut h), 0);
+}

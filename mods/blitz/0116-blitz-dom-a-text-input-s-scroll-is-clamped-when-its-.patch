@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Tue, 1 Dec 2026 20:53:18 +0100
+Subject: [PATCH] blitz-dom: a text input's scroll is clamped when its box
+ changes, as an element's is
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ packages/blitz-dom/src/scrolling.rs | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/packages/blitz-dom/src/scrolling.rs b/packages/blitz-dom/src/scrolling.rs
+index ef4164386..277137ea3 100644
+--- a/packages/blitz-dom/src/scrolling.rs
++++ b/packages/blitz-dom/src/scrolling.rs
+@@ -549,6 +549,26 @@ impl BaseDocument {
+         let root = self.try_root_element().map(|n| n.id);
+         let mut laid_out = std::mem::take(&mut self.unclamped);
+         laid_out.extend(self.geometry_changed.iter().copied());
++        // A text input's own scroll (its caret's) goes back to what its new
++        // box allows, as an element's does: a box grown to fit its text
++        // shows it all.
++        for &id in &laid_out {
++            if let Some(node) = self.nodes.get_mut(id) {
++                let (w, h) = (
++                    node.final_layout().content_box_width(),
++                    node.final_layout().content_box_height(),
++                );
++                if let Some(input) = node
++                    .element_data_mut()
++                    .and_then(|el| el.text_input_data_mut())
++                {
++                    let max = input.max_scroll_offset(w, h);
++                    if input.scroll_offset > max {
++                        input.scroll_offset = max;
++                    }
++                }
++            }
++        }
+         let mut targets: Vec<ScrollTarget> = laid_out
+             .into_iter()
+             .filter(|&id| {
