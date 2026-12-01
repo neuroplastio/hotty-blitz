@@ -859,13 +859,10 @@ pub unsafe extern "C" fn hotty_host_input(
     };
     guard_at(h, 0, Home::None, |h| {
         if let Some(name) = surface {
-            // A mouse's move over a surface rendering away waits for it
-            // there, the latest one only: the pointer's thread doesn't wait
-            // for the render.
-            if p.device != Device::Touch
-                && phase == Phase::Move
-                && h.host.move_if_away(name, p.x, p.y, p.mods, p.count, meta)
-            {
+            // A move of the mouse, or of a finger dragging on it, over a
+            // surface rendering away waits for it there: the pointer's
+            // thread doesn't wait for the render.
+            if phase == Phase::Move && h.host.move_if_away(name, &p, meta) {
                 return 2;
             }
             h.host.home(name);

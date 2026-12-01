@@ -265,6 +265,23 @@ impl Host {
         out
     }
 
+    /// Whether finger `id` drags on `surface`: the surface's, past the
+    /// slop, and in no gesture, so its moves only go to the surface.
+    pub(crate) fn finger_drags(&self, surface: &str, id: u64) -> bool {
+        let Some(f) = self.finger_at(id).map(|i| &self.fingers[i]) else {
+            return false;
+        };
+        f.touch == Touch::Surface
+            && !f.tap
+            && !f.idle
+            && !f.context_menu
+            && f.surface == surface
+            && !self
+                .recogniser
+                .as_ref()
+                .is_some_and(|g| g.members.contains(&id))
+    }
+
     fn finger_at(&self, id: u64) -> Option<usize> {
         self.fingers.iter().position(|f| f.id == id)
     }

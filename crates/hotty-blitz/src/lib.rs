@@ -1812,11 +1812,11 @@ impl Host {
         let fx = self.commands(queued);
         self.owed.extend(fx);
         let paced = self.pacer.paced(name);
-        for (x, y, mods, count, meta) in moved {
+        for (p, meta) in moved {
             if !self.surfaces.contains_key(name) {
                 break;
             }
-            let out = self.pointer_routed(name, PointerKind::Move, x, y, mods, count);
+            let out = self.input(Some(name), &p);
             if paced {
                 // Paced now, with the move's own time, and passed out as
                 // it is: paced again, it would be held a second time.
@@ -1866,26 +1866,28 @@ impl Host {
         self.away.contains_key(name)
     }
 
-    /// A pointer move over a surface rendering away: it waits there, the
-    /// latest one only. False when it is not away.
-    pub(crate) fn move_if_away(
-        &mut self,
-        name: &str,
-        x: f32,
-        y: f32,
-        mods: Mods,
-        count: u32,
-        meta: pace::Meta,
-    ) -> bool {
+    /// A move of the mouse, or of a finger dragging on the surface, over a
+    /// surface rendering away: it waits there, the latest of each pointer
+    /// only. False when it is not away, or for a finger the surface has
+    /// no drag of (a pan's or a gesture's, which the terminal hears of at
+    /// once).
+    pub(crate) fn move_if_away(&mut self, name: &str, p: &PointerInput, meta: pace::Meta) -> bool {
         const MOVES_MAX: usize = 4096;
+        if p.device == Device::Touch && !self.finger_drags(name, p.id) {
+            return false;
+        }
         let paced = self.pacer.paced(name);
         let Some(a) = self.away.get_mut(name) else {
             return false;
         };
-        if !paced || a.moved.len() >= MOVES_MAX {
+        if !paced {
+            a.moved.retain(|(q, _)| {
+                (q.device == Device::Touch) != (p.device == Device::Touch) || q.id != p.id
+            });
+        } else if a.moved.len() >= MOVES_MAX {
             a.moved.pop();
         }
-        a.moved.push((x, y, mods, count, meta));
+        a.moved.push((*p, meta));
         true
     }
 
@@ -4434,7 +4436,13 @@ mod away_tests {
                 time: Some(1002 + k),
                 pressure: None,
             };
-            assert!(h.move_if_away("x", 21.0 + k as f32, 40.0, Mods::default(), 0, meta));
+            let p = PointerInput {
+                phase: Phase::Move,
+                x: 21.0 + k as f32,
+                y: 40.0,
+                ..Default::default()
+            };
+            assert!(h.move_if_away("x", &p, meta));
         }
         h.home_all();
         // The program answers: what was held goes out, every step in it.
@@ -4462,6 +4470,63 @@ mod away_tests {
         let ts: Vec<i64> = pts.iter().map(|p| p[2].as_i64().unwrap()).collect();
         // The step before it went away, then the twenty while it was.
         assert_eq!(ts, (1..22).collect::<Vec<i64>>());
+    }
+
+    /// A finger dragging on a surface rendering away waits for it there,
+    /// as the mouse does: its latest move is kept and goes once it is
+    /// back. A finger the surface doesn't drag isn't kept.
+    #[test]
+    fn a_dragging_finger_waits_for_a_surface_away() {
+        let mut h = host();
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x"), ("q", "2")],
+            b"<body style='margin:0'><div id=c data-on='drag' style='touch-action:none;width:200px;height:80px'></div></body>",
+        );
+        send(
+            &mut h,
+            &[
+                ("a", "place"),
+                ("s", "x"),
+                ("c", "20"),
+                ("r", "4"),
+                ("q", "2"),
+            ],
+            b"",
+        );
+        sizes(&mut h);
+        let finger = |id: u64, phase: Phase, x: f32| PointerInput {
+            device: Device::Touch,
+            id,
+            phase,
+            x,
+            y: 40.0,
+            ..Default::default()
+        };
+        h.input(Some("x"), &finger(7, Phase::Down, 10.0));
+        let o = h.input(Some("x"), &finger(7, Phase::Move, 60.0));
+        assert_eq!(o.touch, Touch::Surface);
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        h.surfaces.get_mut("x").unwrap().set_dirty();
+        sizes(&mut h);
+        assert!(h.away.contains_key("x"));
+        let meta = pace::Meta::default();
+        for x in [70.0, 80.0, 90.0] {
+            assert!(h.move_if_away("x", &finger(7, Phase::Move, x), meta));
+        }
+        assert!(!h.move_if_away("x", &finger(8, Phase::Move, 50.0), meta));
+        let mouse = PointerInput {
+            phase: Phase::Move,
+            x: 30.0,
+            y: 40.0,
+            ..Default::default()
+        };
+        assert!(h.move_if_away("x", &mouse, meta));
+        let kept: Vec<(u64, f32)> = h.away["x"].moved.iter().map(|(p, _)| (p.id, p.x)).collect();
+        assert_eq!(kept, [(7, 90.0), (0, 30.0)]);
+        h.home_all();
+        let f = h.fingers.iter().find(|f| f.id == 7).unwrap();
+        assert_eq!(f.at, (90.0, 40.0));
     }
 
     /// A delta of `var` ops: (element, property, value), with `q`.
