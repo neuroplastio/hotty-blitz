@@ -407,6 +407,34 @@ impl Loops {
         );
     }
 
+    /// Whether it keeps nothing: a watch from here starts from scratch.
+    pub(crate) fn keeps_nothing(&self) -> bool {
+        self.regions.is_empty()
+    }
+
+    /// Whether watching `animated` from nothing kept would stop at its
+    /// first frame on what the document alone says, as `observe` decides
+    /// it: an animation whose period is unknown (`timing`), or regions
+    /// that meet with no common period (`period`). Then it stops at
+    /// document time `t` with no frame painted to watch, and backs off as
+    /// after any stop: a surface whose loops can never be kept (orbits
+    /// whose periods never line up) is not painted on the frame's thread
+    /// once a second to find that out again. `w` and `h` are the frame's.
+    pub(crate) fn stop_if_doomed(
+        &mut self,
+        doc: &BaseDocument,
+        animated: &[NodeId],
+        t: f64,
+        scale: f64,
+        (w, h): (u32, u32),
+    ) -> bool {
+        let why = doomed(doc, animated, scale, w, h);
+        if let Some(why) = why {
+            self.stop(t, why);
+        }
+        why.is_some()
+    }
+
     /// Whether it is backing off after a stop at document time `t`.
     pub(crate) fn waiting(&self, t: f64) -> bool {
         t < self.retry_at
@@ -965,6 +993,61 @@ fn whole_timing(doc: &BaseDocument) -> Option<(f64, f64)> {
         }
     }
     Some((period?, most))
+}
+
+/// `Loops::stop_if_doomed`'s reason: those of `observe`'s checks that need
+/// no pixels, on regions grown from nothing.
+fn doomed(
+    doc: &BaseDocument,
+    animated: &[NodeId],
+    scale: f64,
+    w: u32,
+    h: u32,
+) -> Option<&'static str> {
+    let mut timed = Vec::with_capacity(animated.len());
+    for &id in animated {
+        if names_animation(doc, id) {
+            timed.push(id);
+        } else {
+            timed.extend(pseudo_animated(doc, id));
+        }
+    }
+    let mut regions: Vec<(Rect, f64)> = Vec::new();
+    for id in timed {
+        let Some((period, _)) = timing(doc, id) else {
+            return Some("timing");
+        };
+        let Some(rect) =
+            paint::extent(doc, id, scale).and_then(|d| d.to_rect((EDGE * scale).ceil(), w, h))
+        else {
+            continue;
+        };
+        match regions.iter_mut().find(|r| overlap(r.0, rect)) {
+            Some(r) => {
+                let Some(p) = lcm(r.1, period) else {
+                    return Some("period");
+                };
+                *r = (union(r.0, rect), p);
+            }
+            None => regions.push((rect, period)),
+        }
+    }
+    // Regions grown into each other are one.
+    let mut i = 0;
+    while i < regions.len() {
+        let Some(j) = (i + 1..regions.len()).find(|&j| overlap(regions[i].0, regions[j].0)) else {
+            i += 1;
+            continue;
+        };
+        let other = regions.swap_remove(j);
+        let r = &mut regions[i];
+        let Some(p) = lcm(r.1, other.1) else {
+            return Some("period");
+        };
+        *r = (union(r.0, other.0), p);
+        i = 0;
+    }
+    None
 }
 
 /// Whether the node's style names an animation: else only a transition

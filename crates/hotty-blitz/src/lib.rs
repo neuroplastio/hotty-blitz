@@ -4168,6 +4168,45 @@ mod away_tests {
     }
 
     #[test]
+    fn loops_that_can_never_be_kept_are_not_painted_inline_to_find_out() {
+        // Two orbits over each other whose periods never line up: the loop
+        // cache can keep neither, which the document alone says. A surface
+        // that renders away then pipes every frame, rather than painting
+        // one on the frame's thread each time the cache would try again.
+        let mut h = host();
+        h.set_refresh_rate(60_000);
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<style>body{margin:0;background:#123}\
+              @keyframes r{to{transform:rotate(360deg)}}\
+              b{position:absolute;left:20px;top:20px;width:30px;height:8px;background:#6c6}</style>\
+              <b style='animation:r 997ms linear infinite'></b>\
+              <b style='animation:r 1009ms linear infinite'></b>",
+        );
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "4")],
+            b"",
+        );
+        sizes(&mut h);
+        let fi = h.frame_interval();
+        let mut t = std::time::Instant::now() + Duration::from_secs(3600);
+        // Ten seconds, slow: every frame renders away. Without knowing,
+        // the cache would try at 0, 1, 3 and 7 s.
+        for _ in 0..600 {
+            t += fi;
+            h.costs.insert("x".into(), Duration::from_secs(1));
+            h.animate(t);
+            sizes(&mut h);
+            h.home_all();
+        }
+        let s = &h.surfaces["x"];
+        assert!(s.pipes_sent() > 500, "{} piped", s.pipes_sent());
+        assert_eq!(s.inline_paints, 0);
+    }
+
+    #[test]
     fn a_piped_surface_draws_what_a_plain_one_does() {
         let doc: &[u8] = b"<body style='margin:0;background:#123'>\
             <p id=p style='color:#fff;font:20px sans-serif;margin:0'>a</p>\

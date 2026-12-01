@@ -326,6 +326,10 @@ pub(crate) struct Surface {
     pub(crate) shared_paints: u32,
     #[cfg(test)]
     pub(crate) union_paints: u32,
+    /// Frames of a surface that could pipe painted on the render's own
+    /// thread instead.
+    #[cfg(test)]
+    pub(crate) inline_paints: u32,
     viewport: (u32, u32, f32, bool, Media),
     /// The user's `prefers-reduced-motion` (Host::set_reduced_motion) and
     /// the device's pointers (Host::set_pointers): the viewport takes them
@@ -1023,6 +1027,8 @@ impl Surface {
             shared_paints: 0,
             #[cfg(test)]
             union_paints: 0,
+            #[cfg(test)]
+            inline_paints: 0,
             viewport: (w, h, m.scale, dark, media),
             media,
             frame_interval,
@@ -1675,10 +1681,19 @@ impl Surface {
         let can_pipe = self.piped.is_some()
             && !never
             && (always || !self.doc.has_active_animations() || self.loops.waiting(self.doc_time()));
-        if !can_pipe {
+        // A watch that starts from nothing kept may be one the document
+        // alone ends (`Loops::stop_if_doomed`): that is known after the
+        // resolve, so till then the frame may still pipe. Nothing kept,
+        // nothing is drawn from memory before it.
+        let deferred = !can_pipe && self.piped.is_some() && !never && self.loops.keeps_nothing();
+        if !can_pipe && !deferred {
             self.reclaim();
         }
-        let mut drained = if can_pipe { None } else { self.drain() };
+        let mut drained = if can_pipe || deferred {
+            None
+        } else {
+            self.drain()
+        };
         if w == 0 || h == 0 {
             return drained;
         }
@@ -1753,6 +1768,12 @@ impl Surface {
         // watches each frame's pixels with its document, waits: a frame
         // pipes only while it backs off. A move of the pixels (`blit`)
         // needs the last frame's.
+        let t = self.doc_time();
+        let can_pipe = can_pipe
+            || deferred
+                && self
+                    .loops
+                    .stop_if_doomed(&self.doc, &self.animated, t, scale, (w, h));
         let piped = can_pipe
             && !redeliver
             && self.frame.width == w
@@ -1761,6 +1782,10 @@ impl Surface {
         if !piped {
             drained = merge(drained, self.drain());
             self.reclaim();
+            #[cfg(test)]
+            {
+                self.inline_paints += self.piped.is_some() as u32;
+            }
         }
         let sent = self.pipe.as_ref().map_or(0, |p| p.sent);
         let out = self.paint_damage(
