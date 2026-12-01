@@ -150,7 +150,7 @@ impl Pacer {
             }
             if !p.held.is_empty() && p.win.room(now, self.frame) {
                 flush(surface, p, out);
-                p.win.send(now);
+                p.win.send(now, self.frame);
             }
         }
     }
@@ -175,7 +175,7 @@ impl Pacer {
         for (surface, p) in &mut self.surfaces {
             if !p.held.is_empty() && p.win.room(now, self.frame) {
                 flush(surface, p, &mut out);
-                p.win.send(now);
+                p.win.send(now, self.frame);
             }
         }
         out.reserve(effects.len());
@@ -216,7 +216,7 @@ impl Pacer {
                         p.precise.insert((target.clone(), finger));
                     }
                     out.push(e);
-                    p.win.send(now);
+                    p.win.send(now, self.frame);
                 }
                 "dragend" => {
                     let start = self
@@ -232,7 +232,7 @@ impl Pacer {
                     } else {
                         out.push(e);
                     }
-                    p.win.send(now);
+                    p.win.send(now, self.frame);
                 }
                 k if HELD.contains(&k) => {
                     let key = (kind.clone(), target.clone(), finger);
@@ -251,7 +251,7 @@ impl Pacer {
                         } else {
                             e
                         });
-                        p.win.send(now);
+                        p.win.send(now, self.frame);
                         continue;
                     }
                     match p.held.iter_mut().find(|h| h.key == key) {
@@ -270,7 +270,7 @@ impl Pacer {
                 _ => {
                     flush(&surface, p, &mut out);
                     out.push(e);
-                    p.win.send(now);
+                    p.win.send(now, self.frame);
                 }
             }
         }
@@ -285,9 +285,14 @@ impl Pacer {
 /// and more would only queue in the program. The pace is measured from
 /// rounds out together: answers further apart than their rounds went
 /// show the program's pace; answers as far apart as their rounds show
-/// only that it keeps up, and count as a frame. Answers are counted in
-/// order, one a round. With no pace measured lately, the window is two
-/// while the latency is over a frame, to measure one, and one otherwise.
+/// only that it keeps up, and count as a frame. With no pace measured
+/// lately, the window is two while the latency is over a frame, to
+/// measure one, and one otherwise.
+///
+/// Answers are counted in order, one a round, but a program may read
+/// several rounds at once and answer them once. So what goes within a
+/// frame of the last round is part of it, and a round out longer than
+/// any answer could take ([`Window::expired`]) counts as answered.
 #[derive(Default)]
 pub struct Window {
     /// When each round in flight went, oldest first.
@@ -315,7 +320,8 @@ const GAP_STALE: Duration = Duration::from_secs(5);
 impl Window {
     /// Whether a round may go at `now`: fewer than the window are in
     /// flight, and while one is, a frame passed since the last went.
-    pub fn room(&self, now: Instant, frame: Duration) -> bool {
+    pub fn room(&mut self, now: Instant, frame: Duration) -> bool {
+        self.expire(now, frame);
         match self.sent.back() {
             None => true,
             Some(&last) => {
@@ -324,12 +330,46 @@ impl Window {
         }
     }
 
-    pub fn send(&mut self, now: Instant) {
-        self.sent.push_back(now);
+    /// A round went at `now`, unless it is part of the last.
+    pub fn send(&mut self, now: Instant, frame: Duration) {
+        if self
+            .sent
+            .back()
+            .is_none_or(|&last| now.duration_since(last) >= frame)
+        {
+            self.sent.push_back(now);
+        }
+    }
+
+    /// How long a round can be out before its answer must have come: the
+    /// shortest latency and a queue of a full window at the program's
+    /// pace, and a frame. None before the first answer.
+    fn expired(&self, frame: Duration) -> Option<Duration> {
+        if self.latencies.is_empty() {
+            return None;
+        }
+        let pace = self.gap.map_or(frame, |(g, _)| g.max(frame));
+        Some(self.base() + pace * (self.w.max(1) + 1) + frame)
+    }
+
+    /// Rounds out past [`Window::expired`] were answered together with
+    /// an earlier one.
+    fn expire(&mut self, now: Instant, frame: Duration) {
+        let Some(limit) = self.expired(frame) else {
+            return;
+        };
+        while self
+            .sent
+            .front()
+            .is_some_and(|&at| now.duration_since(at) > limit)
+        {
+            self.sent.pop_front();
+        }
     }
 
     /// An answer at `now`. Returns the window when it changed.
     pub fn answer(&mut self, now: Instant, frame: Duration) -> Option<u32> {
+        self.expire(now, frame);
         let at = self.sent.pop_front()?;
         self.latencies.push_back(now.duration_since(at));
         if self.latencies.len() > LATENCIES {
@@ -512,7 +552,7 @@ mod tests {
                 w.answer(now, FRAME);
             }
             if w.room(now, FRAME) {
-                w.send(now);
+                w.send(now, FRAME);
                 let a = (now + latency).max(last_answer + pace);
                 last_answer = a;
                 answers.push_back(a);
@@ -520,6 +560,31 @@ mod tests {
             now += ms(1);
         }
         w.w.max(1)
+    }
+
+    #[test]
+    fn what_goes_in_one_frame_is_one_round() {
+        let t0 = Instant::now();
+        let mut w = Window::default();
+        for i in 0..4 {
+            w.send(t0 + ms(i), FRAME);
+        }
+        w.answer(t0 + ms(11), FRAME);
+        assert!(w.room(t0 + ms(12), FRAME));
+    }
+
+    #[test]
+    fn rounds_answered_together_do_not_hold_the_window() {
+        let t0 = Instant::now();
+        let mut w = Window::default();
+        w.send(t0, FRAME);
+        w.answer(t0 + ms(11), FRAME);
+        // Two rounds a frame apart, read and answered once.
+        w.send(t0 + ms(20), FRAME);
+        w.send(t0 + ms(40), FRAME);
+        w.answer(t0 + ms(52), FRAME);
+        assert!(!w.room(t0 + ms(60), FRAME));
+        assert!(w.room(t0 + ms(120), FRAME));
     }
 
     #[test]
