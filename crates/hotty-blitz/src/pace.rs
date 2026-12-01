@@ -10,9 +10,15 @@
 //! (`path` beside `drag` in the element's `data-on`), every step since the
 //! last sent, `pts: [[x, y, t], …]` with `t` the milliseconds since the
 //! drag's `dragstart`. A `dragend` carries the steps since the last sent.
+//!
+//! On a far link one round in flight bounds the input rate by the round
+//! trip, so a surface keeps up to a window of rounds in flight ([`Window`]):
+//! the shortest answer latency over the pace the program answers at, at
+//! most one round a frame. Locally, or for a program slower than its link,
+//! that is one.
 
-use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use hotty::{Control, Decoder, Fed, Message};
 use serde_json::{Value, json};
@@ -40,7 +46,6 @@ struct Start {
     device: Option<u32>,
 }
 
-#[derive(Default)]
 pub struct Pacer {
     surfaces: HashMap<String, Paced>,
     /// When each drag started, by surface, element and finger: a precise
@@ -50,12 +55,27 @@ pub struct Pacer {
     /// What answers released, to go out first at the next [`Pacer::pace`],
     /// past the holding it was released from.
     released: Vec<Effect>,
+    /// How long a frame of the display shows: a surface sends at most one
+    /// round a frame while another is in flight.
+    frame: Duration,
+}
+
+impl Default for Pacer {
+    fn default() -> Self {
+        Pacer {
+            surfaces: HashMap::new(),
+            starts: HashMap::new(),
+            decoder: Decoder::default(),
+            released: Vec::new(),
+            frame: crate::surface::DEFAULT_FRAME,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Paced {
-    /// A round went out that the program hasn't answered.
-    waiting: bool,
+    /// The rounds out that the program hasn't answered.
+    win: Window,
     held: Vec<Held>,
     /// The drags that are precise, by element and finger, with the steps
     /// not yet sent.
@@ -80,6 +100,11 @@ impl Pacer {
     /// Effects already paced, to go out first at the next [`Pacer::pace`].
     pub fn pass(&mut self, effects: Vec<Effect>) {
         self.released.extend(effects);
+    }
+
+    /// How long a frame of the display shows.
+    pub fn set_frame(&mut self, frame: Duration) {
+        self.frame = frame;
     }
 
     pub fn any(&self) -> bool {
@@ -111,10 +136,21 @@ impl Pacer {
             _ => {}
         }
         if let Some(p) = self.surfaces.get_mut(surface) {
-            p.waiting = false;
-            if !p.held.is_empty() {
+            let now = Instant::now();
+            if let Some(w) = p.win.answer(now, self.frame) {
+                trace::instant(
+                    "blitz.pace.window",
+                    &[
+                        ("s", Arg::S(surface)),
+                        ("w", Arg::U(u64::from(w))),
+                        ("base_us", Arg::U(p.win.base_us())),
+                        ("gap_us", Arg::U(p.win.gap_us())),
+                    ],
+                );
+            }
+            if !p.held.is_empty() && p.win.room(now, self.frame) {
                 flush(surface, p, out);
-                p.waiting = true;
+                p.win.send(now);
             }
         }
     }
@@ -133,6 +169,14 @@ impl Pacer {
         if self.surfaces.is_empty() {
             out.extend(effects);
             return out;
+        }
+        // What waited out a frame goes now, before anything newer.
+        let now = Instant::now();
+        for (surface, p) in &mut self.surfaces {
+            if !p.held.is_empty() && p.win.room(now, self.frame) {
+                flush(surface, p, &mut out);
+                p.win.send(now);
+            }
         }
         out.reserve(effects.len());
         for e in effects {
@@ -157,7 +201,6 @@ impl Pacer {
                 rmp_serde::from_slice(&m.payload).unwrap_or(Value::Null)
             };
             let finger = body.get("finger").and_then(Value::as_i64).unwrap_or(-1);
-            let now = Instant::now();
             let p = self.surfaces.get_mut(&surface).expect("paced");
             match kind.as_str() {
                 "dragstart" => {
@@ -173,7 +216,7 @@ impl Pacer {
                         p.precise.insert((target.clone(), finger));
                     }
                     out.push(e);
-                    p.waiting = true;
+                    p.win.send(now);
                 }
                 "dragend" => {
                     let start = self
@@ -189,7 +232,7 @@ impl Pacer {
                     } else {
                         out.push(e);
                     }
-                    p.waiting = true;
+                    p.win.send(now);
                 }
                 k if HELD.contains(&k) => {
                     let key = (kind.clone(), target.clone(), finger);
@@ -202,13 +245,13 @@ impl Pacer {
                             .copied();
                         add_point(&mut body, start, now, meta);
                     }
-                    if !p.waiting {
+                    if p.held.is_empty() && p.win.room(now, self.frame) {
                         out.push(if is_precise {
                             Effect::Reply(encode(&m.control, &body))
                         } else {
                             e
                         });
-                        p.waiting = true;
+                        p.win.send(now);
                         continue;
                     }
                     match p.held.iter_mut().find(|h| h.key == key) {
@@ -227,11 +270,115 @@ impl Pacer {
                 _ => {
                     flush(&surface, p, &mut out);
                     out.push(e);
-                    p.waiting = true;
+                    p.win.send(now);
                 }
             }
         }
         out
+    }
+}
+
+/// The rounds a surface has in flight, and how many it may have.
+///
+/// The window is the shortest answer latency lately over the program's
+/// pace, or a frame if that is longer: a far link holds that many rounds,
+/// and more would only queue in the program. The pace is measured from
+/// rounds out together: answers further apart than their rounds went
+/// show the program's pace; answers as far apart as their rounds show
+/// only that it keeps up, and count as a frame. Answers are counted in
+/// order, one a round. With no pace measured lately, the window is two
+/// while the latency is over a frame, to measure one, and one otherwise.
+#[derive(Default)]
+pub struct Window {
+    /// When each round in flight went, oldest first.
+    sent: VecDeque<Instant>,
+    /// The rounds that may be in flight (0 counts as 1).
+    w: u32,
+    /// The latest answer latencies, for their shortest.
+    latencies: VecDeque<Duration>,
+    /// The program's pace, smoothed, and when it was last measured.
+    gap: Option<(Duration, Instant)>,
+    /// The last answer, and when its round went.
+    last_answer: Option<(Instant, Instant)>,
+}
+
+/// How many latencies the shortest is taken over.
+const LATENCIES: usize = 32;
+/// The most rounds in flight.
+const WINDOW_MAX: u32 = 16;
+/// How much further apart answers come than their rounds went before
+/// the program, not the link, sets their pace.
+const PACE_SLACK: Duration = Duration::from_millis(2);
+/// A gap older than this is measured again.
+const GAP_STALE: Duration = Duration::from_secs(5);
+
+impl Window {
+    /// Whether a round may go at `now`: fewer than the window are in
+    /// flight, and while one is, a frame passed since the last went.
+    pub fn room(&self, now: Instant, frame: Duration) -> bool {
+        match self.sent.back() {
+            None => true,
+            Some(&last) => {
+                self.sent.len() < self.w.max(1) as usize && now.duration_since(last) >= frame
+            }
+        }
+    }
+
+    pub fn send(&mut self, now: Instant) {
+        self.sent.push_back(now);
+    }
+
+    /// An answer at `now`. Returns the window when it changed.
+    pub fn answer(&mut self, now: Instant, frame: Duration) -> Option<u32> {
+        let at = self.sent.pop_front()?;
+        self.latencies.push_back(now.duration_since(at));
+        if self.latencies.len() > LATENCIES {
+            self.latencies.pop_front();
+        }
+        // The round answered went before the last answer came: the two
+        // were out together.
+        if let Some((prev, prev_at)) = self.last_answer.filter(|&(prev, _)| at < prev) {
+            let apart = now.duration_since(prev);
+            let g = if apart > at.duration_since(prev_at) + PACE_SLACK {
+                apart.max(frame)
+            } else {
+                frame
+            };
+            let smooth = match self.gap {
+                Some((old, _)) => (old * 3 + g) / 4,
+                None => g,
+            };
+            self.gap = Some((smooth, now));
+        }
+        self.last_answer = Some((now, at));
+        let w = self.target(now, frame);
+        (w != self.w).then(|| {
+            self.w = w;
+            w
+        })
+    }
+
+    fn base(&self) -> Duration {
+        self.latencies.iter().min().copied().unwrap_or_default()
+    }
+
+    fn target(&self, now: Instant, frame: Duration) -> u32 {
+        let base = self.base();
+        match self.gap {
+            Some((gap, at)) if now.duration_since(at) < GAP_STALE && !gap.is_zero() => {
+                ((base.as_secs_f64() / gap.as_secs_f64()).round() as u32).clamp(1, WINDOW_MAX)
+            }
+            _ if base > frame => 2,
+            _ => 1,
+        }
+    }
+
+    fn base_us(&self) -> u64 {
+        self.base().as_micros() as u64
+    }
+
+    fn gap_us(&self) -> u64 {
+        self.gap.map_or(0, |(g, _)| g.as_micros() as u64)
     }
 }
 
@@ -338,4 +485,62 @@ fn encode(control: &Control, body: &Value) -> Vec<u8> {
         rmp_serde::to_vec_named(body).unwrap_or_default()
     };
     hotty::encode_plain(control, &payload).into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: Duration = Duration::from_micros(16_667);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Rounds sent whenever there is room, at most one a frame, answered
+    /// `latency` after they went but no closer than `pace` apart; the
+    /// window after `run`.
+    fn settle(latency: Duration, pace: Duration, run: Duration) -> u32 {
+        let t0 = Instant::now();
+        let mut w = Window::default();
+        let mut answers: VecDeque<Instant> = VecDeque::new();
+        let mut last_answer = t0;
+        let mut now = t0;
+        while now < t0 + run {
+            while answers.front().is_some_and(|&a| a <= now) {
+                answers.pop_front();
+                w.answer(now, FRAME);
+            }
+            if w.room(now, FRAME) {
+                w.send(now);
+                let a = (now + latency).max(last_answer + pace);
+                last_answer = a;
+                answers.push_back(a);
+            }
+            now += ms(1);
+        }
+        w.w.max(1)
+    }
+
+    #[test]
+    fn a_near_program_that_keeps_up_has_one_round_out() {
+        assert_eq!(settle(ms(3), ms(2), ms(2000)), 1);
+    }
+
+    #[test]
+    fn a_near_slow_program_has_one_round_out() {
+        assert_eq!(settle(ms(52), ms(50), ms(4000)), 1);
+    }
+
+    #[test]
+    fn a_far_program_that_keeps_up_fills_the_link_a_round_a_frame() {
+        let w = settle(ms(163), ms(3), ms(4000));
+        assert!((9..=11).contains(&w), "{w}");
+    }
+
+    #[test]
+    fn a_far_slow_program_gets_what_the_link_holds_at_its_pace() {
+        let w = settle(ms(210), ms(50), ms(4000));
+        assert!((3..=5).contains(&w), "{w}");
+    }
 }
