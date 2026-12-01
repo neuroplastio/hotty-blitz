@@ -77,6 +77,8 @@ struct Paced {
     /// The rounds out that the program hasn't answered.
     win: Window,
     held: Vec<Held>,
+    /// Since when the oldest held event waits.
+    since: Option<Instant>,
     /// The drags that are precise, by element and finger, with the steps
     /// not yet sent.
     precise: HashSet<(String, i64)>,
@@ -259,12 +261,15 @@ impl Pacer {
                             merge(&kind, &mut h.body, body);
                             h.merged += 1;
                         }
-                        None => p.held.push(Held {
-                            control: m.control.clone(),
-                            body,
-                            key,
-                            merged: 1,
-                        }),
+                        None => {
+                            p.since.get_or_insert(now);
+                            p.held.push(Held {
+                                control: m.control.clone(),
+                                body,
+                                key,
+                                merged: 1,
+                            });
+                        }
                     }
                 }
                 _ => {
@@ -310,15 +315,18 @@ pub struct Window {
     /// was measured.
     paces: VecDeque<Duration>,
     gap: Option<(Duration, Instant)>,
-    last_answer: Option<Instant>,
+    /// When the last answer came, and its latency.
+    last_answer: Option<(Instant, Duration)>,
 }
 
 /// How many latencies the latency is taken over, and how many of the
 /// quickest it leaves out once it has them all.
 const LATENCIES: usize = 32;
 const QUICKEST_LEFT_OUT: usize = 3;
-/// How many paces the median is taken over.
+/// How many paces the median is taken over, and how many it needs: one
+/// slow read is not the program's pace.
 const PACES: usize = 8;
+const PACES_TRUSTED: usize = 3;
 /// The most rounds in flight.
 const WINDOW_MAX: u32 = 16;
 /// A gap older than this is measured again.
@@ -384,21 +392,31 @@ impl Window {
         if self.latencies.len() > LATENCIES {
             self.latencies.pop_front();
         }
-        // The round answered went before the last answer came: the two
-        // were out together. A frame late or less is the link's jitter, or
-        // a wait too short to matter.
-        if let Some(prev) = self.last_answer.filter(|&prev| at < prev)
-            && latency > self.base() + frame
-        {
-            self.paces.push_back(now.duration_since(prev).max(frame));
+        // Each round that went out before the last answer came says how the
+        // program keeps up. One that came back later than that one by more
+        // than a frame, and later than the link takes, waited in the program
+        // behind it: the time between the two answers is the program's. One
+        // that didn't wait shows the program kept up. The median says which
+        // most rounds did, so a late answer on a jittery link, or one slow
+        // read, does not set the pace.
+        if let Some((prev, prev_latency)) = self.last_answer.filter(|&(prev, _)| at < prev) {
+            let waited = latency > prev_latency + frame && latency > self.base() + frame;
+            let pace = if waited {
+                now.duration_since(prev).max(frame)
+            } else {
+                frame
+            };
+            self.paces.push_back(pace);
             if self.paces.len() > PACES {
                 self.paces.pop_front();
             }
-            let mut sorted: Vec<Duration> = self.paces.iter().copied().collect();
-            sorted.sort();
-            self.gap = Some((sorted[sorted.len() / 2], now));
+            if self.paces.len() >= PACES_TRUSTED {
+                let mut sorted: Vec<Duration> = self.paces.iter().copied().collect();
+                sorted.sort();
+                self.gap = Some((sorted[sorted.len() / 2], now));
+            }
         }
-        self.last_answer = Some(now);
+        self.last_answer = Some((now, latency));
         let target = self.target(now, frame);
         let w = if full {
             target.min(self.w.max(1) + 1)
@@ -426,11 +444,13 @@ impl Window {
         let base = self.base();
         let over = |d: Duration| (base.as_secs_f64() / d.as_secs_f64()).round() as u32;
         match self.gap {
+            // A program that keeps up has a round waiting while it renders
+            // the last, as it would unpaced: it never waits for the host.
             Some((gap, at)) if now.duration_since(at) < GAP_STALE && !gap.is_zero() => {
-                over(gap).clamp(1, WINDOW_MAX)
+                let least = if gap <= frame { 2 } else { 1 };
+                over(gap).clamp(least, WINDOW_MAX)
             }
-            _ if base > frame => over(frame).clamp(2, WINDOW_MAX),
-            _ => 1,
+            _ => over(frame).clamp(2, WINDOW_MAX),
         }
     }
 
@@ -450,6 +470,10 @@ fn flush(surface: &str, p: &mut Paced, out: &mut Vec<Effect>) {
     }
     let t0 = trace::now();
     let (n, mut merged) = (p.held.len(), 0u64);
+    let hold = p
+        .since
+        .take()
+        .map_or(0, |at| at.elapsed().as_micros() as u64);
     for h in p.held.drain(..) {
         merged += u64::from(h.merged);
         out.push(Effect::Reply(encode(&h.control, &h.body)));
@@ -461,6 +485,7 @@ fn flush(surface: &str, p: &mut Paced, out: &mut Vec<Effect>) {
             ("s", Arg::S(surface)),
             ("events", Arg::U(n as u64)),
             ("merged", Arg::U(merged)),
+            ("hold_us", Arg::U(hold)),
         ],
     );
 }
@@ -562,6 +587,18 @@ mod tests {
     /// most one a frame, to a program `oneway` away that reads every round
     /// arrived, handles them in `service`, and answers once.
     fn settle(oneway: Duration, service: Duration, run: Duration) -> (u32, Duration) {
+        settle_with(oneway, run, |_| service, |_| Duration::ZERO)
+    }
+
+    /// As [`settle`], with each read's service time given by how long into
+    /// the run it starts.
+    fn settle_with(
+        oneway: Duration,
+        run: Duration,
+        service: impl Fn(Duration) -> Duration,
+        jitter: impl Fn(u64) -> Duration,
+    ) -> (u32, Duration) {
+        let mut reads = 0u64;
         let t0 = Instant::now();
         let mut w = Window::default();
         let mut arriving: VecDeque<Instant> = VecDeque::new();
@@ -582,8 +619,12 @@ mod tests {
                 while arriving.front().is_some_and(|&a| a <= now) {
                     arriving.pop_front();
                 }
-                busy_until = now + service;
-                answers.push_back(busy_until + oneway);
+                busy_until = now + service(now - t0);
+                reads += 1;
+                // The link keeps order: a late answer holds those behind it.
+                let back = busy_until + oneway + jitter(reads);
+                let back = answers.back().map_or(back, |&last| back.max(last));
+                answers.push_back(back);
             }
             if w.room(now, FRAME) {
                 w.send(now, FRAME);
@@ -592,6 +633,38 @@ mod tests {
             now += ms(1);
         }
         (w.w.max(1), worst)
+    }
+
+    #[test]
+    fn one_slow_read_does_not_hold_a_far_window_shut() {
+        // A far program that keeps up stalls once, 120 ms on one read: the
+        // window gets back what the link holds.
+        let (w, _) = settle_with(
+            ms(80),
+            ms(2000),
+            |at| {
+                if (ms(300)..ms(310)).contains(&at) {
+                    ms(120)
+                } else {
+                    ms(4)
+                }
+            },
+            |_| Duration::ZERO,
+        );
+        assert!((9..=11).contains(&w), "{w}");
+    }
+
+    #[test]
+    fn a_jittery_far_link_is_not_the_programs_pace() {
+        // 80 ms away, up to 20 ms late each way back, a program that keeps
+        // up: answers are spread by the link, not by the program.
+        let (w, _) = settle_with(
+            ms(80),
+            ms(5000),
+            |_| ms(4),
+            |k| ms(k.wrapping_mul(2_654_435_761) % 21),
+        );
+        assert!(w >= 8, "{w}");
     }
 
     #[test]
@@ -615,8 +688,11 @@ mod tests {
         w.send(t0 + ms(20), FRAME);
         w.send(t0 + ms(40), FRAME);
         w.answer(t0 + ms(52), FRAME);
-        assert!(!w.room(t0 + ms(60), FRAME));
-        assert!(w.room(t0 + ms(120), FRAME));
+        // The window of two is full again; the round answered with the
+        // other one expires rather than hold it.
+        w.send(t0 + ms(60), FRAME);
+        assert!(!w.room(t0 + ms(70), FRAME));
+        assert!(w.room(t0 + ms(150), FRAME));
     }
 
     #[test]
@@ -636,8 +712,8 @@ mod tests {
     }
 
     #[test]
-    fn a_near_program_that_keeps_up_has_one_round_out() {
-        assert_eq!(settle(ms(1), ms(3), ms(3000)).0, 1);
+    fn a_near_program_that_keeps_up_has_a_round_waiting() {
+        assert_eq!(settle(ms(1), ms(3), ms(3000)).0, 2);
     }
 
     #[test]
@@ -664,7 +740,7 @@ mod tests {
         // A program that reads every round arrived takes a round more
         // than the link holds into its next read: the wait is what counts.
         let (w, worst) = settle(ms(80), ms(50), ms(5000));
-        assert!((3..=6).contains(&w), "{w} {worst:?}");
+        assert!((3..=8).contains(&w), "{w} {worst:?}");
         assert!(worst < ms(50 * 2 + 17), "{worst:?}");
     }
 }
