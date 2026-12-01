@@ -280,46 +280,47 @@ impl Pacer {
 
 /// The rounds a surface has in flight, and how many it may have.
 ///
-/// The window is the shortest answer latency lately over the program's
-/// pace, or a frame if that is longer: a far link holds that many rounds,
-/// and more would only queue in the program. The pace is measured from
-/// rounds out together: an answer later than the shortest latency waited
-/// in the program, so the gap since the answer before is its pace. While
-/// no answer waited lately, the program keeps up, and the window is the
-/// latency over a frame (two at least, so a round that waits shows), or
-/// one if the latency is under a frame. It grows by one an answer and
-/// shrinks at once.
+/// The window is the answer latency lately over the program's pace, or a
+/// frame if that is longer: a far link holds that many rounds, and more
+/// would only queue in the program. The pace is measured from rounds out
+/// together: an answer more than a frame later than the usual shortest
+/// latency waited in the program, so the gap since the answer before is
+/// its pace (the median of the latest). While no answer waited lately,
+/// the program keeps up, and the window is the latency over a frame (two
+/// at least, so a round that waits shows), or one if the latency is under
+/// a frame. It grows by one on an answer to a round that went while the
+/// window was full, and only then, and shrinks at once.
 ///
 /// Answers are counted in order, one a round, but a program may read
 /// several rounds at once and answer them once. So what goes within a
 /// frame of the last round is part of it, and a round out longer than
-/// any answer could take ([`Window::expired`]) counts as answered.
+/// any answer could take ([`Window::expired`]) counts as answered. An
+/// answer then paired with a later round looks quick, so the latency is
+/// the shortest but the quickest few.
 #[derive(Default)]
 pub struct Window {
-    /// When each round in flight went, oldest first.
-    sent: VecDeque<Instant>,
+    /// The rounds in flight, oldest first: when each went, and whether
+    /// the window was full with it.
+    sent: VecDeque<(Instant, bool)>,
     /// The rounds that may be in flight (0 counts as 1).
     w: u32,
-    /// The latest answer latencies, for their shortest.
+    /// The latest answer latencies.
     latencies: VecDeque<Duration>,
-    /// The program's latest paces, and the shortest with when it was last
-    /// measured: an answer paired with a round it didn't answer only
-    /// looks slower.
+    /// The program's latest paces, and their median with when the last
+    /// was measured.
     paces: VecDeque<Duration>,
     gap: Option<(Duration, Instant)>,
     last_answer: Option<Instant>,
 }
 
-/// How many latencies the shortest is taken over.
+/// How many latencies the latency is taken over, and how many of the
+/// quickest it leaves out once it has them all.
 const LATENCIES: usize = 32;
-/// How many paces the shortest is taken over.
+const QUICKEST_LEFT_OUT: usize = 3;
+/// How many paces the median is taken over.
 const PACES: usize = 8;
 /// The most rounds in flight.
 const WINDOW_MAX: u32 = 16;
-/// How much later than the shortest latency an answer is before it waited
-/// in the program, at least: an eighth of the shortest is the link's
-/// jitter.
-const PACE_SLACK: Duration = Duration::from_millis(2);
 /// A gap older than this is measured again.
 const GAP_STALE: Duration = Duration::from_secs(5);
 
@@ -330,7 +331,7 @@ impl Window {
         self.expire(now, frame);
         match self.sent.back() {
             None => true,
-            Some(&last) => {
+            Some(&(last, _)) => {
                 self.sent.len() < self.w.max(1) as usize && now.duration_since(last) >= frame
             }
         }
@@ -341,21 +342,22 @@ impl Window {
         if self
             .sent
             .back()
-            .is_none_or(|&last| now.duration_since(last) >= frame)
+            .is_none_or(|&(last, _)| now.duration_since(last) >= frame)
         {
-            self.sent.push_back(now);
+            let full = self.sent.len() + 1 >= self.w.max(1) as usize;
+            self.sent.push_back((now, full));
         }
     }
 
-    /// How long a round can be out before its answer must have come: the
-    /// shortest latency and a queue of a full window at the program's
-    /// pace, and a frame. None before the first answer.
+    /// How long a round can be out before its answer must have come: twice
+    /// the latency, a queue of a full window at the program's pace, and a
+    /// frame. None before the first answer.
     fn expired(&self, frame: Duration) -> Option<Duration> {
         if self.latencies.is_empty() {
             return None;
         }
         let pace = self.gap.map_or(frame, |(g, _)| g.max(frame));
-        Some(self.base() + pace * (self.w.max(1) + 1) + frame)
+        Some(self.base() * 2 + pace * (self.w.max(1) + 1) + frame)
     }
 
     /// Rounds out past [`Window::expired`] were answered together with
@@ -367,7 +369,7 @@ impl Window {
         while self
             .sent
             .front()
-            .is_some_and(|&at| now.duration_since(at) > limit)
+            .is_some_and(|&(at, _)| now.duration_since(at) > limit)
         {
             self.sent.pop_front();
         }
@@ -376,28 +378,33 @@ impl Window {
     /// An answer at `now`. Returns the window when it changed.
     pub fn answer(&mut self, now: Instant, frame: Duration) -> Option<u32> {
         self.expire(now, frame);
-        let at = self.sent.pop_front()?;
+        let (at, full) = self.sent.pop_front()?;
         let latency = now.duration_since(at);
         self.latencies.push_back(latency);
         if self.latencies.len() > LATENCIES {
             self.latencies.pop_front();
         }
         // The round answered went before the last answer came: the two
-        // were out together.
-        if let Some(prev) = self.last_answer.filter(|&prev| at < prev) {
-            let base = self.base();
-            if latency > base + PACE_SLACK.max(base / 8) {
-                let g = now.duration_since(prev).max(frame);
-                self.paces.push_back(g);
-                if self.paces.len() > PACES {
-                    self.paces.pop_front();
-                }
-                let shortest = self.paces.iter().min().copied().unwrap_or(g);
-                self.gap = Some((shortest, now));
+        // were out together. A frame late or less is the link's jitter, or
+        // a wait too short to matter.
+        if let Some(prev) = self.last_answer.filter(|&prev| at < prev)
+            && latency > self.base() + frame
+        {
+            self.paces.push_back(now.duration_since(prev).max(frame));
+            if self.paces.len() > PACES {
+                self.paces.pop_front();
             }
+            let mut sorted: Vec<Duration> = self.paces.iter().copied().collect();
+            sorted.sort();
+            self.gap = Some((sorted[sorted.len() / 2], now));
         }
         self.last_answer = Some(now);
-        let w = self.target(now, frame).min(self.w.max(1) + 1);
+        let target = self.target(now, frame);
+        let w = if full {
+            target.min(self.w.max(1) + 1)
+        } else {
+            target.min(self.w.max(1))
+        };
         (w != self.w).then(|| {
             self.w = w;
             w
@@ -405,7 +412,14 @@ impl Window {
     }
 
     fn base(&self) -> Duration {
-        self.latencies.iter().min().copied().unwrap_or_default()
+        let mut sorted: Vec<Duration> = self.latencies.iter().copied().collect();
+        sorted.sort();
+        let skip = if sorted.len() >= LATENCIES {
+            QUICKEST_LEFT_OUT
+        } else {
+            0
+        };
+        sorted.get(skip).copied().unwrap_or_default()
     }
 
     fn target(&self, now: Instant, frame: Duration) -> u32 {
@@ -606,6 +620,22 @@ mod tests {
     }
 
     #[test]
+    fn sparse_rounds_do_not_grow_the_window() {
+        // A far program sent a round every 200 ms, as keys and clicks are:
+        // the window never fills, so it doesn't grow past the first two.
+        let t0 = Instant::now();
+        let mut w = Window::default();
+        for k in 0..40u64 {
+            let at = t0 + ms(200 * k);
+            if w.room(at, FRAME) {
+                w.send(at, FRAME);
+            }
+            w.answer(at + ms(163), FRAME);
+        }
+        assert!(w.w <= 2, "{}", w.w);
+    }
+
+    #[test]
     fn a_near_program_that_keeps_up_has_one_round_out() {
         assert_eq!(settle(ms(1), ms(3), ms(3000)).0, 1);
     }
@@ -631,8 +661,10 @@ mod tests {
 
     #[test]
     fn a_far_slow_program_gets_what_the_link_holds_at_its_pace() {
+        // A program that reads every round arrived takes a round more
+        // than the link holds into its next read: the wait is what counts.
         let (w, worst) = settle(ms(80), ms(50), ms(5000));
-        assert!((3..=5).contains(&w), "{w}");
+        assert!((3..=6).contains(&w), "{w} {worst:?}");
         assert!(worst < ms(50 * 2 + 17), "{worst:?}");
     }
 }
