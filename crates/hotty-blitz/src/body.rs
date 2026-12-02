@@ -46,15 +46,17 @@ pub enum Detail {
         value: Option<String>,
         /// Its place in its run of clicks, from 2 (SPEC §9).
         count: Option<u32>,
+        /// The pointer's step in `t`, where it has `data-steps` (SPEC §9,
+        /// *Steps*).
+        step: Option<Steps>,
     },
-    /// `press`: where the element `t` names is, and the modifier keys
-    /// held; each is left out when the press has none. A tap's has its
-    /// steps in `t` when `t` has `data-steps` (V11, provisional).
+    /// `press`: where the element `t` names is, the modifier keys held,
+    /// and the pointer's step in it; each is left out when the press has
+    /// none.
     Press {
         area: Option<Area>,
         mods: Option<u8>,
-        x: Option<u64>,
-        y: Option<u64>,
+        step: Option<Steps>,
     },
     /// A context menu or auxiliary click (SPEC §9).
     PointerButton {
@@ -64,6 +66,7 @@ pub enum Detail {
         button: Option<u32>,
         link: Option<hotty::Link>,
         value: Option<String>,
+        step: Option<Steps>,
     },
     /// `change` of a checkbox or a radio button: whether it is checked,
     /// its `value` attribute, and the control's rev (SPEC §6.4).
@@ -87,9 +90,10 @@ pub enum Detail {
     Fields { fields: Vec<(String, String)> },
     /// `dragstart`, `drag` and `dragend` (§9.1): the pointer's cell and
     /// the modifier keys held, its step in an element with `data-steps`,
-    /// and its step in a drop target with them (`tx`, `ty`); in a 0.10
-    /// session, a touch's `finger`, and `cut` on a `dragend` that
-    /// something other than the release ended.
+    /// and its step in a drop target with them (`tx`, `ty`), a touch's
+    /// `finger`, and `cut` on a `dragend` that something other than the
+    /// release ended; a precise drag's points since the event before, with
+    /// a pen's pressure at each (`pts`, `pressure`, SPEC §9.1).
     Drag {
         c: i32,
         r: i32,
@@ -101,6 +105,8 @@ pub enum Detail {
         button: Option<u32>,
         finger: Option<u32>,
         cut: bool,
+        points: Vec<hotty::Point>,
+        pressure: Vec<f64>,
     },
     /// `gesturestart`, `gesture` and `gestureend` (§9.8): the cell under
     /// the fingers' centre and its step in the element, the transform since
@@ -136,18 +142,38 @@ pub enum Detail {
     Hover { c: i32, r: i32 },
     /// `hover` when the pointer left the window: `out` is true.
     Out { out: bool },
+    /// `move` (§9.4): the pointer's cell, the keys held, and its step in
+    /// an element with `data-steps`.
+    Move {
+        c: i32,
+        r: i32,
+        mods: Option<u8>,
+        step: Option<Steps>,
+    },
+    /// `move` when the pointer left the element.
+    MoveOut,
     /// `view` (§9.5): the elements in view, and whether the root shows
     /// its end.
     View(View),
-    /// `command` (§10.6): the edit command, its key, and a paste's text.
+    /// `command` (§10.6): the edit command, its key, a paste's text, and
+    /// how many presses of a held key it stands for, 1 for one.
     Command {
         name: String,
         key: Option<String>,
         text: Option<String>,
+        times: u32,
     },
     /// `caps` (§9): the capabilities that changed, as the capabilities
     /// have them; one that became absent as its type's empty value.
     Caps(hotty::Caps),
+}
+
+/// The pointer's step in an element with `data-steps`, across and down;
+/// none along an axis whose count is 0 (SPEC §9.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Steps {
+    pub x: Option<u64>,
+    pub y: Option<u64>,
 }
 
 /// What a `view` carries (SPEC §9.5): each element in view by its id, with
@@ -190,6 +216,13 @@ pub fn event(
     };
     let mods = |m: &Option<u8>| m.map_or(0, u32::from);
     let step = |v: &Option<u64>| v.map(|v| v.min(MAX_INT as u64) as i64);
+    let steps = |s: &Option<Steps>| {
+        s.filter(|s| s.x.is_some() || s.y.is_some())
+            .map(|s| hotty::Step {
+                x: step(&s.x),
+                y: step(&s.y),
+            })
+    };
     match d {
         Detail::Click {
             area: a,
@@ -198,6 +231,7 @@ pub fn event(
             url,
             value,
             count,
+            step: s,
         } => {
             e.area = a.as_ref().map(area);
             e.mods = mods(m);
@@ -207,22 +241,16 @@ pub fn event(
             });
             e.value = value.clone();
             e.count = *count;
+            e.step = steps(s);
         }
         Detail::Press {
             area: a,
             mods: m,
-            x,
-            y,
+            step: s,
         } => {
             e.area = a.as_ref().map(area);
             e.mods = mods(m);
-            if x.is_some() || y.is_some() {
-                e.drag = Some(hotty::Drag {
-                    x: step(x),
-                    y: step(y),
-                    ..Default::default()
-                });
-            }
+            e.step = steps(s);
         }
         Detail::PointerButton {
             area: a,
@@ -231,7 +259,9 @@ pub fn event(
             button,
             link,
             value,
+            step: s,
         } => {
+            e.step = steps(s);
             e.area = a.as_ref().map(area);
             if let Some((c, r)) = cell {
                 e.c = Some(i64::from(*c));
@@ -272,6 +302,8 @@ pub fn event(
             button,
             finger,
             cut,
+            points,
+            pressure,
         } => {
             e.button = *button;
             e.mods = mods(m);
@@ -282,6 +314,8 @@ pub fn event(
                 y: step(y),
                 tx: step(tx),
                 ty: step(ty),
+                points: points.clone(),
+                pressure: pressure.clone(),
             });
             e.finger = *finger;
             e.cut = *cut;
@@ -345,6 +379,28 @@ pub fn event(
                 out: true,
             })
         }
+        Detail::Move {
+            c,
+            r,
+            mods: m,
+            step: s,
+        } => {
+            e.mods = mods(m);
+            let s = steps(s).unwrap_or_default();
+            e.move_ = Some(hotty::Move {
+                c: Some(i64::from(*c)),
+                r: Some(i64::from(*r)),
+                x: s.x,
+                y: s.y,
+                out: false,
+            })
+        }
+        Detail::MoveOut => {
+            e.move_ = Some(hotty::Move {
+                out: true,
+                ..hotty::Move::default()
+            })
+        }
         Detail::View(v) => {
             e.view = Some(hotty::View {
                 areas: v
@@ -355,12 +411,18 @@ pub fn event(
                 at_end: v.end,
             })
         }
-        Detail::Command { name, key, text } => {
+        Detail::Command {
+            name,
+            key,
+            text,
+            times,
+        } => {
             e.command = Some(hotty::Command {
                 name: name.clone(),
                 key: key.clone().unwrap_or_default(),
                 text: text.clone().unwrap_or_default(),
                 has_text: text.is_some(),
+                times: *times,
             })
         }
         Detail::Caps(c) => e.changed = Some(c.clone()),
@@ -404,6 +466,8 @@ mod tests {
             ty: None,
             finger: None,
             cut: false,
+            points: Vec::new(),
+            pressure: Vec::new(),
         };
         assert_eq!(detail("drag", &drag), b"\x82\xa1c\xff\xa1r\xcd\x01\x2c");
         // {"fields": [["a", "1"], ["a", "2"]]}: pairs, a name twice.

@@ -1,102 +1,170 @@
-//! Paced events (V11-01, provisional): on a surface placed with `P=1`, the
-//! program sets the rate of its frequent events by answering. After a round
-//! of events goes out, the next drag, wheel, gesture, hover, caret, view,
-//! fit and input are held, and merged, until the program sends the surface
-//! anything (`a=ready` when nothing changed). One answer releases all of
-//! them. Every other event, of any surface or none, sends what is held
-//! first, then itself, so a merged event never jumps one.
+//! Pacing (SPEC §9.10): a surface placed with `pace=1`, and the terminal's
+//! stream while the screen's `a=edit` asked for `pace=1`, has its frequent
+//! events paced by the program's answers.
 //!
-//! Drags merge per element and finger: coalesced, the last step; precise
-//! (`path` beside `drag` in the element's `data-on`), every step since the
-//! last sent, `pts: [[x, y, t], …]` with `t` the milliseconds since the
-//! drag's `dragstart`. A `dragend` carries the steps since the last sent.
+//! Every event the host sends is counted, under its surface or, with none,
+//! under the terminal's stream, from the `a=doc` that creates the surface
+//! and from each reply to a query. A command's `ack` says how many of them
+//! the program is done with, and answers every round whose events it
+//! covers. While a paced surface has as many rounds out as its window
+//! allows, or sent its last less than its gate ago, its held kinds wait
+//! here, and a new one merges into the newest held for its surface and
+//! finger where the two are alike. Every other event, and anything else
+//! written to the program's input, sends what is held first, for every
+//! paced surface and the stream, in the order held.
 //!
-//! On a far link one round in flight bounds the input rate by the round
-//! trip, so a surface keeps up to a window of rounds in flight ([`Window`]):
-//! the shortest answer latency over the pace the program answers at, at
-//! most one round a frame. Locally, or for a program slower than its link,
-//! that is one.
+//! How many rounds a surface keeps out is [`Window`]'s estimate (HOST.md
+//! §6).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use hotty::{Control, Decoder, Fed, Message};
-use serde_json::{Value, json};
+use hotty::host::{Output, Splitter};
+use hotty::{Event, Message};
 
 use crate::Effect;
 use crate::trace::{self, Arg};
 
-/// The kinds a paced surface holds while the program hasn't answered.
-const HELD: [&str; 8] = [
-    "drag", "wheel", "gesture", "hover", "caret", "view", "fit", "input",
+/// The kinds a paced surface holds while its window is full (SPEC §9.10).
+const HELD: [&str; 9] = [
+    "drag", "move", "wheel", "gesture", "hover", "caret", "view", "fit", "input",
 ];
 
-/// What the device said of the input under way: its event time in ms, on
-/// a clock of the platform's, and a pen's pressure.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Meta {
-    pub time: Option<u32>,
-    pub pressure: Option<f32>,
-}
-
-/// When a drag started: on the host's clock, and on the device's.
-#[derive(Clone, Copy)]
-struct Start {
-    at: Instant,
-    device: Option<u32>,
-}
+/// The terminal's stream among the counts: no surface name is empty.
+const STREAM: &str = "";
 
 pub struct Pacer {
-    surfaces: HashMap<String, Paced>,
-    /// When each drag started, by surface, element and finger: a precise
-    /// step's `t` counts from it.
-    starts: HashMap<(String, String, i64), Start>,
-    decoder: Decoder,
-    /// What answers released, to go out first at the next [`Pacer::pace`],
-    /// past the holding it was released from.
+    /// The session is 0.11's: before it nothing is paced, and `pace` and
+    /// `ack` are keys it does not know (SPEC §9.10, HOST.md §5).
+    v011: bool,
+    /// Each surface's count, and the stream's, paced or not.
+    counts: HashMap<String, Count>,
+    /// What paced surfaces and the stream hold, in the order held.
+    held: Vec<Held>,
+    /// What answers and settings released, to go out first at the next
+    /// [`Pacer::pace`], or at once through the inlet ([`Pacer::take_replies`]).
     released: Vec<Effect>,
-    /// How long a frame of the display shows: a surface sends at most one
-    /// round a frame while another is in flight.
+    /// How long a frame of the display shows: the gate's measure.
     frame: Duration,
+    /// The test interface's window of one round (SPEC §16).
+    one: bool,
+    /// What each screen's `a=edit` took and whether it paces repeats, the
+    /// main screen's then the alternate one's (SPEC §10.6), and which
+    /// screen is in use.
+    edit: [(Vec<String>, bool); 2],
+    alt: bool,
 }
 
 impl Default for Pacer {
     fn default() -> Self {
         Pacer {
-            surfaces: HashMap::new(),
-            starts: HashMap::new(),
-            decoder: Decoder::default(),
+            v011: true,
+            counts: HashMap::new(),
+            held: Vec::new(),
             released: Vec::new(),
             frame: crate::surface::DEFAULT_FRAME,
+            one: false,
+            edit: Default::default(),
+            alt: false,
         }
     }
 }
 
+/// The events sent to one surface, or to the stream, since its count
+/// started, and what the program answered of them.
 #[derive(Default)]
-struct Paced {
-    /// The rounds out that the program hasn't answered.
-    win: Window,
-    held: Vec<Held>,
-    /// Since when the oldest held event waits.
-    since: Option<Instant>,
-    /// The drags that are precise, by element and finger, with the steps
-    /// not yet sent.
-    precise: HashSet<(String, i64)>,
+struct Count {
+    sent: u64,
+    /// The last `ack` heard, at most `sent`.
+    heard: u64,
+    /// The rounds out and the window, while paced.
+    paced: Option<Window>,
+    /// The `t` of the `hover` the program last heard; none after an out.
+    hover: Option<String>,
 }
 
 struct Held {
-    control: Control,
-    body: Value,
-    /// What it merges with: its kind, element and finger.
-    key: (String, String, i64),
+    key: String,
+    finger: Option<u32>,
+    event: Event,
     /// How many events it stands for.
     merged: u32,
+    since: Instant,
+}
+
+/// What an effect's bytes are to the program.
+enum Read {
+    /// One event.
+    Event(Message),
+    /// Replies, events among them or not: none of it is held.
+    Replies(Vec<Message>),
+    /// Bytes for its input that are not hotty's: a key's, a paste, a mouse
+    /// report.
+    Input(Vec<Message>),
+}
+
+fn read(bytes: &[u8]) -> Read {
+    if !bytes.starts_with(b"\x1b]7279;") {
+        return Read::Input(Vec::new());
+    }
+    let mut msgs = Vec::new();
+    let mut raw = false;
+    Splitter::new().feed(bytes, &mut |o| match o {
+        Output::Command(m) => msgs.push(m),
+        Output::Invalid(_) => {}
+        _ => raw = true,
+    });
+    if raw {
+        Read::Input(msgs)
+    } else if msgs.len() == 1 && msgs[0].action() == "ev" {
+        Read::Event(msgs.pop().expect("one"))
+    } else {
+        Read::Replies(msgs)
+    }
+}
+
+/// Whether `m` is a reply to a query (SPEC §4).
+fn answers_query(m: &Message) -> bool {
+    matches!(m.action(), "ok" | "err") && m.get("re") == Some("q")
+}
+
+fn encode(event: &Event) -> Vec<u8> {
+    let mut e = event.clone();
+    // Written from its fields, which merging changed, not as it came.
+    e.message = Message::default();
+    hotty::host::encode_event(&e).into_bytes()
 }
 
 impl Pacer {
     /// Whether surface `s` is paced.
     pub fn paced(&self, s: &str) -> bool {
-        self.surfaces.contains_key(s)
+        self.counts.get(s).is_some_and(|c| c.paced.is_some())
+    }
+
+    /// Whether the host counts surface `s`: it exists.
+    pub fn knows(&self, s: &str) -> bool {
+        self.counts.contains_key(s)
+    }
+
+    /// Whether the session is 0.11's.
+    pub fn v011(&self) -> bool {
+        self.v011
+    }
+
+    /// When what a paced surface or the stream holds may go without an
+    /// answer: its window has room once the gate since its last round has
+    /// passed. None while every one waits for an answer, or none holds.
+    pub fn due_at(&self) -> Option<Instant> {
+        self.held
+            .iter()
+            .filter_map(|h| {
+                self.counts
+                    .get(&h.key)?
+                    .paced
+                    .as_ref()?
+                    .opens_at(self.frame)
+            })
+            .min()
     }
 
     /// Effects already paced, to go out first at the next [`Pacer::pace`].
@@ -119,220 +187,503 @@ impl Pacer {
         self.frame = frame;
     }
 
-    pub fn any(&self) -> bool {
-        !self.surfaces.is_empty() || !self.released.is_empty()
+    /// The test interface's window of one round (SPEC §16): what a paced
+    /// surface holds does not depend on the estimate.
+    pub fn set_window_one(&mut self, one: bool) {
+        self.one = one;
+        for c in self.counts.values_mut() {
+            if let Some(w) = &mut c.paced {
+                w.one = one;
+            }
+        }
     }
 
-    pub fn is_paced(&self, surface: &str) -> bool {
-        self.surfaces.contains_key(surface)
+    /// The session's version, as a query answered it. A 0.10 session paces
+    /// nothing: what was held goes, as a round that needs no answer.
+    pub fn set_session(&mut self, v011: bool) {
+        self.v011 = v011;
+        if !v011 {
+            self.release_where(|_| true);
+            for c in self.counts.values_mut() {
+                c.paced = None;
+            }
+            self.edit = Default::default();
+        }
     }
 
-    /// A command from the program. It answers the surface it names, which
-    /// releases what it held to the next [`Pacer::pace`]; a placement turns
-    /// pacing on or off (`P`).
-    pub fn command(&mut self, cmd: &Message) {
-        let Some(surface) = cmd.get("s") else {
+    /// Everything starts again: a full reset, or the program's session
+    /// ended. What was held is dropped with its surfaces.
+    pub fn reset(&mut self) {
+        *self = Pacer {
+            frame: self.frame,
+            one: self.one,
+            alt: self.alt,
+            ..Pacer::default()
+        };
+    }
+
+    /// Surface `s` was created: its count starts at 0, with nothing out.
+    pub fn created(&mut self, s: &str) {
+        self.held.retain(|h| h.key != s);
+        self.counts.insert(s.to_string(), Count::default());
+    }
+
+    /// Surface `s` is gone, and what it held with it.
+    pub fn gone(&mut self, s: &str) {
+        self.held.retain(|h| h.key != s);
+        self.counts.remove(s);
+    }
+
+    /// A placement's `pace` (SPEC §5.2): on, the surface's held kinds wait
+    /// for answers; off, what it holds goes at once, as a round that needs
+    /// no answer, and nothing is held after.
+    pub fn set_paced(&mut self, s: &str, on: bool) {
+        if !self.v011 {
+            return;
+        }
+        let Some(c) = self.counts.get_mut(s) else {
             return;
         };
-        let out = &mut self.released;
-        match (cmd.action(), cmd.get("P")) {
-            ("place", Some("1")) => {
-                self.surfaces.entry(surface.to_string()).or_default();
+        match (on, c.paced.is_some()) {
+            (true, false) => {
+                c.paced = Some(Window {
+                    one: self.one,
+                    ..Window::default()
+                })
             }
-            ("place", Some("0")) => {
-                if let Some(mut p) = self.surfaces.remove(surface) {
-                    flush(surface, &mut p, out);
-                }
-                return;
+            (false, true) => {
+                c.paced = None;
+                self.release_where(|k| k == s);
             }
             _ => {}
         }
-        if let Some(p) = self.surfaces.get_mut(surface) {
-            let now = Instant::now();
-            if let Some(w) = p.win.answer(now, self.frame) {
-                trace::instant(
-                    "blitz.pace.window",
-                    &[
-                        ("s", Arg::S(surface)),
-                        ("w", Arg::U(u64::from(w))),
-                        ("base_us", Arg::U(p.win.base_us())),
-                        ("gap_us", Arg::U(p.win.gap_us())),
-                    ],
-                );
+    }
+
+    /// An `a=edit` on the screen in use (SPEC §10.6): what it takes, and
+    /// whether a held key's repeats are paced. One that changes `take` or
+    /// turns `pace` off sends the held command.
+    pub fn set_edit(&mut self, take: Vec<String>, pace: bool) {
+        let screen = usize::from(self.alt);
+        let pace = pace && self.v011;
+        let (old, was) = &self.edit[screen];
+        if *old != take || (*was && !pace) {
+            self.release_where(|k| k == STREAM);
+        }
+        self.edit[screen] = (take, pace);
+        self.sync_stream();
+    }
+
+    /// The screen in use: a switch sends the held command. Leaving the
+    /// alternate screen drops what its `a=edit` asked for.
+    pub fn set_screen(&mut self, alt: bool) {
+        if alt == self.alt {
+            return;
+        }
+        self.release_where(|k| k == STREAM);
+        if self.alt {
+            self.edit[1] = Default::default();
+        }
+        self.alt = alt;
+        self.sync_stream();
+    }
+
+    /// The stream is paced while the screen in use asked for it.
+    fn sync_stream(&mut self) {
+        let on = self.edit[usize::from(self.alt)].1;
+        let one = self.one;
+        let c = self.counts.entry(STREAM.to_string()).or_default();
+        match (on, c.paced.is_some()) {
+            (true, false) => {
+                c.paced = Some(Window {
+                    one,
+                    ..Window::default()
+                })
             }
-            if !p.held.is_empty() && p.win.room(now, self.frame) {
-                flush(surface, p, out);
-                p.win.send(now, self.frame);
-            }
+            (false, true) => c.paced = None,
+            _ => {}
         }
     }
 
-    /// The effects the host made, paced: what a paced surface holds stays
-    /// here until the program answers. `precise` says whether an element
-    /// of a surface asks for precise drags.
-    pub fn pace(
-        &mut self,
-        effects: Vec<Effect>,
-        precise: &dyn Fn(&str, &str) -> bool,
-        meta: Option<Meta>,
-    ) -> Vec<Effect> {
-        let meta = meta.unwrap_or_default();
-        let mut out = std::mem::take(&mut self.released);
-        if self.surfaces.is_empty() {
-            out.extend(effects);
-            return out;
+    /// A command from the program, whole: its `ack` answers its surface,
+    /// or the stream, which releases what that held once its window has
+    /// room. A malformed `ack` answers nothing; the host refuses the
+    /// command (`EINVAL`).
+    pub fn answer(&mut self, cmd: &Message) {
+        if !self.v011 {
+            return;
         }
-        // What waited out a frame goes now, before anything newer.
+        let Ok(Some(a)) = hotty::host::answer_of(cmd) else {
+            return;
+        };
+        let key = a.surface.unwrap_or_default();
         let now = Instant::now();
-        for (surface, p) in &mut self.surfaces {
-            if !p.held.is_empty() && p.win.room(now, self.frame) {
-                flush(surface, p, &mut out);
-                p.win.send(now, self.frame);
-            }
+        let frame = self.frame;
+        let Some(c) = self.counts.get_mut(&key) else {
+            return;
+        };
+        let Some(w) = &mut c.paced else {
+            return;
+        };
+        // Past what was sent, it is all of it.
+        let ack = a.ack.min(c.sent);
+        if ack <= c.heard {
+            return;
         }
+        c.heard = ack;
+        let (rounds, changed) = w.answer(now, frame, ack);
+        if let Some(n) = changed {
+            trace::instant(
+                "blitz.pace.window",
+                &[
+                    ("s", Arg::S(&key)),
+                    ("w", Arg::U(u64::from(n))),
+                    ("base_us", Arg::U(w.base_us())),
+                    ("gap_us", Arg::U(w.gap_us())),
+                ],
+            );
+        }
+        trace::instant(
+            "blitz.pace.answer",
+            &[
+                ("s", Arg::S(&key)),
+                ("ack", Arg::U(ack)),
+                ("rounds", Arg::U(rounds as u64)),
+            ],
+        );
+        if rounds > 0 && w.room(now, frame) && self.held.iter().any(|h| h.key == key) {
+            let mut out = std::mem::take(&mut self.released);
+            self.flush(now, &mut out, |k| k == key, true);
+            self.released = out;
+        }
+    }
+
+    /// Everything held, at once: before the embedder writes to the
+    /// program's input itself (a key's bytes, a paste, a mouse report).
+    pub fn flush_all(&mut self) -> Vec<Effect> {
+        let now = Instant::now();
+        let mut out = std::mem::take(&mut self.released);
+        self.flush(now, &mut out, |_| true, true);
+        out
+    }
+
+    /// The effects the host made, paced: each event counted, a paced
+    /// surface's held kinds held while its window is full, and everything
+    /// else after what is held. The embedder passes every effect through
+    /// here once on the way to the program.
+    pub fn pace(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        self.pace_with(effects, false)
+    }
+
+    /// [`Pacer::pace`], where a `command` is a held key's repeat (SPEC
+    /// §10.6): the stream's held kind while it is paced.
+    pub fn pace_with(&mut self, effects: Vec<Effect>, repeat: bool) -> Vec<Effect> {
+        let now = Instant::now();
+        let mut out = std::mem::take(&mut self.released);
+        // What waited out its gate goes now, before anything newer.
+        self.due(now, &mut out);
         out.reserve(effects.len());
         for e in effects {
             let Effect::Reply(bytes) = &e else {
                 out.push(e);
                 continue;
             };
-            let Fed::Complete(m) = self.decoder.feed(bytes) else {
-                out.push(e);
-                continue;
-            };
-            let surface = m.get("s").unwrap_or_default().to_string();
-            if m.action() != "ev" {
-                out.push(e);
-                continue;
-            }
-            let kind = m.get("e").unwrap_or_default().to_string();
-            if !self.surfaces.contains_key(&surface) {
-                // An event of no paced surface (a command from a key, one
-                // on another surface) goes after what every paced surface
-                // holds, so that order is kept across them too.
-                if !HELD.contains(&kind.as_str()) {
-                    for (name, p) in &mut self.surfaces {
-                        if !p.held.is_empty() {
-                            flush(name, p, &mut out);
-                            p.win.send(now, self.frame);
-                        }
+            match read(bytes) {
+                Read::Event(m) => self.event(m, e, repeat, now, &mut out),
+                Read::Replies(msgs) => {
+                    if msgs.iter().any(|m| m.action() == "ev") {
+                        self.flush(now, &mut out, |_| true, true);
+                    } else if msgs.iter().any(answers_query) {
+                        // The stream's count starts again after what it held.
+                        self.flush(now, &mut out, |k| k == STREAM, true);
                     }
-                }
-                out.push(e);
-                continue;
-            }
-            let target = m.get("t").unwrap_or_default().to_string();
-            let body: Value = if m.payload.is_empty() {
-                Value::Null
-            } else {
-                rmp_serde::from_slice(&m.payload).unwrap_or(Value::Null)
-            };
-            let finger = body.get("finger").and_then(Value::as_i64).unwrap_or(-1);
-            let p = self.surfaces.get_mut(&surface).expect("paced");
-            match kind.as_str() {
-                "dragstart" => {
-                    flush(&surface, p, &mut out);
-                    self.starts.insert(
-                        (surface.clone(), target.clone(), finger),
-                        Start {
-                            at: now,
-                            device: meta.time,
-                        },
-                    );
-                    if precise(&surface, &target) {
-                        p.precise.insert((target.clone(), finger));
-                    }
+                    self.sent(&msgs, now);
                     out.push(e);
-                    p.win.send(now, self.frame);
                 }
-                "dragend" => {
-                    let start = self
-                        .starts
-                        .remove(&(surface.clone(), target.clone(), finger));
-                    // The held drag of this element and finger goes first,
-                    // and the dragend carries the step it ends on.
-                    flush(&surface, p, &mut out);
-                    if p.precise.remove(&(target.clone(), finger)) {
-                        let mut body = body;
-                        add_point(&mut body, start, now, meta);
-                        out.push(Effect::Reply(encode(&m.control, &body)));
-                    } else {
-                        out.push(e);
-                    }
-                    p.win.send(now, self.frame);
-                }
-                k if HELD.contains(&k) => {
-                    let key = (kind.clone(), target.clone(), finger);
-                    let mut body = body;
-                    let is_precise = k == "drag" && p.precise.contains(&(target.clone(), finger));
-                    if is_precise {
-                        let start = self
-                            .starts
-                            .get(&(surface.clone(), target.clone(), finger))
-                            .copied();
-                        add_point(&mut body, start, now, meta);
-                    }
-                    if p.held.is_empty() && p.win.room(now, self.frame) {
-                        out.push(if is_precise {
-                            Effect::Reply(encode(&m.control, &body))
-                        } else {
-                            e
-                        });
-                        p.win.send(now, self.frame);
-                        continue;
-                    }
-                    match p.held.iter_mut().find(|h| h.key == key) {
-                        Some(h) => {
-                            merge(&kind, &mut h.body, body);
-                            h.merged += 1;
-                        }
-                        None => {
-                            p.since.get_or_insert(now);
-                            p.held.push(Held {
-                                control: m.control.clone(),
-                                body,
-                                key,
-                                merged: 1,
-                            });
-                        }
-                    }
-                }
-                _ => {
-                    flush(&surface, p, &mut out);
+                Read::Input(msgs) => {
+                    self.flush(now, &mut out, |_| true, true);
+                    self.sent(&msgs, now);
                     out.push(e);
-                    p.win.send(now, self.frame);
                 }
             }
         }
         out
     }
+
+    /// Counts what goes out among `msgs`, and starts the stream's count
+    /// again at a reply to a query.
+    fn sent(&mut self, msgs: &[Message], now: Instant) {
+        for m in msgs {
+            match m.action() {
+                "ev" => {
+                    let key = m.get("s").unwrap_or_default().to_string();
+                    let event = (m.get("e") == Some("hover")).then(|| m.event()).flatten();
+                    self.count(&key, event.as_ref(), now);
+                }
+                _ if answers_query(m) => {
+                    let c = self.counts.entry(STREAM.to_string()).or_default();
+                    c.sent = 0;
+                    c.heard = 0;
+                    if let Some(w) = &mut c.paced {
+                        w.rounds.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One event `m` of the host's, its bytes in `e`.
+    fn event(&mut self, m: Message, e: Effect, repeat: bool, now: Instant, out: &mut Vec<Effect>) {
+        let key = m.get("s").unwrap_or_default().to_string();
+        let kind = m.get("e").unwrap_or_default();
+        let paced = self.v011 && self.paced(&key);
+        let held_kind = if key == STREAM {
+            kind == "command" && repeat && paced
+        } else {
+            HELD.contains(&kind)
+        };
+        let typed = (paced && held_kind || kind == "hover")
+            .then(|| m.event())
+            .flatten();
+        let out_of = typed
+            .as_ref()
+            .is_some_and(|t| t.hover.is_some_and(|h| h.out) || t.move_.is_some_and(|m| m.out));
+        if paced
+            && held_kind
+            && !out_of
+            && let Some(event) = typed.clone()
+        {
+            let room = self
+                .counts
+                .get_mut(&key)
+                .and_then(|c| c.paced.as_mut())
+                .is_some_and(|w| w.room(now, self.frame));
+            if !room || self.held.iter().any(|h| h.key == key) {
+                self.hold(key, event, now);
+                return;
+            }
+        } else if !held_kind {
+            // Order: what is held goes first, every surface's and the
+            // stream's.
+            self.flush(now, out, |_| true, true);
+        } else if out_of {
+            // An out is never held, and what its surface holds goes first.
+            self.flush(now, out, |k| k == key, true);
+        }
+        out.push(e);
+        self.count(&key, typed.as_ref(), now);
+    }
+
+    /// One event sent under `key`: counted, and a round of a paced one.
+    fn count(&mut self, key: &str, event: Option<&Event>, now: Instant) {
+        let frame = self.frame;
+        let c = self.counts.entry(key.to_string()).or_default();
+        c.sent += 1;
+        if let Some(e) = event
+            && let Some(h) = e.hover
+        {
+            c.hover = (!h.out).then(|| e.target.clone());
+        }
+        if let Some(w) = &mut c.paced {
+            w.send(now, frame, c.sent);
+        }
+    }
+
+    /// Holds `event` of `key`: merged into the newest held for its surface
+    /// and finger where the two are alike, else after it.
+    fn hold(&mut self, key: String, event: Event, now: Instant) {
+        let newest = self
+            .held
+            .iter_mut()
+            .rev()
+            .find(|h| h.key == key && h.finger == event.finger);
+        if let Some(h) = newest {
+            if alike(&h.event, &event) {
+                merge(&mut h.event, event);
+                h.merged += 1;
+                return;
+            }
+            // A caret merges into its field's input, as its `sel`.
+            if event.kind == "caret" && h.event.kind == "input" && h.event.target == event.target {
+                h.event.sel = event.sel;
+                h.merged += 1;
+                return;
+            }
+        }
+        self.held.push(Held {
+            key,
+            finger: event.finger,
+            event,
+            merged: 1,
+            since: now,
+        });
+    }
+
+    /// Sends what is held of the keys whose gate has passed with room in
+    /// their window.
+    fn due(&mut self, now: Instant, out: &mut Vec<Effect>) {
+        if self.held.is_empty() {
+            return;
+        }
+        let frame = self.frame;
+        let mut keys: Vec<String> = Vec::new();
+        for h in &self.held {
+            if !keys.contains(&h.key) {
+                keys.push(h.key.clone());
+            }
+        }
+        for key in keys {
+            let room = self
+                .counts
+                .get_mut(&key)
+                .and_then(|c| c.paced.as_mut())
+                .is_some_and(|w| w.room(now, frame));
+            if room {
+                self.flush(now, out, |k| k == key, true);
+            }
+        }
+    }
+
+    /// Sends what is held of the keys `which` takes, in the order held, each
+    /// key's as one round, which is out when `round` and the key is paced.
+    fn flush(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<Effect>,
+        which: impl Fn(&str) -> bool,
+        round: bool,
+    ) {
+        if self.held.is_empty() {
+            return;
+        }
+        let t0 = trace::now();
+        let (go, keep): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|h| which(&h.key));
+        self.held = keep;
+        if go.is_empty() {
+            return;
+        }
+        let mut keys: Vec<(String, u64, u64, u64)> = Vec::new();
+        let frame = self.frame;
+        for h in go {
+            let c = self.counts.entry(h.key.clone()).or_default();
+            let i = match keys.iter().position(|k| k.0 == h.key) {
+                Some(i) => i,
+                None => {
+                    keys.push((h.key.clone(), 0, 0, h.since.elapsed().as_micros() as u64));
+                    keys.len() - 1
+                }
+            };
+            keys[i].2 += u64::from(h.merged);
+            // A merged hover naming what the program last heard says
+            // nothing new (SPEC §9.4).
+            if let Some(hv) = h.event.hover
+                && !hv.out
+                && c.hover.as_deref() == Some(h.event.target.as_str())
+            {
+                continue;
+            }
+            out.push(Effect::Reply(encode(&h.event)));
+            keys[i].1 += 1;
+            c.sent += 1;
+            if let Some(hv) = h.event.hover {
+                c.hover = (!hv.out).then(|| h.event.target.clone());
+            }
+        }
+        for (key, events, merged, hold) in keys {
+            if round
+                && events > 0
+                && let Some(c) = self.counts.get_mut(&key)
+                && let Some(w) = &mut c.paced
+            {
+                w.send(now, frame, c.sent);
+            }
+            trace::span(
+                "blitz.pace.flush",
+                t0,
+                &[
+                    ("s", Arg::S(&key)),
+                    ("events", Arg::U(events)),
+                    ("merged", Arg::U(merged)),
+                    ("hold_us", Arg::U(hold)),
+                ],
+            );
+        }
+    }
+
+    /// What `which` keys hold goes out at the next chance, as a round that
+    /// needs no answer.
+    fn release_where(&mut self, which: impl Fn(&str) -> bool) {
+        let mut out = std::mem::take(&mut self.released);
+        self.flush(Instant::now(), &mut out, which, false);
+        self.released = out;
+    }
 }
 
-/// The rounds a surface has in flight, and how many it may have.
+/// Whether `next` merges into `held` (SPEC §9.10): the same kind and
+/// element (a hover's any element), the same keys held, a wheel's the same
+/// `precise`, a command's the same name and key.
+fn alike(held: &Event, next: &Event) -> bool {
+    held.kind == next.kind
+        && (held.kind == "hover" || held.target == next.target)
+        && held.mods == next.mods
+        && match (&held.wheel, &next.wheel) {
+            (Some(a), Some(b)) => a.precise == b.precise,
+            _ => true,
+        }
+        && match (&held.command, &next.command) {
+            (Some(a), Some(b)) => a.name == b.name && a.key == b.key,
+            _ => true,
+        }
+}
+
+/// `next` merged into `held`: a precise drag's points add up, with their
+/// pressures while every point has one, a wheel's moves sum, a command's
+/// presses add up, and of everything else the last one stands.
+fn merge(held: &mut Event, next: Event) {
+    let old = std::mem::replace(held, next);
+    if let (Some(a), Some(b)) = (old.drag, &mut held.drag) {
+        let whole = |d: &hotty::Drag| d.pressure.len() == d.points.len();
+        let pressure = if whole(&a) && whole(b) {
+            [a.pressure, std::mem::take(&mut b.pressure)].concat()
+        } else {
+            Vec::new()
+        };
+        b.points = [a.points, std::mem::take(&mut b.points)].concat();
+        b.pressure = if pressure.len() == b.points.len() {
+            pressure
+        } else {
+            Vec::new()
+        };
+    }
+    if let (Some(a), Some(b)) = (old.wheel, &mut held.wheel) {
+        b.dx += a.dx;
+        b.dy += a.dy;
+    }
+    if let (Some(a), Some(b)) = (old.command, &mut held.command) {
+        b.times = a.times.max(1) + b.times.max(1);
+    }
+}
+
+/// The rounds a paced surface has out, and how many it may have (HOST.md
+/// §6).
 ///
-/// The window is the answer latency lately over the program's pace, or a
-/// frame if that is longer: a far link holds that many rounds, and more
-/// would only queue in the program. The pace is measured from rounds out
-/// together: an answer more than a frame later than the usual shortest
-/// latency waited in the program, so the gap since the answer before is
-/// its pace (the median of the latest). While no answer waited lately,
-/// the program keeps up, and the window is the latency over a frame (two
-/// at least, so a round that waits shows), or one if the latency is under
-/// a frame. It grows by one on an answer to a round that went while the
-/// window was full, and only then, and shrinks at once.
-///
-/// Answers are counted in order, one a round, but a program may read
-/// several rounds at once and answer them once. So what goes within a
-/// frame of the last round is part of it, and a round out longer than
-/// any answer could take ([`Window::expired`]) counts as answered. An
-/// answer then paired with a later round looks quick, so the latency is
-/// the shortest but the quickest few.
+/// The base is the 4th shortest latency of the last 32 answered rounds,
+/// from when each went to the answer whose `ack` covers it. The pace is
+/// measured from answers to rounds that were out together: an answer whose
+/// oldest round was already out when the answer before it came gives the
+/// gap between the two as a sample, and the pace is the median of the last
+/// 8, once there are 3. The window is the base over the larger of the pace
+/// and a frame: two at least while the program keeps up, a round waiting
+/// while it renders the last; it grows by one on an answer to a round that
+/// went while the window was full, and shrinks at once. With a round out,
+/// the next goes at most once a gate.
 #[derive(Default)]
 pub struct Window {
-    /// The rounds in flight, oldest first: when each went, and whether
-    /// the window was full with it.
-    sent: VecDeque<(Instant, bool)>,
-    /// The rounds that may be in flight (0 counts as 1).
+    /// The rounds out, oldest first.
+    rounds: VecDeque<Round>,
+    /// The rounds that may be out (0 counts as 1).
     w: u32,
     /// The latest answer latencies.
     latencies: VecDeque<Duration>,
@@ -340,41 +691,62 @@ pub struct Window {
     /// was measured.
     paces: VecDeque<Duration>,
     gap: Option<(Duration, Instant)>,
-    /// When the last answer came, and its latency.
-    last_answer: Option<(Instant, Duration)>,
+    /// When the last answer came.
+    last_answer: Option<Instant>,
+    /// The test interface's window of one round.
+    one: bool,
 }
 
-/// How many latencies the latency is taken over, and how many of the
-/// quickest it leaves out once it has them all.
+/// A round out: when it went, the count its last event made, and whether
+/// the window was full with it.
+struct Round {
+    at: Instant,
+    last: u64,
+    full: bool,
+}
+
+/// How many latencies the base is taken over, and how many of the quickest
+/// it leaves out once it has them all.
 const LATENCIES: usize = 32;
 const QUICKEST_LEFT_OUT: usize = 3;
 /// How many paces the median is taken over, and how many it needs: one
 /// slow read is not the program's pace.
 const PACES: usize = 8;
 const PACES_TRUSTED: usize = 3;
-/// The most rounds in flight.
+/// The most rounds out.
 const WINDOW_MAX: u32 = 16;
-/// A gap older than this is measured again.
+/// A pace older than this is measured again.
 const GAP_STALE: Duration = Duration::from_secs(5);
 
 impl Window {
-    /// Whether a round may go at `now`: fewer than the window are in
-    /// flight, and while one is, a frame passed since the last went.
-    pub fn room(&mut self, now: Instant, frame: Duration) -> bool {
-        self.expire(now, frame);
-        match self.sent.back() {
+    fn limit(&self) -> usize {
+        if self.one { 1 } else { self.w.max(1) as usize }
+    }
+
+    /// Whether a round may go at `now`: fewer than the window are out, and
+    /// while one is, its gate has passed since the last went.
+    pub fn room(&self, now: Instant, frame: Duration) -> bool {
+        match self.rounds.back() {
             None => true,
-            Some(&(last, _)) => {
-                self.sent.len() < self.w.max(1) as usize
-                    && now.duration_since(last) >= self.gate(frame)
+            Some(r) => {
+                self.rounds.len() < self.limit() && now.duration_since(r.at) >= self.gate(frame)
             }
         }
     }
 
-    /// How far apart rounds go while one is out: a frame, or the round
-    /// trip when it is shorter, so a near program that answers in less
-    /// than a frame isn't held for one. Never under a quarter frame: what
-    /// comes at once is one round.
+    /// When a round may go with the window not full: the gate after the
+    /// last; none while it is full.
+    fn opens_at(&self, frame: Duration) -> Option<Instant> {
+        match self.rounds.back() {
+            None => Some(Instant::now()),
+            Some(r) if self.rounds.len() < self.limit() => Some(r.at + self.gate(frame)),
+            Some(_) => None,
+        }
+    }
+
+    /// How far apart rounds go while one is out: a frame, or the base when
+    /// it is shorter, so a near program that answers in less than a frame
+    /// isn't held for one; never under a quarter frame.
     fn gate(&self, frame: Duration) -> Duration {
         if self.latencies.is_empty() {
             frame
@@ -383,68 +755,48 @@ impl Window {
         }
     }
 
-    /// A round went at `now`, unless it is part of the last.
-    pub fn send(&mut self, now: Instant, frame: Duration) {
-        if self
-            .sent
-            .back()
-            .is_none_or(|&(last, _)| now.duration_since(last) >= self.gate(frame))
+    /// Events went at `now`, the last of them making the count `last`:
+    /// one round with what else went at that instant.
+    pub fn send(&mut self, now: Instant, _frame: Duration, last: u64) {
+        if let Some(r) = self.rounds.back_mut()
+            && r.at == now
         {
-            let full = self.sent.len() + 1 >= self.w.max(1) as usize;
-            self.sent.push_back((now, full));
-        }
-    }
-
-    /// How long a round can be out before its answer must have come: twice
-    /// the latency, a queue of a full window at the program's pace, and a
-    /// frame. None before the first answer.
-    fn expired(&self, frame: Duration) -> Option<Duration> {
-        if self.latencies.is_empty() {
-            return None;
-        }
-        let pace = self.gap.map_or(frame, |(g, _)| g.max(frame));
-        Some(self.base() * 2 + pace * (self.w.max(1) + 1) + frame)
-    }
-
-    /// Rounds out past [`Window::expired`] were answered together with
-    /// an earlier one.
-    fn expire(&mut self, now: Instant, frame: Duration) {
-        let Some(limit) = self.expired(frame) else {
+            r.last = last;
             return;
-        };
-        while self
-            .sent
-            .front()
-            .is_some_and(|&(at, _)| now.duration_since(at) > limit)
-        {
-            self.sent.pop_front();
         }
+        let full = self.rounds.len() + 1 >= self.limit();
+        self.rounds.push_back(Round {
+            at: now,
+            last,
+            full,
+        });
     }
 
-    /// An answer at `now`. Returns the window when it changed.
-    pub fn answer(&mut self, now: Instant, frame: Duration) -> Option<u32> {
-        self.expire(now, frame);
-        let (at, full) = self.sent.pop_front()?;
-        let latency = now.duration_since(at);
-        self.latencies.push_back(latency);
-        if self.latencies.len() > LATENCIES {
-            self.latencies.pop_front();
+    /// An answer at `now` whose `ack` is `ack`: the rounds it covers are
+    /// answered. Returns how many, and the window when it changed.
+    pub fn answer(&mut self, now: Instant, frame: Duration, ack: u64) -> (usize, Option<u32>) {
+        let mut answered = 0;
+        let mut oldest = None;
+        let mut full = false;
+        while let Some(r) = self.rounds.front()
+            && r.last <= ack
+        {
+            let r = self.rounds.pop_front().expect("front");
+            oldest.get_or_insert(r.at);
+            full |= r.full;
+            answered += 1;
+            self.latencies.push_back(now.duration_since(r.at));
+            if self.latencies.len() > LATENCIES {
+                self.latencies.pop_front();
+            }
         }
-        // Each round that went out before the last answer came says how the
-        // program keeps up. One that came back later than that one by more
-        // than a frame, and later than the link takes, waited in the program
-        // behind it: the time between the two answers is the program's. One
-        // that didn't wait shows the program kept up. The median says which
-        // most rounds did, so a late answer on a jittery link, or one slow
-        // read, does not set the pace.
-        if let Some((prev, prev_latency)) = self.last_answer.filter(|&(prev, _)| at < prev) {
-            let waited = latency > prev_latency + frame && latency > self.base() + frame;
-            let pace = if waited {
-                now.duration_since(prev).max(frame)
-            } else {
-                frame
-            };
-            self.paces.push_back(pace);
+        let Some(oldest) = oldest else {
+            return (0, None);
+        };
+        // A round already out when the answer before came waited behind
+        // it: the gap between the two answers is the program's pace.
+        if let Some(prev) = self.last_answer.filter(|&prev| oldest < prev) {
+            self.paces.push_back(now.duration_since(prev));
             if self.paces.len() > PACES {
                 self.paces.pop_front();
             }
@@ -454,17 +806,18 @@ impl Window {
                 self.gap = Some((sorted[sorted.len() / 2], now));
             }
         }
-        self.last_answer = Some((now, latency));
+        self.last_answer = Some(now);
         let target = self.target(now, frame);
         let w = if full {
             target.min(self.w.max(1) + 1)
         } else {
             target.min(self.w.max(1))
         };
-        (w != self.w).then(|| {
+        let changed = (w != self.w).then(|| {
             self.w = w;
             w
-        })
+        });
+        (answered, changed)
     }
 
     fn base(&self) -> Duration {
@@ -480,11 +833,11 @@ impl Window {
 
     fn target(&self, now: Instant, frame: Duration) -> u32 {
         let base = self.base();
-        let over = |d: Duration| (base.as_secs_f64() / d.as_secs_f64()).round() as u32;
+        let over = |d: Duration| (base.as_secs_f64() / d.max(frame).as_secs_f64()).round() as u32;
         match self.gap {
             // A program that keeps up has a round waiting while it renders
             // the last, as it would unpaced: it never waits for the host.
-            Some((gap, at)) if now.duration_since(at) < GAP_STALE && !gap.is_zero() => {
+            Some((gap, at)) if now.duration_since(at) < GAP_STALE => {
                 let least = if gap <= frame { 2 } else { 1 };
                 over(gap).clamp(least, WINDOW_MAX)
             }
@@ -499,116 +852,6 @@ impl Window {
     fn gap_us(&self) -> u64 {
         self.gap.map_or(0, |(g, _)| g.as_micros() as u64)
     }
-}
-
-/// Sends what `p` holds, in the order it first came.
-fn flush(surface: &str, p: &mut Paced, out: &mut Vec<Effect>) {
-    if p.held.is_empty() {
-        return;
-    }
-    let t0 = trace::now();
-    let (n, mut merged) = (p.held.len(), 0u64);
-    let hold = p
-        .since
-        .take()
-        .map_or(0, |at| at.elapsed().as_micros() as u64);
-    for h in p.held.drain(..) {
-        merged += u64::from(h.merged);
-        out.push(Effect::Reply(encode(&h.control, &h.body)));
-    }
-    trace::span(
-        "blitz.pace.flush",
-        t0,
-        &[
-            ("s", Arg::S(surface)),
-            ("events", Arg::U(n as u64)),
-            ("merged", Arg::U(merged)),
-            ("hold_us", Arg::U(hold)),
-        ],
-    );
-}
-
-/// A precise drag's step into its body: `pts` with its x and y and the
-/// milliseconds since `start`, by the device's times where both have one,
-/// and `pr` with a pen's pressure.
-fn add_point(body: &mut Value, start: Option<Start>, now: Instant, meta: Meta) {
-    let (Some(x), Some(y)) = (
-        body.get("x").and_then(Value::as_i64),
-        body.get("y").and_then(Value::as_i64),
-    ) else {
-        return;
-    };
-    let t = match (start, meta.time) {
-        (
-            Some(Start {
-                device: Some(d0), ..
-            }),
-            Some(d),
-        ) => i64::from(d.wrapping_sub(d0)),
-        (Some(s), _) => now.duration_since(s.at).as_millis() as i64,
-        (None, _) => 0,
-    };
-    body["pts"] = json!([[x, y, t]]);
-    if let Some(p) = meta.pressure {
-        body["pr"] = json!([p]);
-    }
-}
-
-/// `next` merged into `held`: a precise drag's steps add up, a wheel's
-/// moves sum, and of everything else the last one stands.
-fn merge(kind: &str, held: &mut Value, next: Value) {
-    match kind {
-        "drag" => {
-            let mut pts = held
-                .get_mut("pts")
-                .map(Value::take)
-                .and_then(|v| v.as_array().cloned());
-            if let (Some(pts), Some(more)) = (&mut pts, next.get("pts").and_then(Value::as_array)) {
-                pts.extend(more.iter().cloned());
-            }
-            // Pressures go with the steps only while every step has one.
-            let mut pr = held
-                .get_mut("pr")
-                .map(Value::take)
-                .and_then(|v| v.as_array().cloned());
-            match (&mut pr, next.get("pr").and_then(Value::as_array)) {
-                (Some(pr), Some(more)) => pr.extend(more.iter().cloned()),
-                _ => pr = None,
-            }
-            *held = next;
-            if let Some(pts) = pts {
-                held["pts"] = Value::Array(pts);
-            }
-            match pr {
-                Some(pr) => held["pr"] = Value::Array(pr),
-                None => {
-                    if let Some(m) = held.as_object_mut() {
-                        m.remove("pr");
-                    }
-                }
-            }
-        }
-        "wheel" => {
-            let sum = |k: &str| {
-                held.get(k).and_then(Value::as_f64).unwrap_or(0.0)
-                    + next.get(k).and_then(Value::as_f64).unwrap_or(0.0)
-            };
-            let (dx, dy) = (sum("dx"), sum("dy"));
-            *held = next;
-            held["dx"] = json!(dx);
-            held["dy"] = json!(dy);
-        }
-        _ => *held = next,
-    }
-}
-
-fn encode(control: &Control, body: &Value) -> Vec<u8> {
-    let payload = if body.is_null() {
-        Vec::new()
-    } else {
-        rmp_serde::to_vec_named(body).unwrap_or_default()
-    };
-    hotty::encode_plain(control, &payload).into_bytes()
 }
 
 #[cfg(test)]
@@ -637,36 +880,39 @@ mod tests {
         jitter: impl Fn(u64) -> Duration,
     ) -> (u32, Duration) {
         let mut reads = 0u64;
+        let mut count = 0u64;
         let t0 = Instant::now();
         let mut w = Window::default();
-        let mut arriving: VecDeque<Instant> = VecDeque::new();
-        let mut answers: VecDeque<Instant> = VecDeque::new();
+        // Each round as it arrives, with the count of its last event.
+        let mut arriving: VecDeque<(Instant, u64)> = VecDeque::new();
+        let mut answers: VecDeque<(Instant, u64)> = VecDeque::new();
         let mut busy_until = t0;
         let mut worst = Duration::ZERO;
         let mut now = t0;
         while now < t0 + run {
-            while answers.front().is_some_and(|&a| a <= now) {
-                answers.pop_front();
-                w.answer(now, FRAME);
+            while answers.front().is_some_and(|&(a, _)| a <= now) {
+                let (_, ack) = answers.pop_front().unwrap();
+                w.answer(now, FRAME, ack);
             }
-            if now >= busy_until && arriving.front().is_some_and(|&a| a <= now) {
+            if now >= busy_until && arriving.front().is_some_and(|&(a, _)| a <= now) {
                 // Everything arrived is read at once; the oldest waited
                 // longest.
-                let first = arriving.pop_front().unwrap();
+                let (first, mut ack) = arriving.pop_front().unwrap();
                 worst = worst.max(now - first);
-                while arriving.front().is_some_and(|&a| a <= now) {
-                    arriving.pop_front();
+                while arriving.front().is_some_and(|&(a, _)| a <= now) {
+                    ack = arriving.pop_front().unwrap().1;
                 }
                 busy_until = now + service(now - t0);
                 reads += 1;
                 // The link keeps order: a late answer holds those behind it.
                 let back = busy_until + oneway + jitter(reads);
-                let back = answers.back().map_or(back, |&last| back.max(last));
-                answers.push_back(back);
+                let back = answers.back().map_or(back, |&(last, _)| back.max(last));
+                answers.push_back((back, ack));
             }
             if w.room(now, FRAME) {
-                w.send(now, FRAME);
-                arriving.push_back(now + oneway);
+                count += 1;
+                w.send(now, FRAME, count);
+                arriving.push_back((now + oneway, count));
             }
             now += ms(1);
         }
@@ -713,69 +959,40 @@ mod tests {
         let mut w = Window::default();
         for k in 0..40u64 {
             let at = t0 + ms(4 * k);
-            w.send(at, FRAME);
-            w.answer(at + ms(4), FRAME);
+            w.send(at, FRAME, k + 1);
+            w.answer(at + ms(4), FRAME, k + 1);
         }
         let at = t0 + ms(200);
-        w.send(at, FRAME);
+        w.send(at, FRAME, 41);
         assert!(w.room(at + ms(5), FRAME));
     }
 
-    /// A command from a key names no surface: what a paced surface holds
-    /// goes before it.
     #[test]
-    fn an_event_of_no_paced_surface_goes_after_what_is_held() {
-        let ev = |pairs: &[(&str, &str)], body: Value| {
-            let control: Control = pairs.iter().copied().collect();
-            Effect::Reply(encode(&control, &body))
+    fn an_answer_covers_the_rounds_its_count_does() {
+        let t0 = Instant::now();
+        let mut w = Window {
+            w: 4,
+            ..Window::default()
         };
-        let kinds = |fx: &[Effect]| -> Vec<String> {
-            let mut d = Decoder::default();
-            fx.iter()
-                .filter_map(|e| match e {
-                    Effect::Reply(b) => match d.feed(b) {
-                        Fed::Complete(m) => Some(m.get("e").unwrap_or_default().to_string()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect()
-        };
-        let mut p = Pacer::default();
-        p.command(&Message::new(
-            [("a", "place"), ("s", "x"), ("P", "1")]
-                .into_iter()
-                .collect(),
-            Vec::new(),
-        ));
-        let never = |_: &str, _: &str| false;
-        let drag = |x: i64| {
-            ev(
-                &[("a", "ev"), ("s", "x"), ("e", "drag"), ("t", "c")],
-                json!({"c": 0, "r": 0, "x": x, "y": 0}),
-            )
-        };
-        assert_eq!(kinds(&p.pace(vec![drag(1)], &never, None)), ["drag"]);
-        assert!(p.pace(vec![drag(2)], &never, None).is_empty());
-        let out = p.pace(
-            vec![ev(
-                &[("a", "ev"), ("e", "command")],
-                json!({"name": "undo"}),
-            )],
-            &never,
-            None,
-        );
-        assert_eq!(kinds(&out), ["drag", "command"]);
+        w.send(t0, FRAME, 2);
+        w.send(t0 + ms(20), FRAME, 5);
+        // An ack within the second round answers the first only.
+        assert_eq!(w.answer(t0 + ms(30), FRAME, 4).0, 1);
+        assert_eq!(w.rounds.len(), 1);
+        // One past it answers it too.
+        assert_eq!(w.answer(t0 + ms(40), FRAME, 9).0, 1);
+        assert!(w.rounds.is_empty());
     }
 
     #[test]
-    fn what_goes_in_one_frame_is_one_round() {
+    fn what_goes_at_once_is_one_round() {
         let t0 = Instant::now();
         let mut w = Window::default();
-        for i in 0..4 {
-            w.send(t0 + ms(i), FRAME);
+        for i in 1..=4 {
+            w.send(t0, FRAME, i);
         }
-        w.answer(t0 + ms(11), FRAME);
+        assert_eq!(w.rounds.len(), 1);
+        w.answer(t0 + ms(11), FRAME, 4);
         assert!(w.room(t0 + ms(12), FRAME));
     }
 
@@ -783,17 +1000,14 @@ mod tests {
     fn rounds_answered_together_do_not_hold_the_window() {
         let t0 = Instant::now();
         let mut w = Window::default();
-        w.send(t0, FRAME);
-        w.answer(t0 + ms(11), FRAME);
+        w.send(t0, FRAME, 1);
+        w.answer(t0 + ms(11), FRAME, 1);
         // Two rounds a frame apart, read and answered once.
-        w.send(t0 + ms(20), FRAME);
-        w.send(t0 + ms(40), FRAME);
-        w.answer(t0 + ms(52), FRAME);
-        // The window of two is full again; the round answered with the
-        // other one expires rather than hold it.
-        w.send(t0 + ms(60), FRAME);
-        assert!(!w.room(t0 + ms(70), FRAME));
-        assert!(w.room(t0 + ms(150), FRAME));
+        w.send(t0 + ms(20), FRAME, 2);
+        w.send(t0 + ms(40), FRAME, 3);
+        w.answer(t0 + ms(52), FRAME, 3);
+        assert!(w.rounds.is_empty());
+        assert!(w.room(t0 + ms(60), FRAME));
     }
 
     #[test]
@@ -805,9 +1019,9 @@ mod tests {
         for k in 0..40u64 {
             let at = t0 + ms(200 * k);
             if w.room(at, FRAME) {
-                w.send(at, FRAME);
+                w.send(at, FRAME, k + 1);
             }
-            w.answer(at + ms(163), FRAME);
+            w.answer(at + ms(163), FRAME, k + 1);
         }
         assert!(w.w <= 2, "{}", w.w);
     }
@@ -843,5 +1057,234 @@ mod tests {
         let (w, worst) = settle(ms(80), ms(50), ms(5000));
         assert!((3..=8).contains(&w), "{w} {worst:?}");
         assert!(worst < ms(50 * 2 + 17), "{worst:?}");
+    }
+
+    /// A pacer with surface `x` created and paced, its window kept at one.
+    fn paced() -> Pacer {
+        let mut p = Pacer::default();
+        p.set_window_one(true);
+        p.created("x");
+        p.set_paced("x", true);
+        p
+    }
+
+    fn ev(pairs: &[(&str, &str)], e: &Event) -> Effect {
+        let mut e = e.clone();
+        e.kind = pairs
+            .iter()
+            .find(|(k, _)| *k == "e")
+            .map(|(_, v)| v.to_string())
+            .unwrap_or(e.kind);
+        e.surface = pairs
+            .iter()
+            .find(|(k, _)| *k == "s")
+            .map(|(_, v)| v.to_string());
+        e.target = pairs
+            .iter()
+            .find(|(k, _)| *k == "t")
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_default();
+        Effect::Reply(hotty::host::encode_event(&e).into_bytes())
+    }
+
+    fn drag(t: &str, x: i64, mods: u32) -> Effect {
+        let e = Event {
+            drag: Some(hotty::Drag {
+                c: x,
+                x: Some(x),
+                points: vec![hotty::Point { x, y: 0, ms: x }],
+                ..hotty::Drag::default()
+            }),
+            mods,
+            ..Event::default()
+        };
+        ev(&[("s", "x"), ("e", "drag"), ("t", t)], &e)
+    }
+
+    fn events(fx: &[Effect]) -> Vec<Event> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Reply(b) => match read(b) {
+                    Read::Event(m) => m.event(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ready(s: Option<&str>, ack: &str) -> Message {
+        let mut c = hotty::Control::from([("a", "ready"), ("ack", ack)]);
+        if let Some(s) = s {
+            c.set("s", s);
+        }
+        Message::new(c, Vec::new())
+    }
+
+    fn command(name: &str, key: &str) -> Effect {
+        let e = Event {
+            kind: "command".into(),
+            command: Some(hotty::Command {
+                name: name.into(),
+                key: key.into(),
+                text: String::new(),
+                has_text: false,
+                times: 1,
+            }),
+            ..Event::default()
+        };
+        Effect::Reply(hotty::host::encode_event(&e).into_bytes())
+    }
+
+    #[test]
+    fn a_precise_drag_merges_its_points_and_a_held_one_waits_for_its_round() {
+        let mut p = paced();
+        assert_eq!(events(&p.pace(vec![drag("a", 1, 0)])).len(), 1);
+        assert!(p.pace(vec![drag("a", 2, 0), drag("a", 3, 0)]).is_empty());
+        p.answer(&ready(Some("x"), "1"));
+        let out = events(&p.pace(Vec::new()));
+        assert_eq!(out.len(), 1);
+        let d = out[0].drag.as_ref().unwrap();
+        assert_eq!(d.x, Some(3));
+        let xs: Vec<i64> = d.points.iter().map(|p| p.x).collect();
+        assert_eq!(xs, [2, 3]);
+    }
+
+    #[test]
+    fn a_drag_merges_only_into_the_newest_of_its_element_and_keys() {
+        let mut p = paced();
+        p.pace(vec![drag("a", 1, 0)]);
+        p.pace(vec![
+            drag("a", 2, 0),
+            drag("b", 3, 0),
+            drag("b", 4, 1),
+            drag("b", 5, 1),
+        ]);
+        p.answer(&ready(Some("x"), "1"));
+        let out = events(&p.pace(Vec::new()));
+        let got: Vec<(String, u32, Option<i64>)> = out
+            .iter()
+            .map(|e| (e.target.clone(), e.mods, e.drag.as_ref().unwrap().x))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a".into(), 0, Some(2)),
+                ("b".into(), 0, Some(3)),
+                ("b".into(), 1, Some(5))
+            ]
+        );
+        // The round is 2 to 4: an ack within it answers nothing.
+        p.pace(vec![drag("b", 6, 1)]);
+        p.answer(&ready(Some("x"), "3"));
+        assert!(p.pace(Vec::new()).is_empty());
+        p.answer(&ready(Some("x"), "4"));
+        assert_eq!(events(&p.pace(Vec::new())).len(), 1);
+    }
+
+    #[test]
+    fn an_ack_past_what_was_sent_is_all_of_it_and_no_greater_than_the_last_answers_nothing() {
+        let mut p = paced();
+        p.pace(vec![drag("a", 1, 0)]);
+        p.pace(vec![drag("a", 2, 0)]);
+        p.answer(&ready(Some("x"), "99"));
+        assert_eq!(events(&p.pace(Vec::new())).len(), 1);
+        p.pace(vec![drag("a", 3, 0)]);
+        // Heard is 1, the count sent, not 99: 2 answers the round.
+        p.answer(&ready(Some("x"), "2"));
+        assert_eq!(events(&p.pace(Vec::new())).len(), 1);
+        p.pace(vec![drag("a", 4, 0)]);
+        p.answer(&ready(Some("x"), "2"));
+        assert!(p.pace(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_malformed_ack_and_one_to_an_unpaced_surface_answer_nothing() {
+        let mut p = paced();
+        p.created("y");
+        p.pace(vec![drag("a", 1, 0)]);
+        p.pace(vec![drag("a", 2, 0)]);
+        p.answer(&ready(Some("x"), "01"));
+        p.answer(&ready(Some("y"), "1"));
+        assert!(p.pace(Vec::new()).is_empty());
+    }
+
+    /// A command from a key names no surface: what a paced surface holds
+    /// goes before it, and so does what an embedder writes itself.
+    #[test]
+    fn what_is_held_goes_before_any_other_event_and_the_programs_input() {
+        let mut p = paced();
+        p.pace(vec![drag("a", 1, 0)]);
+        p.pace(vec![drag("a", 2, 0)]);
+        let out = events(&p.pace(vec![command("undo", "ctrl+z")]));
+        let kinds: Vec<&str> = out.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["drag", "command"]);
+        p.answer(&ready(Some("x"), "2"));
+        p.pace(vec![drag("a", 3, 0)]);
+        p.pace(vec![drag("a", 4, 0)]);
+        assert_eq!(events(&p.flush_all()).len(), 1);
+        p.answer(&ready(Some("x"), "4"));
+        p.pace(vec![drag("a", 5, 0)]);
+        p.pace(vec![drag("a", 6, 0)]);
+        let out = p.pace(vec![Effect::Reply(b"\x1b[A".to_vec())]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1], Effect::Reply(b"\x1b[A".to_vec()));
+    }
+
+    #[test]
+    fn pace_off_sends_what_is_held_as_a_round_that_needs_no_answer() {
+        let mut p = paced();
+        p.pace(vec![drag("a", 1, 0)]);
+        p.pace(vec![drag("a", 2, 0)]);
+        p.set_paced("x", false);
+        assert_eq!(events(&p.pace(Vec::new())).len(), 1);
+        assert_eq!(events(&p.pace(vec![drag("a", 3, 0)])).len(), 1);
+    }
+
+    #[test]
+    fn a_hover_merges_across_elements_and_one_naming_what_was_heard_is_not_sent() {
+        let mut p = paced();
+        let hover = |t: &str| {
+            let e = Event {
+                hover: Some(hotty::Hover {
+                    c: Some(0),
+                    r: Some(0),
+                    out: false,
+                }),
+                ..Event::default()
+            };
+            ev(&[("s", "x"), ("e", "hover"), ("t", t)], &e)
+        };
+        assert_eq!(events(&p.pace(vec![hover("h1")])).len(), 1);
+        p.pace(vec![hover("h2"), hover("h1")]);
+        p.answer(&ready(Some("x"), "1"));
+        assert!(p.pace(Vec::new()).is_empty());
+        // Nothing went, so nothing is out: the next goes at once.
+        assert_eq!(events(&p.pace(vec![hover("h3")])).len(), 1);
+    }
+
+    #[test]
+    fn a_held_keys_repeats_merge_into_one_command_with_times() {
+        let mut p = Pacer::default();
+        p.set_window_one(true);
+        p.set_edit(vec!["undo".into()], true);
+        let out = events(&p.pace_with(vec![command("undo", "ctrl+z")], true));
+        assert_eq!(out.len(), 1);
+        assert!(
+            p.pace_with(
+                vec![command("undo", "ctrl+z"), command("undo", "ctrl+z")],
+                true
+            )
+            .is_empty()
+        );
+        p.answer(&ready(None, "1"));
+        let out = events(&p.pace(Vec::new()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].command.as_ref().unwrap().times, 2);
+        // Another key's repeat holds after it; a switch of screen sends both.
+        p.pace_with(vec![command("undo", "ctrl+z")], true);
+        p.pace_with(vec![command("undo", "super+z")], true);
+        p.set_screen(true);
+        assert_eq!(events(&p.pace(Vec::new())).len(), 2);
     }
 }

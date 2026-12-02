@@ -325,7 +325,7 @@ impl Event {
 
 thread_local! {
     /// The kind of pointer of the input the host is handling (SPEC §9:
-    /// `pointer`), in a 0.10 session: none from the keyboard, and outside
+    /// `pointer`): none from the keyboard, and outside
     /// an input.
     static VIA: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
@@ -333,6 +333,11 @@ thread_local! {
 /// The input under way is of the kind of pointer `kind` until it is
 /// dropped ([`Event::encode`]).
 pub(crate) struct Via(Option<&'static str>);
+
+/// The kind of pointer of the input under way.
+pub(crate) fn pointer_kind() -> Option<&'static str> {
+    VIA.get()
+}
 
 pub(crate) fn via(kind: Option<&'static str>) -> Via {
     Via(VIA.replace(kind))
@@ -342,6 +347,55 @@ impl Drop for Via {
     fn drop(&mut self) {
         VIA.set(self.0);
     }
+}
+
+/// When the pointer input under way happened, on the host's clock and on
+/// the device's where it times its input, and a pen's pressure: what a
+/// precise drag's points carry (SPEC §9.1).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stamp {
+    pub at: std::time::Instant,
+    pub time: Option<u32>,
+    pub pressure: Option<f32>,
+}
+
+impl Stamp {
+    /// Now, with what `p`'s device said of it: a pressure only from a pen.
+    pub fn of(p: &PointerInput) -> Stamp {
+        Stamp {
+            at: std::time::Instant::now(),
+            time: p.time,
+            pressure: p.pressure.filter(|_| p.device == Device::Pen),
+        }
+    }
+}
+
+thread_local! {
+    /// The stamp of the pointer input the host is handling.
+    static STAMP: std::cell::Cell<Option<Stamp>> = const { std::cell::Cell::new(None) };
+}
+
+/// The input under way has the stamp `s` until it is dropped.
+pub(crate) struct Stamped(Option<Stamp>);
+
+pub(crate) fn stamped(s: Stamp) -> Stamped {
+    Stamped(STAMP.replace(Some(s)))
+}
+
+impl Drop for Stamped {
+    fn drop(&mut self) {
+        STAMP.set(self.0);
+    }
+}
+
+/// The stamp of the input under way: now, with nothing from a device,
+/// outside one.
+pub(crate) fn stamp() -> Stamp {
+    STAMP.get().unwrap_or(Stamp {
+        at: std::time::Instant::now(),
+        time: None,
+        pressure: None,
+    })
 }
 
 /// What made a pointer's input (SPEC §9: the kind of pointer).
@@ -418,6 +472,12 @@ pub struct PointerInput {
     /// scrollback (SPEC §9.6). Read at the touch.
     pub reports: bool,
     pub at_screen: bool,
+    /// The platform's time of the event, in ms on a clock of its own,
+    /// where it gives one: a precise drag's points count from the press on
+    /// it (SPEC §9.1).
+    pub time: Option<u32>,
+    /// A pen's pressure, from 0 to 1, where the platform reads it.
+    pub pressure: Option<f32>,
 }
 
 /// What became of a pointer input ([`crate::Host::input`]).

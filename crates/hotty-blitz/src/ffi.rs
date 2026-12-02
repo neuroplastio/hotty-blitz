@@ -3,7 +3,6 @@
 //! from one thread at a time, and hands it OSC 7279 bodies as its parser
 //! finishes them. Everything the host must do comes back through callbacks.
 
-use crate::pace;
 use crate::trace::{self, Arg};
 use crate::{
     Config, CopyKey, Damage, Device, Effect, Host, Metrics, Mods, Phase, PinchInput, PinchPhase,
@@ -270,7 +269,7 @@ fn run_paced(h: &mut HottyHost, effects: Vec<Effect>, fx: Option<&HottyEffects>)
     run_effects(effects, fx);
 }
 
-/// What the program hears, for its rate and bytes (V11-01).
+/// What the program hears, for its rate and bytes.
 fn trace_send(effects: &[Effect]) {
     if trace::on() {
         let (mut n, mut bytes) = (0u64, 0u64);
@@ -560,7 +559,7 @@ pub unsafe extern "C" fn hotty_inlet_osc(
     taken
 }
 
-/// What the program's answers to paced surfaces released (V11-01), sent
+/// What the program's answers to paced surfaces released (SPEC §9.10), sent
 /// through `fx`'s reply without the host: call it after
 /// `hotty_inlet_osc`, so that a paint under way holds no event back.
 ///
@@ -811,7 +810,8 @@ pub struct HottyInput {
     pub mods: u32,
     pub count: u32,
     pub flags: u32,
-    /// The platform's event time in ms, 0 when unknown (V11-01).
+    /// The platform's event time in ms, 0 when unknown: a precise drag's
+    /// points count from the press on it (SPEC §9.1).
     pub time: u32,
     /// A pen's pressure, 0 to 1; negative when unknown.
     pub pressure: f32,
@@ -873,8 +873,6 @@ pub unsafe extern "C" fn hotty_host_input(
         context: i.flags & HOTTY_INPUT_CONTEXT != 0,
         reports: i.flags & HOTTY_INPUT_REPORTS != 0,
         at_screen: i.flags & HOTTY_INPUT_AT_SCREEN != 0,
-    };
-    let meta = pace::Meta {
         time: (i.time != 0).then_some(i.time),
         pressure: (i.pressure >= 0.0).then_some(i.pressure),
     };
@@ -883,16 +881,14 @@ pub unsafe extern "C" fn hotty_host_input(
             // A move of the mouse, or of a finger dragging on it, over a
             // surface rendering away waits for it there: the pointer's
             // thread doesn't wait for the render.
-            if phase == Phase::Move && h.host.move_if_away(name, &p, meta) {
+            if phase == Phase::Move && h.host.move_if_away(name, &p) {
                 return 2;
             }
             h.host.home(name);
         }
         let t0 = trace::now();
         let out = h.host.input(surface, &p);
-        h.host.input_meta = Some(meta);
         run_paced(h, out.effects, fx);
-        h.host.input_meta = None;
         if !mouse.is_null() {
             let to = unsafe { std::slice::from_raw_parts_mut(mouse, HOTTY_MOUSE_MAX) };
             let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
@@ -1766,18 +1762,25 @@ pub unsafe extern "C" fn hotty_host_command_key_sent(
 /// Sends the program in the cells the edit command `name` (SPEC §10.6),
 /// through `fx`'s reply: from the key `key` (null from a menu), and, for a
 /// paste, the clipboard's UTF-8 `text` (null when it holds no text or the
-/// terminal cannot read it).
+/// terminal cannot read it). `repeat`: the key is held, and this is one of
+/// its repeats, which the host paces where the screen's `a=edit` asked for
+/// `pace=1`: held while the program has not answered, and merged into one
+/// command with `times` (SPEC §9.10). Any other command sends what is held
+/// first.
 ///
 /// # Safety
-/// `name` must be NUL-terminated; `key` null or `key_len` bytes; `text`
-/// null or `text_len` bytes; `fx` may be null.
+/// `h` must be valid; `name` must be NUL-terminated; `key` null or
+/// `key_len` bytes; `text` null or `text_len` bytes; `fx` may be null.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn hotty_host_command(
+    h: *mut HottyHost,
     name: *const c_char,
     key: *const u8,
     key_len: usize,
     text: *const u8,
     text_len: usize,
+    repeat: bool,
     fx: *const HottyEffects,
 ) {
     let fx = unsafe { fx.as_ref() };
@@ -1790,8 +1793,50 @@ pub unsafe extern "C" fn hotty_host_command(
         })
     };
     let (key, text) = (bytes(key, key_len), bytes(text, text_len));
-    let event = Host::command_event(name, key.as_deref(), text.as_deref());
-    run_effects(vec![Effect::Reply(event)], fx);
+    guard_at(h, (), Home::None, |h| {
+        let effects = h
+            .host
+            .send_command(name, key.as_deref(), text.as_deref(), repeat);
+        trace_send(&effects);
+        run_effects(effects, fx);
+    })
+}
+
+/// What paced surfaces and the terminal's stream hold, through `fx`'s
+/// reply: call it before writing anything to the program's input yourself,
+/// a key's bytes, a paste or a mouse report, and write those after it, so
+/// that no merged event comes after what was typed later (SPEC §9.10).
+///
+/// # Safety
+/// `h` must be valid; `fx` may be null (what was held is dropped).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_flush(h: *mut HottyHost, fx: *const HottyEffects) {
+    let fx = unsafe { fx.as_ref() };
+    guard_at(h, (), Home::None, |h| {
+        let effects = h.host.flush_held();
+        trace_send(&effects);
+        run_effects(effects, fx);
+    })
+}
+
+/// The modifier keys held changed, with no pointer move (`mods` as for
+/// pointer events: 1 shift, 2 ctrl, 4 alt, 8 super): the pointer over an
+/// element with `move` in its `data-on` sends a `move` with them (SPEC
+/// §9.4), through `fx`.
+///
+/// # Safety
+/// `h` must be valid; `fx` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_modifiers(
+    h: *mut HottyHost,
+    mods: u32,
+    fx: *const HottyEffects,
+) {
+    let fx = unsafe { fx.as_ref() };
+    guard_at(h, (), Home::None, |h| {
+        let effects = h.host.modifiers(self::mods(mods));
+        run_paced(h, effects, fx);
+    })
 }
 
 /// A key that reaches the program in the cells, while a level of the
@@ -2123,7 +2168,7 @@ mod tests {
             unsafe { hotty_host_osc(h, body.as_ptr(), body.len(), &fx) };
             std::mem::take(unsafe { &mut *sp })
         };
-        for v in ["0.9", "0.10", "0.9,0.10"] {
+        for v in ["0.10", "0.11", "0.10,0.11"] {
             assert!(String::from_utf8_lossy(&query(v)).contains("a=ok"));
             let (taken, bytes) = press(40.0, 20.0, 0);
             assert!(taken);

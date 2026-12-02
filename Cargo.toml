@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/hotty-blitz", "crates/hotty"]
 
 [workspace.package]
-version = "0.10.7"
+version = "0.11.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/neuroplastio/hotty-blitz"
@@ -11,10 +11,10 @@ repository = "https://github.com/neuroplastio/hotty-blitz"
 [workspace.dependencies]
 # The hotty protocol: the Rust SDK's wire layer and its host side, pinned
 # by commit until it is published (gov P-5). Without its terminal, which
-# only programs need. hotty 0.10 is not pushed yet: the pin is a commit of
-# hotty-rs's hotty-0.10 branch in the local clone. To build against a
+# only programs need. hotty 0.11 is not pushed yet: the pin is a commit of
+# hotty-rs's hotty-0.11 branch in the local clone. To build against a
 # checkout of hotty-rs beside this one: `mise exec -- cargo build --config 'patch."file:///home/toly/code/neuroplastio/hotty-rs/.bare".hotty.path="../hotty-rs/crates/hotty"'`.
-hotty = { git = "https://github.com/neuroplastio/hotty-rs", rev = "89846483412770f7078e6f3f5a8eafd387ef4787", version = "0.10", default-features = false, features = ["zlib"] }
+hotty = { git = "file:///home/toly/code/neuroplastio/hotty-rs/.bare", rev = "ef4395fdd0f1c8c0a7fa0f0846dfde41992d2bb0", version = "0.11", default-features = false, features = ["zlib"] }
 hotty-blitz = { path = "crates/hotty-blitz" }
 
 # Blitz is pinned by commit. Upgrade in a leg of its own.

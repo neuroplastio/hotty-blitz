@@ -1,5 +1,5 @@
 //! What the program sends, decoded where it arrives: chunks joined, a
-//! paced surface answered (pace.rs), and a delta for a surface rendering
+//! command's `ack` answered (pace.rs), and a delta for a surface rendering
 //! away queued for it. The embedder's stream thread uses it while another
 //! thread holds the host (a paint), and waits for the host only for a
 //! command the host must handle.
@@ -20,8 +20,8 @@ pub(crate) struct Inlet {
     /// Whole commands decoded without the host, for it to handle next, in
     /// order.
     pub held: VecDeque<Message>,
-    /// Paced surfaces' held events: every command decoded here answers its
-    /// surface, before the host sees it.
+    /// Paced surfaces' held events: every command decoded here answers by
+    /// its `ack`, before the host sees it.
     pub pacer: Pacer,
 }
 
@@ -48,8 +48,7 @@ impl Shared {
 
 impl Inlet {
     /// Decodes one OSC body, `ESC ] 7279 ;` and its terminator left out:
-    /// the command, once it is whole, which answers its surface if it is
-    /// paced.
+    /// the command, once it is whole, which answers by its `ack`.
     pub fn feed(&mut self, body: &[u8]) -> Option<Message> {
         let mut framed = Vec::with_capacity(body.len() + 12);
         framed.extend_from_slice(b"\x1b]");
@@ -59,7 +58,7 @@ impl Inlet {
         framed.extend_from_slice(b"\x1b\\");
         match self.decoder.feed(&framed) {
             Fed::Complete(c) => {
-                self.pacer.command(&c);
+                self.pacer.answer(&c);
                 Some(c)
             }
             _ => None,
@@ -67,16 +66,15 @@ impl Inlet {
     }
 
     /// Takes one OSC body without the host: true if the host need not see
-    /// it now (a chunk, a malformed command, an `a=ready` that asks for no
-    /// reply, which only answers, or a delta: queued for a surface
-    /// rendering away, else held for the host's next call or render);
-    /// false if a command is held that the host must handle before
-    /// anything else.
+    /// it now (a chunk, a malformed command, an `a=ready` that only
+    /// answers, or a delta: queued for a surface rendering away, else held
+    /// for the host's next call or render); false if a command is held
+    /// that the host must handle before anything else.
     pub fn take(&mut self, body: &[u8]) -> bool {
         let Some(c) = self.feed(body) else {
             return true;
         };
-        if c.action() == "ready" && c.get("s").is_some() && c.get("n").is_none() {
+        if self.only_answers(&c) {
             return true;
         }
         // Nothing passes a command already held.
@@ -86,6 +84,21 @@ impl Inlet {
         let delta = c.action() == "delta";
         self.held.push_back(c);
         delta
+    }
+
+    /// Whether `c` is an `a=ready` the host would reply nothing to: in a
+    /// 0.11 session, with a well-formed `ack`, to the stream or to a
+    /// surface that is there, asking for no reply but an error (SPEC §3.6,
+    /// §9.10).
+    fn only_answers(&self, c: &Message) -> bool {
+        if c.action() != "ready" || !self.pacer.v011() || hotty::host::answer_of(c).is_err() {
+            return false;
+        }
+        match hotty::host::quiet_of(c) {
+            hotty::Quiet::NoReply => true,
+            hotty::Quiet::ReplyOnError => c.get("s").is_none_or(|s| self.pacer.knows(s)),
+            hotty::Quiet::ReplyAlways => false,
+        }
     }
 
     /// The deltas held before any other command: what a render may apply.

@@ -1,7 +1,7 @@
 //! hotty 0.10's input past what the conformance vectors reach (SPEC §9.1,
 //! §9.8, §9.9): a touchpad's pinch whose centre moves, a finger lost in
-//! the middle of a gesture, a scroll's end phase, a 0.9 session's second
-//! finger, and the media features of the device's pointers (§8).
+//! the middle of a gesture, a scroll's end phase, and the media features
+//! of the device's pointers (§8).
 
 mod common;
 
@@ -30,7 +30,7 @@ fn cmd(pairs: &[(&str, &str)], payload: &str) -> Message {
     Message::new(pairs.iter().copied().collect(), payload.as_bytes().to_vec())
 }
 
-/// A 0.10 or 0.9 session (`v`) with surface x, 30×8 cells, showing `body`.
+/// A 0.10 or 0.11 session (`v`) with surface x, 30×8 cells, showing `body`.
 fn session(v: &str, body: &str) -> Host {
     let mut h = host();
     h.handle(&cmd(&[("a", "q"), ("v", v)], ""));
@@ -190,16 +190,10 @@ fn a_touchpads_pinch_is_a_gesture_whose_centre_moves_where_the_platform_says() {
             json!({"scale": 2.0, "angle": -45.0, "c": 8, "r": 2, "x": 9, "y": 3, "fingers": 2})
         )]
     );
-    // Over no element with `gesture`, and in a 0.9 session, it is the
-    // terminal's.
+    // Over no element with `gesture`, it is the terminal's.
     let mut h = session("0.10", "<div id=n style='width:200px;height:80px'></div>");
     assert!(!pinch(&mut h, PinchPhase::Begin, 1.0, 0.0, (0.0, 0.0)).0);
     assert!(!pinch(&mut h, PinchPhase::Update, 2.0, 0.0, (0.0, 0.0)).0);
-    let mut h = session("0.9", CANVAS);
-    assert_eq!(
-        pinch(&mut h, PinchPhase::Begin, 1.0, 0.0, (0.0, 0.0)),
-        (false, vec![])
-    );
 }
 
 #[test]
@@ -337,7 +331,7 @@ fn a_scrolls_end_phase_ends_the_gesture_an_element_took() {
     let (taken, ev) = scroll(&mut h, ScrollPhase::Begin, 3.0, (15.0, 90.0));
     assert!(!taken);
     assert!(ev.is_empty(), "{ev:?}");
-    // Lines are a cell's height down; a 0.9 session hears no wheel.
+    // Lines are a cell's height down.
     scroll(&mut h, ScrollPhase::End, 0.0, (15.0, 90.0));
     let out = h.scroll(
         "x",
@@ -356,44 +350,6 @@ fn a_scrolls_end_phase_ends_the_gesture_an_element_took() {
         Some(json!(20.0)),
         "{ev:?}"
     );
-    let mut h = session("0.9", &doc);
-    let (_, ev) = scroll(&mut h, ScrollPhase::Begin, 3.0, (15.0, 10.0));
-    assert!(ev.is_empty(), "{ev:?}");
-}
-
-#[test]
-fn a_second_finger_in_a_09_session_ends_the_touch() {
-    let doc = "<div id=d data-on=drag style='touch-action:none;width:200px;height:80px'></div>";
-    let mut h = session("0.9", doc);
-    finger(&mut h, 1, Phase::Down, (15.0, 10.0));
-    let (touch, ev) = finger(&mut h, 1, Phase::Move, (45.0, 10.0));
-    assert_eq!(touch, Touch::Surface);
-    // No kind of pointer, no finger.
-    assert_eq!(
-        ev,
-        [("dragstart".into(), "d".into(), json!({"c": 1, "r": 0}))]
-    );
-    let (touch, ev) = finger(&mut h, 2, Phase::Down, (95.0, 50.0));
-    assert_eq!(touch, Touch::Terminal);
-    assert_eq!(ev, [("dragend".into(), "".into(), json!({"c": 4, "r": 0}))]);
-    // Nothing more until every finger lifts.
-    assert_eq!(
-        finger(&mut h, 1, Phase::Move, (85.0, 10.0)),
-        (Touch::Terminal, vec![])
-    );
-    assert_eq!(
-        finger(&mut h, 1, Phase::Up, (85.0, 10.0)),
-        (Touch::Terminal, vec![])
-    );
-    assert_eq!(
-        finger(&mut h, 2, Phase::Up, (95.0, 50.0)),
-        (Touch::Terminal, vec![])
-    );
-    finger(&mut h, 3, Phase::Down, (15.0, 10.0));
-    assert_eq!(
-        finger(&mut h, 3, Phase::Move, (45.0, 10.0)).0,
-        Touch::Surface
-    );
 }
 
 #[test]
@@ -401,7 +357,7 @@ fn the_media_features_follow_the_devices_pointers() {
     let doc = "<style>html{background:#000}\
         @media (pointer: coarse) and (hover: none) {html{background:#f00}}\
         @media (any-pointer: coarse) and (pointer: fine) {html{background:#0f0}}</style>";
-    let mut h = session("0.9", doc);
+    let mut h = session("0.10", doc);
     let pixel = |h: &mut Host| {
         let mut got = None;
         h.render_dirty(&mut |_, f, _| got = Some((f.rgba[0], f.rgba[1], f.rgba[2])));
@@ -426,10 +382,11 @@ fn the_media_features_follow_the_devices_pointers() {
     assert_eq!(pixel(&mut h), Some((0, 0, 0)));
 }
 
-/// Surface x, 30×8 cells, placed with `p=1`, showing `body`.
-fn pressing(body: &str) -> Host {
+/// Surface x, 30×8 cells, placed with `p=1`, showing `body`, in a session
+/// of version `v`.
+fn pressing(v: &str, body: &str) -> Host {
     let mut h = host();
-    h.handle(&cmd(&[("a", "q"), ("v", "0.10")], ""));
+    h.handle(&cmd(&[("a", "q"), ("v", v)], ""));
     let html = format!("<style>body{{margin:0}}div{{position:absolute}}</style>{body}");
     h.handle(&cmd(&[("a", "doc"), ("s", "x"), ("q", "2")], &html));
     h.handle(&cmd(
@@ -451,21 +408,26 @@ fn pressing(body: &str) -> Host {
 fn a_taps_press_carries_its_steps_in_an_element_with_data_steps() {
     let doc = "<div id=c data-on=drag data-steps='20 8' \
                style='touch-action:none;width:200px;height:80px'></div>";
-    let mut h = pressing(doc);
-    finger(&mut h, 1, Phase::Down, (55.0, 30.0));
-    let (_, ev) = finger(&mut h, 1, Phase::Up, (55.0, 30.0));
-    let press: Vec<_> = ev.iter().filter(|(e, _, _)| e == "press").collect();
-    assert_eq!(press.len(), 1, "{ev:?}");
-    let (_, t, b) = press[0];
-    assert_eq!(t, "c");
-    assert_eq!((&b["x"], &b["y"]), (&json!(6), &json!(3)), "{b}");
-    assert!(!ev.iter().any(|(e, _, _)| e == "dragstart"), "{ev:?}");
+    for (v, want) in [
+        ("0.11", (json!(6), json!(3))),
+        ("0.10", (Value::Null, Value::Null)),
+    ] {
+        let mut h = pressing(v, doc);
+        finger(&mut h, 1, Phase::Down, (55.0, 30.0));
+        let (_, ev) = finger(&mut h, 1, Phase::Up, (55.0, 30.0));
+        let press: Vec<_> = ev.iter().filter(|(e, _, _)| e == "press").collect();
+        assert_eq!(press.len(), 1, "{ev:?}");
+        let (_, t, b) = press[0];
+        assert_eq!(t, "c");
+        assert_eq!((b["x"].clone(), b["y"].clone()), want, "{v} {b}");
+        assert!(!ev.iter().any(|(e, _, _)| e == "dragstart"), "{ev:?}");
+    }
 }
 
 #[test]
 fn a_taps_press_has_no_steps_without_data_steps() {
     let doc = "<div id=c data-on=drag style='touch-action:none;width:200px;height:80px'></div>";
-    let mut h = pressing(doc);
+    let mut h = pressing("0.11", doc);
     finger(&mut h, 1, Phase::Down, (55.0, 30.0));
     let (_, ev) = finger(&mut h, 1, Phase::Up, (55.0, 30.0));
     let (_, _, b) = ev.iter().find(|(e, _, _)| e == "press").expect("a press");

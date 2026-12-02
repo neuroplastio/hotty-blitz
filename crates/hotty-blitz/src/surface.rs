@@ -1,8 +1,8 @@
 //! One surface: a Blitz document, its placement size, its last frame, and the
 //! glue that turns host input into DOM events and DOM events into hotty ones.
 
-use crate::body::{Detail, MAX_INT, View};
-use crate::input::{Event, Key, KeyName, Mods, PointerKind};
+use crate::body::{Detail, MAX_INT, Steps, View};
+use crate::input::{self, Event, Key, KeyName, Mods, PointerKind};
 use crate::policy::Policy;
 use crate::scroll::{self, Route, Scroller};
 use crate::{Config, Metrics, Rect, anim, delta, edit, net, paint, trace};
@@ -269,6 +269,9 @@ pub(crate) struct Surface {
     /// The program asked for `hover` (`v=1`, SPEC §5.2, §9.4): where it
     /// last heard the pointer is, out first.
     pub hover: Option<Hovered>,
+    /// The element with `move` the program last heard the pointer over,
+    /// and what it heard (SPEC §9.4); none once it heard `out`.
+    pub moving: Option<Moving>,
     pub dirty: bool,
     /// Which surface this is in the order of creation (the `a=doc` that
     /// created it, not one that replaced its document): among placements
@@ -355,14 +358,14 @@ pub(crate) struct Surface {
     drag: Option<Drag>,
     other_press: Option<OtherPress>,
     /// The pointer whose input the surface takes now (`use_slot`), its
-    /// finger's number in a 0.10 session, and the other pointers' parts.
+    /// finger's number, and the other pointers' parts.
     slot: u64,
     finger: Option<u32>,
     parked: Vec<(u64, Slot)>,
-    /// The program's session is hotty 0.10's, not 0.9's (SPEC §15): what
-    /// its events carry, and the words of `data-on` it reads. The host
-    /// keeps it as the session's (`Host::set_session`).
-    pub v010: bool,
+    /// The program's session is hotty 0.11's, not 0.10's (SPEC §15;
+    /// HOST.md §5): what its events carry, and the words of `data-on` it
+    /// reads. The host keeps it as the session's.
+    pub v011: bool,
     /// A touch's tap is being passed as a press and a release
     /// (Host::touch): its press starts no drag (SPEC §9.1).
     pub tapping: bool,
@@ -611,6 +614,18 @@ pub enum Hovered {
     Over(String),
 }
 
+/// What the program last heard of the pointer over an element with `move`
+/// in its `data-on` (SPEC §9.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Moving {
+    pub target: String,
+    pub cell: (i32, i32),
+    pub mods: Mods,
+    pub step: Option<Steps>,
+    /// The kind of pointer (SPEC §9).
+    pub pointer: &'static str,
+}
+
 /// A drag under way (SPEC §9.1): the element that started it, the
 /// counts of its `data-steps` when it started, and the target, the cell,
 /// the keys, the steps and the steps in the target the program heard of
@@ -623,9 +638,81 @@ struct Drag {
     keys: Mods,
     steps: Steps,
     in_target: Steps,
-    /// The finger dragging, in a 0.10 session (SPEC §9.1): none for a
+    /// The finger dragging (SPEC §9.1): none for a
     /// mouse's or a pen's.
     finger: Option<u32>,
+    /// Its element has `path` and steps: its events carry every point
+    /// (SPEC §9.1).
+    path: Option<Box<Path>>,
+}
+
+/// A precise drag's points since its last event, and the clock they are
+/// timed on: the device's when it timed the press, else the host's.
+struct Path {
+    press: input::Stamp,
+    points: Vec<hotty::Point>,
+    /// Each point's pressure, while every one has had one.
+    pressure: Option<Vec<f64>>,
+    /// The step of the last point.
+    last: Steps,
+    ms: i64,
+}
+
+impl Path {
+    fn new(press: input::Stamp, at: Steps) -> Path {
+        Path {
+            press,
+            points: Vec::new(),
+            pressure: Some(Vec::new()),
+            last: at,
+            ms: 0,
+        }
+    }
+
+    /// A move the platform reported, at step `at`, now (the input's stamp).
+    fn point(&mut self, at: Steps) {
+        let now = input::stamp();
+        let ms = match (self.press.time, now.time) {
+            (Some(t0), Some(t)) => i64::from(t.wrapping_sub(t0)),
+            _ => now.at.saturating_duration_since(self.press.at).as_millis() as i64,
+        };
+        // Never back in time, whatever the device says.
+        self.ms = self.ms.max(ms);
+        self.points.push(hotty::Point {
+            x: at.x.unwrap_or(0) as i64,
+            y: at.y.unwrap_or(0) as i64,
+            ms: self.ms,
+        });
+        self.pressure = match (self.pressure.take(), now.pressure) {
+            (Some(mut p), Some(v)) => {
+                p.push(f64::from(v.clamp(0.0, 1.0)));
+                Some(p)
+            }
+            _ => None,
+        };
+        self.last = at;
+    }
+
+    /// The points since the event before, into `e`, a drag's event.
+    fn take(&mut self, e: &mut Event) {
+        if let Some(Detail::Drag {
+            points, pressure, ..
+        }) = &mut e.detail
+        {
+            *points = std::mem::take(&mut self.points);
+            *pressure = match &mut self.pressure {
+                Some(p) => std::mem::take(p),
+                None => Vec::new(),
+            };
+            if pressure.len() != points.len() {
+                pressure.clear();
+            }
+        }
+        if self.pressure.is_none() {
+            // The next points start a list of their own.
+            self.pressure = Some(Vec::new());
+        }
+    }
 }
 
 /// One pointer's part of the surface's input: the mouse's, or a finger's,
@@ -664,14 +751,6 @@ pub(crate) struct ButtonPoint {
     pub y: f32,
     pub cell: (i32, i32),
     pub mods: Mods,
-}
-
-/// Where in a dragged element with `data-steps` the pointer is, across and
-/// down, in its steps; none along an axis whose count is 0 (SPEC §9.1).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Steps {
-    x: Option<u64>,
-    y: Option<u64>,
 }
 
 /// The counts of a `data-steps` value, across and down (SPEC §9.1): one
@@ -734,6 +813,8 @@ fn drag_event(
             button: None,
             finger,
             cut: false,
+            points: Vec::new(),
+            pressure: Vec::new(),
         }),
     }
 }
@@ -992,6 +1073,7 @@ impl Surface {
             view_event: None,
             view_due: false,
             hover: None,
+            moving: None,
             created: 0,
             dirty: true,
             redeliver: false,
@@ -1042,7 +1124,7 @@ impl Surface {
             slot: MOUSE_SLOT,
             finger: None,
             parked: Vec::new(),
-            v010: true,
+            v011: true,
             tapping: false,
             pointer_at: None,
             focus_value: None,
@@ -3396,26 +3478,19 @@ impl Surface {
             }
             node = self.doc.get_node(n).and_then(|x| x.parent);
         }
-        // A tap's step in the target, when it has `data-steps`: a canvas
-        // that takes drags hears where a tap was (V11, provisional).
-        let steps = match self.pointer_at {
-            Some((x, y)) if self.tapping && !target.is_empty() => {
-                let counts = self.counts_of(&target);
-                (counts != (0, 0))
-                    .then(|| self.steps_at(&target, counts, x, y))
-                    .flatten()
-            }
-            _ => None,
-        };
-        let (x, y) = steps.map_or((None, None), |s| (s.x, s.y));
+        // The pointer's step in the target, when it has `data-steps`
+        // (SPEC §9, *Steps*).
+        let step = self
+            .pointer_at
+            .and_then(|(x, y)| self.step_of(&target, x, y));
         // Where the element is (SPEC §9: `area`), and the keys held; a press
         // on no element with an id, with none held, has no detail.
         let mods = mods.bits();
-        let some = area.is_some() || mods.is_some() || x.is_some() || y.is_some();
+        let some = area.is_some() || mods.is_some() || step.is_some();
         Some(Event {
             kind: "press",
             target,
-            detail: some.then_some(Detail::Press { area, mods, x, y }),
+            detail: some.then_some(Detail::Press { area, mods, step }),
         })
     }
 
@@ -3459,14 +3534,17 @@ impl Surface {
         }
     }
 
+    /// A button's event on `node`: from the pointer `at`, which gives its
+    /// cell and its step (SPEC §9, *Steps*), or from the menu key.
     fn button_event(
         &self,
         node: NodeId,
         kind: &'static str,
-        cell: Option<(i32, i32)>,
+        at: Option<&ButtonPoint>,
         mods: Mods,
         button: Option<u32>,
     ) -> Event {
+        let cell = at.map(|a| a.cell);
         let target = self.id_of(node).unwrap_or_default();
         let element = self.doc.get_node(node);
         let (link, value) = if kind == "auxclick" {
@@ -3487,6 +3565,7 @@ impl Surface {
         let area = (!target.is_empty() || link.is_some())
             .then(|| scroll::area(&self.doc, node, self.cell, self.slack()))
             .flatten();
+        let step = at.and_then(|a| self.step_of(&target, a.x, a.y));
         let detail = Detail::PointerButton {
             area,
             cell,
@@ -3494,6 +3573,7 @@ impl Surface {
             button,
             link,
             value,
+            step,
         };
         Event {
             kind,
@@ -3505,7 +3585,7 @@ impl Surface {
     pub fn context_at(&mut self, at: &ButtonPoint) -> Option<Event> {
         self.resolve();
         let node = self.listener(self.pointer_node(at)?, |id| self.listens(id, "contextmenu"))?;
-        Some(self.button_event(node, "contextmenu", Some(at.cell), at.mods, None))
+        Some(self.button_event(node, "contextmenu", Some(at), at.mods, None))
     }
 
     pub fn menu_key(&mut self, shift_f10: bool) -> Option<Event> {
@@ -3556,13 +3636,7 @@ impl Surface {
             };
             if button == 2 && (context_gesture || !self.listens(node, "rightbutton")) {
                 if !context_on_release {
-                    events.push(self.button_event(
-                        node,
-                        "contextmenu",
-                        Some(at.cell),
-                        at.mods,
-                        None,
-                    ));
+                    events.push(self.button_event(node, "contextmenu", Some(at), at.mods, None));
                 }
                 (
                     node,
@@ -3576,9 +3650,11 @@ impl Surface {
                     .filter(|id| !id.is_empty() && self.listens(node, "drag"))
                     .map(|id| {
                         let counts = self.counts_of(&id);
+                        let steps = self.steps_at(&id, counts, at.x, at.y).unwrap_or_default();
                         Drag {
                             counts,
-                            steps: self.steps_at(&id, counts, at.x, at.y).unwrap_or_default(),
+                            steps,
+                            path: self.path_of(&id, counts, steps),
                             start: id.clone(),
                             target: id,
                             cell: at.cell,
@@ -3614,22 +3690,22 @@ impl Surface {
         let mut events = std::mem::take(&mut self.focus_events);
         match press.action {
             OtherAction::Context { on_release: true } => {
-                events.push(self.button_event(
-                    press.node,
-                    "contextmenu",
-                    Some(at.cell),
-                    at.mods,
-                    None,
-                ));
+                events.push(self.button_event(press.node, "contextmenu", Some(at), at.mods, None));
             }
             OtherAction::Aux { .. } => {
-                if let Some(drag) = self.drag.take() {
+                if let Some(mut drag) = self.drag.take() {
                     let target = self.drag_target(self.pointer_node(at), true);
                     let steps = self.drag_steps(&drag, at.x, at.y);
                     let in_target = self.target_steps(&target, at.x, at.y);
-                    events.push(drag_event(
-                        "dragend", target, at.cell, at.mods, steps, in_target, None,
-                    ));
+                    let mut e =
+                        drag_event("dragend", target, at.cell, at.mods, steps, in_target, None);
+                    if let Some(p) = &mut drag.path {
+                        if steps != p.last {
+                            p.point(steps);
+                        }
+                        p.take(&mut e);
+                    }
+                    events.push(e);
                 } else if self
                     .pointer_node(at)
                     .and_then(|id| self.aux_target(id, press.button))
@@ -3639,7 +3715,7 @@ impl Surface {
                     events.push(self.button_event(
                         press.node,
                         "auxclick",
-                        Some(at.cell),
+                        Some(at),
                         at.mods,
                         Some(press.button),
                     ));
@@ -3679,12 +3755,15 @@ impl Surface {
             let target = self.drag_target(self.pointer_node(at), true);
             let steps = self.drag_steps(&drag, at.x, at.y);
             let in_target = self.target_steps(&target, at.x, at.y);
+            if let Some(p) = &mut drag.path {
+                p.point(steps);
+            }
             if target != drag.target
                 || target.is_empty() && at.cell != drag.cell
                 || steps != drag.steps
                 || in_target != drag.in_target
             {
-                events.push(drag_event(
+                let mut e = drag_event(
                     "drag",
                     target.clone(),
                     at.cell,
@@ -3692,7 +3771,11 @@ impl Surface {
                     steps,
                     in_target,
                     None,
-                ));
+                );
+                if let Some(p) = &mut drag.path {
+                    p.take(&mut e);
+                }
+                events.push(e);
             }
             (
                 drag.target,
@@ -3895,6 +3978,7 @@ impl Surface {
                             none,
                             self.finger,
                         ));
+                        let path = self.path_of(&start, counts, steps);
                         self.drag = Some(Drag {
                             start: start.clone(),
                             counts,
@@ -3904,6 +3988,7 @@ impl Surface {
                             steps,
                             in_target: none,
                             finger: self.finger,
+                            path,
                         });
                     }
                     // `user-select: none` (SPEC §11): Blitz anchored a
@@ -3918,6 +4003,9 @@ impl Surface {
                 let steps = self.drag.as_ref().map(|d| self.drag_steps(d, x, y));
                 let in_target = self.target_steps(&target, x, y);
                 if let (Some(d), Some(steps)) = (&mut self.drag, steps) {
+                    if let Some(p) = &mut d.path {
+                        p.point(steps);
+                    }
                     // An event for each element crossed, and while there is
                     // none, for each cell; and for each step (§9.1).
                     if target != d.target
@@ -3927,14 +4015,18 @@ impl Surface {
                     {
                         let t = target.clone();
                         let finger = d.finger;
-                        lead.push(drag_event("drag", t, cell, mods, steps, in_target, finger));
+                        let mut e = drag_event("drag", t, cell, mods, steps, in_target, finger);
+                        if let Some(p) = &mut d.path {
+                            p.take(&mut e);
+                        }
+                        lead.push(e);
                     }
                     (d.target, d.cell, d.keys) = (target, cell, mods);
                     (d.steps, d.in_target) = (steps, in_target);
                 }
             }
             PointerKind::Up => {
-                if let Some(d) = self.drag.take() {
+                if let Some(mut d) = self.drag.take() {
                     let target = self.drag_target_at(cell, true);
                     let steps = self.drag_steps(&d, x, y);
                     let in_target = self.target_steps(&target, x, y);
@@ -3945,10 +4037,18 @@ impl Surface {
                         events.retain(|e| e.kind != "click");
                     }
                     let finger = d.finger;
-                    lead.push(drag_event(
-                        "dragend", target, cell, mods, steps, in_target, finger,
-                    ));
+                    let mut e = drag_event("dragend", target, cell, mods, steps, in_target, finger);
+                    if let Some(p) = &mut d.path {
+                        // The release is a point where it is past the last
+                        // move's step.
+                        if steps != p.last {
+                            p.point(steps);
+                        }
+                        p.take(&mut e);
+                    }
+                    lead.push(e);
                 }
+                self.click_steps(&mut events, x, y);
             }
             PointerKind::Leave => {}
         }
@@ -3957,8 +4057,7 @@ impl Surface {
 
     /// Ends a drag under way without a release (SPEC §9.1: the placement
     /// went away, a new document, or the host lost the pointer): `dragend`,
-    /// with no target, at the last cell the program heard of, and in a 0.10
-    /// session `cut`.
+    /// with no target, at the last cell the program heard of, and `cut`.
     pub fn cancel_drag(&mut self, keys: Mods) -> Option<Event> {
         self.other_press = None;
         let d = self.drag.take()?;
@@ -3978,7 +4077,7 @@ impl Surface {
             d.finger,
         );
         if let Some(Detail::Drag { cut, .. }) = &mut e.detail {
-            *cut = self.v010;
+            *cut = true;
         }
         Some(e)
     }
@@ -4005,7 +4104,7 @@ impl Surface {
 
     /// The pointer whose input the surface takes from now (SPEC §9.1: a
     /// drag per finger): [`MOUSE_SLOT`] for the mouse and the pen, a
-    /// finger's number for it, and its `finger` in a 0.10 session. Each
+    /// finger's number for it, and its `finger`. Each
     /// keeps its own drag and button; the document's pointer is wherever
     /// the last one moved it.
     pub fn use_slot(&mut self, key: u64, finger: Option<u32>) {
@@ -4063,6 +4162,62 @@ impl Surface {
             x: step(x as f64 - r.x, r.width, counts.0),
             y: step(y as f64 - r.y, r.height, counts.1),
         })
+    }
+
+    /// The step of the pointer at CSS pixel (`x`, `y`) in the element with
+    /// id `id`, for a pointer's press, click, auxclick or contextmenu on it
+    /// (SPEC §9, *Steps*): none where it has no `data-steps`, and in a 0.10
+    /// session.
+    fn step_of(&self, id: &str, x: f32, y: f32) -> Option<Steps> {
+        if !self.v011 {
+            return None;
+        }
+        self.step_in(id, x, y)
+    }
+
+    /// The step of CSS pixel (`x`, `y`) in the element with id `id`: none
+    /// where it has no `data-steps`.
+    fn step_in(&self, id: &str, x: f32, y: f32) -> Option<Steps> {
+        if id.is_empty() {
+            return None;
+        }
+        let counts = self.counts_of(id);
+        (counts != (0, 0))
+            .then(|| self.steps_at(id, counts, x, y))
+            .flatten()
+    }
+
+    /// The clicks among `events`, a release's at CSS pixel (`x`, `y`),
+    /// with their step (SPEC §9, *Steps*).
+    fn click_steps(&self, events: &mut [Event], x: f32, y: f32) {
+        for e in events.iter_mut().filter(|e| e.kind == "click") {
+            let Some(s) = self.step_of(&e.target, x, y) else {
+                continue;
+            };
+            match &mut e.detail {
+                Some(Detail::Click { step, .. }) => *step = Some(s),
+                d @ None => {
+                    *d = Some(Detail::Click {
+                        area: None,
+                        mods: None,
+                        href: None,
+                        url: None,
+                        value: None,
+                        count: None,
+                        step: Some(s),
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The path of a drag of the element with id `id`, whose steps have
+    /// `counts`, pressed at step `at`: where it has `path` in its `data-on`
+    /// and steps, in a 0.11 session (SPEC §9.1).
+    fn path_of(&self, id: &str, counts: (u64, u64), at: Steps) -> Option<Box<Path>> {
+        (self.v011 && counts != (0, 0) && self.listens_id(id, "path"))
+            .then(|| Box::new(Path::new(input::stamp(), at)))
     }
 
     /// A drag's steps with the pointer at CSS pixel (`x`, `y`): as they
@@ -4239,6 +4394,97 @@ impl Surface {
         };
         self.hover = Some(now);
         Some(event)
+    }
+
+    /// Where the mouse's or the pen's pointer, at cell `cell` with `mods`
+    /// held and no button down, is over an element with `move` in its
+    /// `data-on` (SPEC §9.4): the `move` to send when it differs from what
+    /// the program last heard, an `out` first for the one it left. None
+    /// over a part the pointer passes through (`passthrough`, the feature,
+    /// §9.3), in a 0.10 session, or detached.
+    pub fn moved(&mut self, cell: (i32, i32), mods: Mods, passthrough: bool) -> Vec<Event> {
+        if !self.v011 || self.detached || !self.placed {
+            return self.move_out().into_iter().collect();
+        }
+        let now = match self.pointer_at {
+            Some((x, y)) if self.in_window(cell) => {
+                self.resolve_for_input();
+                let (px, py) = self.page(x, y);
+                match self.doc.hit(px, py) {
+                    None if passthrough => None,
+                    hit => {
+                        let mut node = hit.map(|h| h.node_id);
+                        let mut found = None;
+                        while let Some(n) = node {
+                            if self.listens(n, "move") {
+                                found = self.id_of(n).filter(|id| !id.is_empty());
+                                break;
+                            }
+                            node = self.doc.get_node(n).and_then(|x| x.parent);
+                        }
+                        found.map(|target| {
+                            let step = self.step_in(&target, x, y);
+                            Moving {
+                                target,
+                                cell,
+                                mods,
+                                step,
+                                pointer: input::pointer_kind().unwrap_or(hotty::POINTER_MOUSE),
+                            }
+                        })
+                    }
+                }
+            }
+            _ => None,
+        };
+        let mut out = Vec::new();
+        if self.moving.as_ref().map(|m| &m.target) != now.as_ref().map(|m| &m.target) {
+            out.extend(self.move_out());
+        }
+        if let Some(now) = now
+            && self.moving.as_ref() != Some(&now)
+        {
+            out.push(Event {
+                kind: hotty::kind::MOVE,
+                target: now.target.clone(),
+                detail: Some(Detail::Move {
+                    c: now.cell.0,
+                    r: now.cell.1,
+                    mods: now.mods.bits(),
+                    step: now.step,
+                }),
+            });
+            self.moving = Some(now);
+        }
+        out
+    }
+
+    /// The modifier keys held changed to `mods` with the pointer still: a
+    /// `move` with them, over an element with `move` (SPEC §9.4).
+    pub fn move_mods(&mut self, mods: Mods) -> Option<Event> {
+        let m = self.moving.as_mut().filter(|m| m.mods != mods)?;
+        m.mods = mods;
+        Some(Event {
+            kind: hotty::kind::MOVE,
+            target: m.target.clone(),
+            detail: Some(Detail::Move {
+                c: m.cell.0,
+                r: m.cell.1,
+                mods: mods.bits(),
+                step: m.step,
+            }),
+        })
+    }
+
+    /// The pointer left the element with `move` it was over, or a button
+    /// was pressed: `out` (SPEC §9.4).
+    pub fn move_out(&mut self) -> Option<Event> {
+        let m = self.moving.take()?;
+        Some(Event {
+            kind: hotty::kind::MOVE,
+            target: m.target,
+            detail: Some(Detail::MoveOut),
+        })
     }
 
     /// Whether the element with the id `id` lists `what` in its `data-on`.
@@ -5827,6 +6073,7 @@ impl EventHandler for &mut Recorder {
                                 url,
                                 value,
                                 count: None,
+                                step: None,
                             }),
                         });
                     }

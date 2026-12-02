@@ -48,9 +48,9 @@ pub use surface::{Damage, Frame, Timings};
 /// and the one a session is in until a query says otherwise. It is a string
 /// literal on one line, which hottyterm's scripts/versions.sh reads; a test
 /// holds it to the hotty crate's, which also lists the lower one it speaks
-/// ([`hotty::VERSIONS`]: 0.9 and 0.10, HOST.md §5). A query that lists
+/// ([`hotty::VERSIONS`]: 0.10 and 0.11, HOST.md §5). A query that lists
 /// neither is answered with `EVERSION`.
-pub const VERSION: &str = "0.10";
+pub const VERSION: &str = "0.11";
 
 /// The most bytes one command's payload decodes to, after base64 and zlib
 /// (SPEC §3.4): what the capabilities report as `limits.message` (§13). A
@@ -217,7 +217,7 @@ pub enum Effect {
     /// `a=edit` (SPEC §10.6): the edit commands the program takes from now
     /// on the screen it is on, in place of what it took before; none, to
     /// take none. The terminal keeps them per screen, sends a key of one
-    /// as [`Host::command_event`], and drops them on leaving the alternate
+    /// as [`Host::send_command`], and drops them on leaving the alternate
     /// screen and on a full reset.
     Edit(Vec<String>),
     /// Show the level of the program's menu that the keys typed reach, the
@@ -263,9 +263,6 @@ pub struct Rect {
 }
 
 pub struct Host {
-    /// The device's time and pressure of the input the embedder is passing
-    /// on, for a precise drag's steps (pace.rs).
-    pub(crate) input_meta: Option<pace::Meta>,
     config: Config,
     css: String,
     store: Arc<net::Store>,
@@ -321,7 +318,7 @@ pub struct Host {
     /// way (SPEC §9.8).
     recogniser: Option<fingers::Recogniser>,
     /// The wheel an element took since the last frame (SPEC §9.9), and
-    /// where the wheel gesture under way goes in a 0.10 session.
+    /// where the wheel gesture under way goes.
     wheel_sum: Option<fingers::WheelSum>,
     wheel_route: fingers::WheelRoute,
     /// The kind of pointer the program last heard of (SPEC §9: `pointer`):
@@ -358,6 +355,11 @@ pub struct Host {
     version: &'static str,
     /// `caps` events that settings changed, for [`Host::take_events`].
     owed: Vec<Effect>,
+    /// The surfaces a `move` went to since the last render, and the latest
+    /// of those after it, which wait for the next (SPEC §9.4).
+    moves_sent: BTreeSet<String>,
+    moves_owed: BTreeMap<String, Event>,
+    moves_at: Option<std::time::Instant>,
     /// The program's menu (SPEC §10.7).
     menu: MenuState,
     /// Surfaces rendering on threads of their own (away.rs), out of
@@ -609,15 +611,14 @@ pub const TAP_SLOP: f32 = 8.0;
 /// Whether a touch that went past [`TAP_SLOP`] by (`dx`, `dy`) pans, where
 /// `pans` are the pans allowed across and up and down: along the larger
 /// delta, and a tie pans (SPEC §9.1, §9.6).
-fn pans_along(dx: f32, dy: f32, pans: (bool, bool), v010: bool) -> bool {
+fn pans_along(dx: f32, dy: f32, pans: (bool, bool)) -> bool {
     if dx.abs() > dy.abs() {
         pans.0
     } else if dy.abs() > dx.abs() {
         pans.1
     } else {
-        // A tie pans where either pan is allowed (SPEC §9.1); in hotty
-        // 0.9, always.
-        !v010 || pans.0 || pans.1
+        // A tie pans where either pan is allowed (SPEC §9.1).
+        pans.0 || pans.1
     }
 }
 
@@ -792,7 +793,9 @@ impl Host {
             heard: None,
             version: VERSION,
             owed: Vec::new(),
-            input_meta: None,
+            moves_sent: BTreeSet::new(),
+            moves_owed: BTreeMap::new(),
+            moves_at: None,
             menu: MenuState::default(),
         }
     }
@@ -901,7 +904,8 @@ impl Host {
 
     /// The event `command` (SPEC §10.6) for the program in the cells: the
     /// command, its key (none from a menu), and a paste's text (none when
-    /// the clipboard holds no text).
+    /// the clipboard holds no text). Unpaced: [`Host::send_command`] is
+    /// what a terminal sends.
     pub fn command_event(name: &str, key: Option<&str>, text: Option<&str>) -> Vec<u8> {
         terminal_event(
             "command",
@@ -909,8 +913,29 @@ impl Host {
                 name: name.to_string(),
                 key: key.map(str::to_string),
                 text: text.map(str::to_string),
+                times: 1,
             },
         )
+    }
+
+    /// [`Host::command_event`], paced (SPEC §9.10): what goes to the
+    /// program now, as it is. `repeat` says the key is held and this is
+    /// one of its repeats: while the screen's `a=edit` asked for `pace=1`
+    /// and the terminal's stream has a round out, it is held, and merged
+    /// with the repeats after it of the same name and key into one command
+    /// with `times`. Any other command sends what is held first.
+    pub fn send_command(
+        &mut self,
+        name: &str,
+        key: Option<&str>,
+        text: Option<&str>,
+        repeat: bool,
+    ) -> Vec<Effect> {
+        let event = Host::command_event(name, key, text);
+        self.inlet
+            .lock()
+            .pacer
+            .pace_with(vec![Effect::Reply(event)], repeat)
     }
 
     /// A key that reaches the program in the cells, named as SPEC §10.4
@@ -978,6 +1003,7 @@ impl Host {
             self.areas[1].clear();
         }
         self.end_gesture();
+        self.inlet.lock().pacer.set_screen(alt);
         self.menu.on_alt = alt;
         self.menu.seq = None;
         self.menu.stale = true;
@@ -1325,6 +1351,8 @@ impl Host {
         // so do the `caps` that settings changed, and the menu.
         !self.lost.is_empty()
             || !self.owed.is_empty()
+            || self.moves_due().is_some_and(|t| t <= now)
+            || self.inlet.lock().pacer.due_at().is_some_and(|t| t <= now)
             || self.owed_input()
             || self.inlet.lock().has_deltas()
             || !self.ready.is_empty()
@@ -1371,6 +1399,8 @@ impl Host {
                 let plays = if s.unseen { None } else { s.next_frame() };
                 plays.into_iter().chain(rest).chain(wheel)
             })
+            .chain(self.moves_due())
+            .chain(self.inlet.lock().pacer.due_at())
             .min()
     }
 
@@ -1466,6 +1496,7 @@ impl Host {
     pub fn reset(&mut self) -> Vec<Effect> {
         self.areas = Default::default();
         self.version = VERSION;
+        self.inlet.lock().pacer.reset();
         self.mouse_tracking = false;
         self.button_hold = None;
         self.program_press = false;
@@ -1512,6 +1543,8 @@ impl Host {
         self.workers.remove(name);
         self.ready.retain(|(n, _)| n != name);
         let s = self.surfaces.remove(name)?;
+        self.inlet.lock().pacer.gone(name);
+        self.moves_owed.remove(name);
         self.store.forget_document(s.doc_id());
         s.placed.then(|| Effect::Delete {
             surface: name.to_string(),
@@ -1543,6 +1576,7 @@ impl Host {
             let version = self.version;
             let all = self.reset();
             self.version = version;
+            self.inlet.lock().pacer.set_session(self.v011());
             self.lost.extend(all);
             None
         }
@@ -1568,6 +1602,17 @@ impl Host {
         out: &mut dyn FnMut(&str, &Frame, &Damage),
         loops: &mut dyn FnMut(&str, &[Handed]) -> bool,
     ) {
+        // The moves that waited for this frame go with its events.
+        self.moves_sent.clear();
+        self.moves_at = None;
+        for (name, e) in std::mem::take(&mut self.moves_owed) {
+            if self.surfaces.contains_key(&name) {
+                let _via = input::via(self.surfaces[&name].moving.as_ref().map(|m| m.pointer));
+                self.owed.push(Effect::Reply(e.encode(&name)));
+                self.moves_sent.insert(name);
+                self.moves_at = Some(std::time::Instant::now());
+            }
+        }
         // A surface that lost its placement lost what was played over it.
         for (name, s) in self.surfaces.iter_mut() {
             s.hand_over = self.hand_over;
@@ -1793,7 +1838,7 @@ impl Host {
         self.costs.insert(name.to_string(), b.cost);
         self.own_renderers.insert(name.to_string(), b.renderers);
         let mut surface = b.surface;
-        surface.v010 = self.v010();
+        surface.v011 = self.v011();
         // What changed while it was away (Host::set_pointers).
         surface.set_media(self.media());
         self.surfaces.insert(name.to_string(), surface);
@@ -1809,15 +1854,15 @@ impl Host {
         let fx = self.commands(queued);
         self.owed.extend(fx);
         let paced = self.inlet.lock().pacer.paced(name);
-        for (p, meta) in moved {
+        for (p, stamp) in moved {
             if !self.surfaces.contains_key(name) {
                 break;
             }
-            let out = self.input(Some(name), &p);
+            let out = self.input_at(Some(name), &p, stamp);
             if paced {
-                // Paced now, with the move's own time, and passed out as
-                // it is: paced again, it would be held a second time.
-                let fx = self.pace_input(out.effects, meta);
+                // Paced now, in the order the moves came, and passed out as
+                // they are: paced again, they would be counted twice.
+                let fx = self.pace(out.effects);
                 self.inlet.lock().pacer.pass(fx);
             } else {
                 self.owed.extend(out.effects);
@@ -1868,7 +1913,7 @@ impl Host {
     /// only. False when it is not away, or for a finger the surface has
     /// no drag of (a pan's or a gesture's, which the terminal hears of at
     /// once).
-    pub(crate) fn move_if_away(&mut self, name: &str, p: &PointerInput, meta: pace::Meta) -> bool {
+    pub(crate) fn move_if_away(&mut self, name: &str, p: &PointerInput) -> bool {
         const MOVES_MAX: usize = 4096;
         if p.device == Device::Touch && !self.finger_drags(name, p.id) {
             return false;
@@ -1884,7 +1929,7 @@ impl Host {
         } else if a.moved.len() >= MOVES_MAX {
             a.moved.pop();
         }
-        a.moved.push((*p, meta));
+        a.moved.push((*p, input::Stamp::of(p)));
         true
     }
 
@@ -2026,29 +2071,26 @@ impl Host {
     /// with the rows of the last frame drawn, `view` (§9.5), with what it
     /// shows, at most one each per surface, and a `caret` (§9) held back
     /// to this frame. Take them after [`Host::render_dirty`].
-    /// `effects` paced (pace.rs): what a surface placed with `P=1` holds
-    /// stays until the program answers it. The embedder passes every
-    /// effect through it on the way to the program.
+    /// `effects` paced (SPEC §9.10, pace.rs): every event counted, and
+    /// what a paced surface holds kept until the program answers it. The
+    /// embedder passes every effect through here once on the way to the
+    /// program, and takes what the program's answers released with it.
     pub fn pace(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
-        let mut inlet = self.inlet.lock();
-        if !inlet.pacer.any() {
-            return effects;
-        }
-        let surfaces = &self.surfaces;
-        inlet.pacer.pace(
-            effects,
-            &|s, t| surfaces.get(s).is_some_and(|s| s.listens_id(t, "path")),
-            self.input_meta,
-        )
+        self.inlet.lock().pacer.pace(effects)
     }
 
-    /// [`Host::pace`] for the effects of one pointer input, with what its
-    /// device said of it: a precise drag's steps take its time and pressure.
-    pub fn pace_input(&mut self, effects: Vec<Effect>, meta: pace::Meta) -> Vec<Effect> {
-        self.input_meta = Some(meta);
-        let out = self.pace(effects);
-        self.input_meta = None;
-        out
+    /// What paced surfaces and the terminal's stream hold, to write before
+    /// anything the embedder writes to the program's input itself: a key's
+    /// bytes, a paste, a mouse report (SPEC §9.10).
+    pub fn flush_held(&mut self) -> Vec<Effect> {
+        self.inlet.lock().pacer.flush_all()
+    }
+
+    /// The test interface's window of one round (SPEC §16): what a paced
+    /// surface holds does not depend on the host's estimate.
+    #[doc(hidden)]
+    pub fn set_pace_window_one(&mut self, one: bool) {
+        self.inlet.lock().pacer.set_window_one(one);
     }
 
     pub fn take_events(&mut self) -> Vec<Effect> {
@@ -2158,13 +2200,13 @@ impl Host {
     }
 
     pub fn handle(&mut self, cmd: &Message) -> Vec<Effect> {
-        self.inlet.lock().pacer.command(cmd);
+        self.inlet.lock().pacer.answer(cmd);
         self.handle_answered(cmd)
     }
 
-    /// [`Host::handle`] for a command the pacer already heard: the inlet
-    /// that decoded it answered its surface (pace.rs), so that an answer
-    /// that comes while a paint has the host releases what it held at once.
+    /// [`Host::handle`] for a command whose `ack` the pacer already heard:
+    /// the inlet that decoded it answered (pace.rs), so that an answer that
+    /// comes while a paint has the host releases what it held at once.
     pub(crate) fn handle_answered(&mut self, cmd: &Message) -> Vec<Effect> {
         let start = self.frame_log.is_some().then(std::time::Instant::now);
         let t0 = trace::now();
@@ -2251,6 +2293,13 @@ impl Host {
             }
             Ok(s)
         };
+        // An `ack` that is no count refuses the whole command (SPEC §9.10);
+        // a 0.10 session does not know the key.
+        if self.v011()
+            && let Err(e) = hotty::host::answer_of(cmd)
+        {
+            return Err(("EINVAL", e.detail));
+        }
         match cmd.action() {
             "q" => {
                 // `v` lists the versions the program speaks, comma-separated
@@ -2263,11 +2312,12 @@ impl Host {
                     return Err(("EVERSION", hotty::VERSIONS.join(",")));
                 };
                 self.version = v;
+                self.inlet.lock().pacer.set_session(self.v011());
                 // Each query starts the session's `pointer` again (SPEC §9).
                 self.pointer_heard = Some(None);
-                let v010 = self.v010();
+                let v011 = self.v011();
                 for s in self.surfaces.values_mut() {
-                    s.v010 = v010;
+                    s.v011 = v011;
                 }
                 let now = self.snapshot();
                 self.heard = Some(now.clone());
@@ -2350,6 +2400,8 @@ impl Host {
                         }
                         None => {
                             self.created += 1;
+                            // Its count of events starts here (SPEC §9.10).
+                            self.inlet.lock().pacer.created(&name);
                             (
                                 80,
                                 24,
@@ -2383,11 +2435,13 @@ impl Host {
                 s.placed = placed;
                 s.backdrop = backdrop;
                 s.window = window;
-                s.v010 = self.v010();
+                s.v011 = self.v011();
                 s.presses = presses;
                 s.fit = fit;
-                // `hover` goes on from what the program last heard (SPEC §9.4).
+                // `hover` goes on from what the program last heard (SPEC §9.4),
+                // and so does `move`.
                 s.hover = hover;
+                s.moving = previous.as_mut().and_then(|o| o.moving.take());
                 s.auto_rows = auto;
                 s.rows = rows;
                 s.created = created;
@@ -2478,6 +2532,11 @@ impl Host {
                     }
                     Some("0") => s.hover = None,
                     _ => {}
+                }
+                // `pace` belongs to the surface too (SPEC §9.10): a key a
+                // 0.10 session does not know.
+                if let Some(on) = hotty::host::placement_of(cmd).ok().and_then(|p| p.pace) {
+                    self.inlet.lock().pacer.set_paced(&name, on);
                 }
                 s.set_dirty();
                 effects.push(Effect::Place {
@@ -2599,10 +2658,16 @@ impl Host {
                 s.detach();
                 Ok((Vec::new(), None))
             }
-            // A paced surface's answer when nothing changed (pace.rs): any
-            // command to it answers.
-            "ready" => {
-                surface_name()?;
+            // An answer and nothing else (SPEC §9.10): its `ack`, which the
+            // pacer heard, to a surface that is there or to the stream.
+            // Unknown in a 0.10 session.
+            "ready" if self.v011() => {
+                if cmd.get("s").is_some() {
+                    let name = surface_name()?;
+                    if !self.surfaces.contains_key(name) && !self.away.contains_key(name) {
+                        return Err(("ENOENT", format!("no surface {name}")));
+                    }
+                }
                 Ok((Vec::new(), None))
             }
             "focus" | "blur" => {
@@ -2664,12 +2729,18 @@ impl Host {
             // The edit commands the program takes (SPEC §10.6), where the
             // terminal takes them: the names it knows, in §10.2's order.
             "edit" if self.keys.commands => {
-                let take = cmd.get("take").unwrap_or_default();
-                let names = keys::EDIT_ACTIONS
+                let take = hotty::host::edit_of(cmd);
+                let names: Vec<String> = keys::EDIT_ACTIONS
                     .iter()
-                    .filter(|a| take.split(',').any(|t| t == **a))
+                    .filter(|a| take.names.iter().any(|t| t == **a))
                     .map(|a| a.to_string())
                     .collect();
+                // Paced repeats belong to the screen, as `take` does
+                // (SPEC §10.6).
+                self.inlet
+                    .lock()
+                    .pacer
+                    .set_edit(names.clone(), take.pace && self.v011());
                 effects.push(Effect::Edit(names));
                 Ok((Vec::new(), None))
             }
@@ -2891,18 +2962,31 @@ impl Host {
             PointerKind::Move if s.held() => None,
             _ => s.hovered(cell, self.passthrough),
         };
+        // Where the mouse or the pen is over an element with `move` (SPEC
+        // §9.4): none while a button is down, and `out` at a press, before
+        // its events, and at leaving.
+        let (out_first, moves) = match kind {
+            _ if !hover => (None, Vec::new()),
+            PointerKind::Down => (s.move_out(), Vec::new()),
+            PointerKind::Leave => (None, s.move_out().into_iter().collect()),
+            PointerKind::Move if !s.held() => (None, s.moved(cell, mods, self.passthrough)),
+            _ => (None, Vec::new()),
+        };
         // `press` comes before everything the press causes, on this
         // surface or another (SPEC §9), then a drag's events (§9.1).
         // A press on a scrollbar's thumb is not the document's.
-        let mut effects: Vec<Effect> = match kind {
-            PointerKind::Down if !s.on_scrollbar() => {
-                s.pressed(mods).map(|e| Effect::Reply(e.encode(surface)))
-            }
-            _ => None,
+        let mut effects: Vec<Effect> = out_first
+            .into_iter()
+            .chain(match kind {
+                PointerKind::Down if !s.on_scrollbar() => s.pressed(mods),
+                _ => None,
+            })
+            .chain(lead)
+            .map(|e| Effect::Reply(e.encode(surface)))
+            .collect();
+        if kind == PointerKind::Down {
+            self.moves_owed.remove(surface);
         }
-        .into_iter()
-        .chain(lead.into_iter().map(|e| Effect::Reply(e.encode(surface))))
-        .collect();
         if kind == PointerKind::Up {
             count_clicks(&mut self.click_run, surface, &mut events, count);
         }
@@ -2926,6 +3010,64 @@ impl Host {
                 .chain(hovered)
                 .map(|e| Effect::Reply(e.encode(surface))),
         );
+        let moves = self.frame_moves(surface, moves);
+        effects.extend(moves);
+        effects
+    }
+
+    /// When the `move`s waiting for the next frame are due: a frame after
+    /// the first of this one went.
+    fn moves_due(&self) -> Option<std::time::Instant> {
+        if self.moves_owed.is_empty() {
+            return None;
+        }
+        Some(
+            self.moves_at
+                .map_or_else(std::time::Instant::now, |t| t + self.frame),
+        )
+    }
+
+    /// `move`s to `surface`, at most one a frame (SPEC §9.4): one when
+    /// none went since the last render, else the latest waits for the next
+    /// render. An `out` goes at once, and the move waiting before it with
+    /// nothing.
+    fn frame_moves(&mut self, surface: &str, moves: Vec<Event>) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for e in moves {
+            if matches!(e.detail, Some(Detail::MoveOut)) {
+                self.moves_owed.remove(surface);
+                effects.push(Effect::Reply(e.encode(surface)));
+            } else if self.moves_sent.contains(surface) {
+                self.moves_owed.insert(surface.to_string(), e);
+            } else {
+                self.moves_sent.insert(surface.to_string());
+                self.moves_at.get_or_insert_with(std::time::Instant::now);
+                effects.push(Effect::Reply(e.encode(surface)));
+            }
+        }
+        effects
+    }
+
+    /// The modifier keys held changed to `mods`, with no pointer move (a key
+    /// pressed or released): the pointer over an element with `move` sends
+    /// a `move` with them (SPEC §9.4).
+    pub fn modifiers(&mut self, mods: Mods) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let names: Vec<String> = self
+            .surfaces
+            .iter()
+            .filter(|(_, s)| s.moving.is_some() && !s.held())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in names {
+            let Some(s) = self.surfaces.get_mut(&name) else {
+                continue;
+            };
+            let pointer = s.moving.as_ref().map(|m| m.pointer);
+            let moves: Vec<Event> = s.move_mods(mods).into_iter().collect();
+            let _via = input::via(pointer);
+            effects.extend(self.frame_moves(&name, moves));
+        }
         effects
     }
 
@@ -2941,7 +3083,10 @@ impl Host {
                     let (lead, events) =
                         s.pointer_input(PointerKind::Leave, 0.0, 0.0, (0, 0), mods);
                     // The gesture hovers nothing: the window is left (§9.4).
-                    let out = s.hovered((0, 0), self.passthrough);
+                    let out = s
+                        .hovered((0, 0), self.passthrough)
+                        .into_iter()
+                        .chain(s.move_out());
                     effects.extend(
                         lead.into_iter()
                             .chain(events)
@@ -3101,8 +3246,10 @@ impl Host {
                     }
                     CellsTouch::Undecided if f.tap => out.touch = CellsTouch::Undecided,
                     CellsTouch::Undecided => {
-                        // In an area a tie pans, in either session (SPEC §9.6).
-                        if pans_along(dx, dy, f.pans.unwrap_or((true, true)), false) {
+                        // In an area a tie pans, whichever way it drags
+                        // (SPEC §9.6).
+                        let tie = dx.abs() == dy.abs();
+                        if tie || pans_along(dx, dy, f.pans.unwrap_or((true, true))) {
                             f.touch = CellsTouch::Terminal;
                         } else {
                             f.touch = CellsTouch::Mouse;
@@ -3254,13 +3401,13 @@ impl Host {
     }
 
     /// A touch becomes a drag (SPEC §9.1): the press it is, at device
-    /// pixel `start` where the finger touched with `keys` held, then the
-    /// move to `now`, which is a `drag` if the finger is already over
-    /// another element.
+    /// pixel `start` where and when the finger touched with `keys` held,
+    /// then the move to `now`, which is a `drag` if the finger is already
+    /// over another element.
     fn touch_drag(
         &mut self,
         surface: &str,
-        start: (f32, f32),
+        (start, down): ((f32, f32), input::Stamp),
         keys: Mods,
         now: (f32, f32),
         mods: Mods,
@@ -3271,8 +3418,10 @@ impl Host {
         if let Some(s) = self.surfaces.get_mut(surface) {
             s.touch_drag_start(start.0 / scale, start.1 / scale, keys);
         }
-        let mut effects =
-            self.pointer_with(surface, PointerKind::Down, start.0, start.1, keys, false, 0);
+        let mut effects = {
+            let _down = input::stamped(down);
+            self.pointer_with(surface, PointerKind::Down, start.0, start.1, keys, false, 0)
+        };
         effects.extend(self.pointer_with(surface, PointerKind::Move, now.0, now.1, mods, false, 0));
         effects
     }
@@ -4053,6 +4202,7 @@ fn count_clicks(
                     url: None,
                     value: None,
                     count: Some(n),
+                    step: None,
                 })
             }
             _ => {}
@@ -4452,44 +4602,45 @@ mod away_tests {
                 ("s", "x"),
                 ("c", "20"),
                 ("r", "4"),
-                ("P", "1"),
+                ("pace", "1"),
                 ("q", "2"),
             ],
             b"",
         );
         sizes(&mut h);
-        let at = |h: &mut Host, kind, x: f32, time: u32| {
-            let fx = h.pointer("x", kind, x, 40.0, Mods::default());
-            let meta = pace::Meta {
+        let at = |h: &mut Host, phase, x: f32, time: u32| {
+            let p = PointerInput {
+                phase,
+                x,
+                y: 40.0,
                 time: Some(time),
-                pressure: None,
+                ..Default::default()
             };
-            h.pace_input(fx, meta)
+            let fx = h.input(Some("x"), &p).effects;
+            h.pace(fx)
         };
-        at(&mut h, PointerKind::Move, 10.0, 1000);
-        at(&mut h, PointerKind::Down, 10.0, 1000);
-        at(&mut h, PointerKind::Move, 20.0, 1001);
+        at(&mut h, Phase::Move, 10.0, 1000);
+        at(&mut h, Phase::Down, 10.0, 1000);
+        at(&mut h, Phase::Move, 20.0, 1001);
         h.costs.insert("x".into(), Duration::from_secs(1));
         h.surfaces.get_mut("x").unwrap().set_dirty();
         sizes(&mut h);
         assert!(h.away.contains_key("x"));
         for k in 0..20u32 {
-            let meta = pace::Meta {
-                time: Some(1002 + k),
-                pressure: None,
-            };
             let p = PointerInput {
                 phase: Phase::Move,
                 x: 21.0 + k as f32,
                 y: 40.0,
+                time: Some(1002 + k),
                 ..Default::default()
             };
-            assert!(h.move_if_away("x", &p, meta));
+            assert!(h.move_if_away("x", &p));
         }
         h.home_all();
-        // The program answers: what was held goes out, every step in it.
+        // The program answers its dragstart: what was held goes out, every
+        // point in it.
         let fx = h.handle(&Message::new(
-            [("a", "ready"), ("s", "x"), ("q", "2")]
+            [("a", "ready"), ("s", "x"), ("ack", "1"), ("q", "2")]
                 .into_iter()
                 .collect(),
             Vec::new(),
@@ -4552,18 +4703,17 @@ mod away_tests {
         h.surfaces.get_mut("x").unwrap().set_dirty();
         sizes(&mut h);
         assert!(h.away.contains_key("x"));
-        let meta = pace::Meta::default();
         for x in [70.0, 80.0, 90.0] {
-            assert!(h.move_if_away("x", &finger(7, Phase::Move, x), meta));
+            assert!(h.move_if_away("x", &finger(7, Phase::Move, x)));
         }
-        assert!(!h.move_if_away("x", &finger(8, Phase::Move, 50.0), meta));
+        assert!(!h.move_if_away("x", &finger(8, Phase::Move, 50.0)));
         let mouse = PointerInput {
             phase: Phase::Move,
             x: 30.0,
             y: 40.0,
             ..Default::default()
         };
-        assert!(h.move_if_away("x", &mouse, meta));
+        assert!(h.move_if_away("x", &mouse));
         let kept: Vec<(u64, f32)> = h.away["x"].moved.iter().map(|(p, _)| (p.id, p.x)).collect();
         assert_eq!(kept, [(7, 90.0), (0, 30.0)]);
         h.home_all();
@@ -4703,7 +4853,7 @@ mod away_tests {
                 ("s", "x"),
                 ("c", "20"),
                 ("r", "4"),
-                ("P", "1"),
+                ("pace", "1"),
                 ("q", "2"),
             ],
             b"",
@@ -4739,7 +4889,7 @@ mod away_tests {
         assert!(
             h.inlet
                 .lock()
-                .take(&body(&[("a", "ready"), ("s", "x")], b""))
+                .take(&body(&[("a", "ready"), ("s", "x"), ("ack", "1")], b""))
         );
         let out = h.inlet.lock().replies();
         assert_eq!(drags(&out), [40]);

@@ -34,6 +34,9 @@ pub(crate) struct Finger {
     pub idle: bool,
     /// The element with `gesture` around the one it touched, by id (§9.8).
     pub gesture: Option<String>,
+    /// When it touched: a drag it becomes counts its points from then
+    /// (§9.1).
+    pub down: input::Stamp,
 }
 
 impl Finger {
@@ -92,7 +95,7 @@ pub(crate) struct WheelSum {
     precise: bool,
 }
 
-/// Where the wheel gesture under way goes in a 0.10 session: an element
+/// Where the wheel gesture under way goes: an element
 /// that takes the wheel, from its start to its end (SPEC §9.9), and the
 /// device's kind of scroll as first guessed.
 #[derive(Clone, Debug, Default)]
@@ -120,9 +123,9 @@ fn mean(points: &[(f32, f32)]) -> (f32, f32) {
 }
 
 impl Host {
-    /// The session is hotty 0.10's (SPEC §15).
-    pub(crate) fn v010(&self) -> bool {
-        self.version != "0.9"
+    /// The session is hotty 0.11's, not 0.10's (SPEC §15; HOST.md §5).
+    pub(crate) fn v011(&self) -> bool {
+        self.version != "0.10"
     }
 
     /// One pointer input: a mouse's, a pen's or a touchpad's pointer and
@@ -160,8 +163,20 @@ impl Host {
     /// - In the cells, `Surface` is the program's mouse (§9.6): `mouse` has
     ///   the reports the terminal makes of it.
     pub fn input(&mut self, surface: Option<&str>, p: &PointerInput) -> InputOutcome {
+        self.input_at(surface, p, input::Stamp::of(p))
+    }
+
+    /// [`Host::input`] for an input that happened at `stamp`: one that
+    /// waited for a surface rendering away.
+    pub(crate) fn input_at(
+        &mut self,
+        surface: Option<&str>,
+        p: &PointerInput,
+        stamp: input::Stamp,
+    ) -> InputOutcome {
         let kind = p.device.kind();
-        let _via = input::via(self.v010().then_some(kind));
+        let _via = input::via(Some(kind));
+        let _stamp = input::stamped(stamp);
         let mut out = InputOutcome::default();
         if p.phase == Phase::Down {
             out.effects.extend(self.pointer_kind(kind, surface));
@@ -215,16 +230,13 @@ impl Host {
 
     /// `pointer` (SPEC §9): the user pressed, touched or scrolled with
     /// another kind of pointer than the program last heard of, or the
-    /// first since the query. None before any query, in a 0.9 session,
-    /// and over a detached surface.
+    /// first since the query. None before any query, and over a detached
+    /// surface.
     pub(crate) fn pointer_kind(
         &mut self,
         kind: &'static str,
         surface: Option<&str>,
     ) -> Option<Effect> {
-        if !self.v010() {
-            return None;
-        }
         let heard = self.pointer_heard.as_mut()?;
         if *heard == Some(kind)
             || surface.is_some_and(|s| self.surfaces.get(s).is_some_and(|s| s.detached()))
@@ -240,7 +252,7 @@ impl Host {
     /// finger's by its number, or the mouse's.
     fn use_slot(&mut self, surface: &str, number: Option<u32>) {
         self.slot = match number {
-            Some(n) => (u64::from(n), self.v010().then_some(n)),
+            Some(n) => (u64::from(n), Some(n)),
             None => (surface::MOUSE_SLOT, None),
         };
         let (key, finger) = self.slot;
@@ -306,7 +318,6 @@ impl Host {
         if self.finger_at(p.id).is_some() {
             out.effects = self.finger_cancel(p.id).effects;
         }
-        let v010 = self.v010();
         let at = (p.x, p.y);
         let (cx, cy) = self.css(at);
         let cell = self.cell_of(at);
@@ -318,7 +329,7 @@ impl Host {
         } else {
             self.touch_pans(surface, p.x, p.y)
         };
-        let gesture = if v010 && !p.mods.alt && !backdrop {
+        let gesture = if !p.mods.alt && !backdrop {
             self.surfaces
                 .get_mut(surface)
                 .and_then(|s| s.listener_at(cx, cy, cell, "gesture"))
@@ -345,16 +356,10 @@ impl Host {
             context_menu: false,
             idle: false,
             gesture,
+            down: input::stamp(),
         };
         if !self.fingers.is_empty() {
-            if !v010 {
-                // hotty 0.9: a second finger ends the touch. Every drag ends,
-                // and the surface hears nothing more until every finger lifts.
-                out.effects.extend(self.idle_all(Touch::Terminal));
-                f.idle = true;
-                f.touch = Touch::Terminal;
-                f.tap = false;
-            } else if let Some(g) = self
+            if let Some(g) = self
                 .recogniser
                 .as_ref()
                 .filter(|g| g.surface == surface && !g.touchpad)
@@ -433,22 +438,6 @@ impl Host {
         }
     }
 
-    /// Every finger does nothing more until it lifts, and a drag of one ends
-    /// (hotty 0.9's second finger, SPEC 0.9 §9.1).
-    fn idle_all(&mut self, touch: Touch) -> Vec<Effect> {
-        let mut effects = Vec::new();
-        for i in 0..self.fingers.len() {
-            if self.fingers[i].drags() {
-                effects.extend(self.cut_finger(i));
-            }
-            let f = &mut self.fingers[i];
-            f.idle = true;
-            f.touch = touch;
-            f.tap = false;
-        }
-        effects
-    }
-
     /// The drag of finger `i` ends early (SPEC §9.1): `dragend`, with `cut`.
     fn cut_finger(&mut self, i: usize) -> Vec<Effect> {
         let (name, number) = (self.fingers[i].surface.clone(), self.fingers[i].number);
@@ -502,7 +491,6 @@ impl Host {
                 return out;
             }
         }
-        let v010 = self.v010();
         let f = &mut self.fingers[i];
         if f.idle {
             out.touch = f.touch;
@@ -531,7 +519,7 @@ impl Host {
             }
             Touch::Undecided if f.tap => out.touch = Touch::Undecided,
             Touch::Undecided => {
-                if pans_along(dx, dy, f.pans, v010) {
+                if pans_along(dx, dy, f.pans) {
                     let beside_drag = self.fingers.iter().any(|o| o.id != p.id && o.drags());
                     let f = &mut self.fingers[i];
                     if beside_drag {
@@ -546,9 +534,10 @@ impl Host {
                 } else {
                     f.touch = Touch::Surface;
                     let (s, start, keys, n) = (f.surface.clone(), f.start, f.mods, f.number);
+                    let down = f.down;
                     out.touch = Touch::Surface;
                     self.use_slot(&s, Some(n));
-                    out.effects = self.touch_drag(&s, start, keys, (p.x, p.y), p.mods);
+                    out.effects = self.touch_drag(&s, (start, down), keys, (p.x, p.y), p.mods);
                 }
             }
         }
@@ -986,14 +975,11 @@ impl Host {
     /// from `Begin` to `End` or `Cancel`, and it is the program's
     /// gesture; otherwise the host's (a zoom), and the program hears none.
     pub fn pinch(&mut self, surface: &str, p: &PinchInput) -> WheelOutcome {
-        let _via = input::via(self.v010().then_some(hotty::POINTER_MOUSE));
+        let _via = input::via(Some(hotty::POINTER_MOUSE));
         let mut out = WheelOutcome::default();
         enter(&mut self.working, surface);
         match p.phase {
             PinchPhase::Begin => {
-                if !self.v010() {
-                    return out;
-                }
                 let at = (p.x, p.y);
                 let (cx, cy) = self.css(at);
                 let cell = self.cell_of(at);
@@ -1148,7 +1134,7 @@ impl Host {
     /// where that snaps (CSS Scroll Snap): it snaps then. A touch's scroll
     /// is never a `wheel`, and hotty-blitz adds no momentum of its own.
     pub fn scroll(&mut self, surface: &str, w: &ScrollInput) -> WheelOutcome {
-        let _via = input::via(self.v010().then_some(w.device.kind()));
+        let _via = input::via(Some(w.device.kind()));
         let mut out = WheelOutcome::default();
         enter(&mut self.working, surface);
         let fresh = !matches!(
@@ -1206,7 +1192,7 @@ impl Host {
         out
     }
 
-    /// The element whose wheel the gesture is, in a 0.10 session (SPEC
+    /// The element whose wheel the gesture is (SPEC
     /// §9.9): found at a gesture's first scroll, kept to its end.
     fn wheel_element(
         &mut self,
@@ -1218,7 +1204,7 @@ impl Host {
             let at = (w.x, w.y);
             let (cx, cy) = self.css(at);
             let cell = self.cell_of(at);
-            let element = if self.v010() && w.device != Device::Touch {
+            let element = if w.device != Device::Touch {
                 self.surfaces
                     .get_mut(surface)
                     .filter(|s| s.placed && !s.backdrop)

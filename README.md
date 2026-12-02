@@ -10,20 +10,21 @@ host and program shares:
 
 | crate | what |
 | --- | --- |
-| `crates/hotty-blitz` | the host of hotty 0.10 (and 0.9): surfaces, deltas and morph, `cid:` resources and the network policy (animated GIF, APNG and WebP play, and CSS animations and transitions run; an infinite one, once seen through its period, plays from memory with nothing restyled or painted, and one whose period shows nothing at all asks for no frames), damage-proportional rendering into a caller's buffer, input and events (their bodies msgpack), and a **C ABI** (`include/hotty_blitz.h`) for terminals to link |
+| `crates/hotty-blitz` | the host of hotty 0.11 (and 0.10): surfaces, deltas and morph, `cid:` resources and the network policy (animated GIF, APNG and WebP play, and CSS animations and transitions run; an infinite one, once seen through its period, plays from memory with nothing restyled or painted, and one whose period shows nothing at all asks for no frames), damage-proportional rendering into a caller's buffer, input and events (their bodies msgpack), and a **C ABI** (`include/hotty_blitz.h`) for terminals to link |
 | `crates/hotty` | the `hotty` CLI (package `hotty-cli`): `render` and `show` a page, `run` (the kitty graphics polyfill), `send`, `dump`, `replay`, `bench`, `css` |
 | [`mods/`](mods/) | our patches on Blitz, parley (its text layout), vello_cpu (its renderer), glifo (vello_cpu's glyph renderer) and Stylo (its style engine), one set each, every patch with a page on what it changes, why we carry it and whether upstream might want it (gov P-7; neuroplast.io/modding lists them) |
 
-The host speaks hotty 0.10, and 0.9 as well (SPEC §15, HOST.md §5). It
-answers a query listing either (`a=q:n=1:v=0.9,0.10`, SPEC §4) in the
+The host speaks hotty 0.11, and 0.10 as well (SPEC §15, HOST.md §5). It
+answers a query listing either (`a=q:n=1:v=0.10,0.11`, SPEC §4) in the
 highest version the two share, and speaks that version until the session
 ends. Other queries, one with no `v` too, get `EVERSION`, its detail
-`0.9,0.10`. A 0.9 session hears what 0.9 sends: no `pointer`, `finger` or
-`cut`, no `wheel` or gestures, and a second finger ends a drag. The media
-features of §8 follow the device in either.
+`0.10,0.11`. A 0.10 session hears what 0.10 sends: nothing is paced
+(`pace` and `ack` are ignored, `a=ready` is `EINVAL`), no `move`, no steps
+on a press or a click, and no `pts` in a drag. The media features of §8
+follow the device in either.
 
-0.10.x speaks hotty 0.10 and 0.9; the patch number is this repository's own.
-The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.10.0"`.
+0.11.x speaks hotty 0.11 and 0.10; the patch number is this repository's own.
+The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.11.0"`.
 
 A program can scroll with a `scroll` delta op, by the steps a bound key
 would take from its target, or from the root without one. `a=hit` asks
@@ -190,15 +191,33 @@ and replaces every input call before it (`hotty_host_pointer`,
   device, for `pointer`, `any-pointer`, `hover` and `any-hover` (SPEC §8)
   in every session (Blitz mod 0113).
 
-The session's version decides what the program hears: a 0.9 session hears
-what 0.9 sends, with no `pointer`, `finger`, `cut`, gestures or `wheel`,
-and a second finger ends a touch there.
+The session's version decides what the program hears: a 0.10 session
+hears no `move`, no steps on clicks and no points in a drag.
 
-A 0.10 session hears `pointer` (SPEC §9) when the user presses, touches or
+A session hears `pointer` (SPEC §9) when the user presses, touches or
 scrolls with another kind of pointer than it last heard of, or for the
 first time since its query, before anything that input makes; a press, a
 click, a `contextmenu`, a `dragstart`, a `gesturestart` and a `wheel`
 carry their kind. Nothing is sent for a detached surface.
+
+`hotty_input.time` and `.pressure` carry the platform's event time and a
+pen's pressure: a drag of an element with `path` in its `data-on` sends
+every point since the event before (`pts`, SPEC §9.1), timed from the
+press on the device's clock where it gives one. `hotty_host_modifiers`
+tells the host the modifier keys changed with the pointer still, for
+`move` (SPEC §9.4).
+
+### Pacing
+
+A surface placed with `pace=1`, and the terminal's stream while the
+screen's `a=edit` asked for `pace=1`, is paced by the program's `ack`s
+(SPEC §9.10). Pass every effect on through `Host::pace` (the C ABI does),
+and take what an answer released from `hotty_inlet_replies` after
+`hotty_inlet_osc`. Call `hotty_host_flush` before writing anything to the
+program's input yourself (a key's bytes, a paste, a mouse report), and
+pass a held key's repeats to `hotty_host_command` with `repeat`. How many
+rounds a surface keeps out is HOST.md §6's estimate; `HOTTY_TRACE` stamps
+`blitz.pace.window`, `blitz.pace.answer` and `blitz.pace.flush`.
 
 ### Pointer buttons
 
@@ -231,7 +250,7 @@ finger is (SPEC §9.1, §9.8) and says so on every phase.
   the `touch-action` of the element touched allows no pan along its first
   move past the tap slop, 8 CSS px (`TAP_SLOP`, GTK's drag threshold and
   the addon's): the larger of the move's two deltas; a tie pans where
-  either pan is allowed, and drags otherwise (in 0.9, a tie pans). The
+  either pan is allowed, and drags otherwise. The
   value is Pointer Events': the touched element's and its ancestors' up to
   the nearest element that scrolls, so `none`, `pinch-zoom` and a `pan-x`
   or `pan-y` across the move drag; `auto` and `manipulation` pan. Stylo
@@ -284,7 +303,7 @@ release where it lifted. Anywhere else the touch is the terminal's (0).
 ### The wheel
 
 An element with `wheel` in its `data-on` and an id takes the wheel and the
-touchpad's scroll over it in a 0.10 session (SPEC §9.9): nothing scrolls,
+touchpad's scroll over it (SPEC §9.9): nothing scrolls,
 `hotty_host_scroll` returns true, and the program hears `wheel` at most
 once a frame with the CSS pixels summed, the pointer's cell and step,
 `precise`, and the kind `"mouse"`. A gesture that began over it stays its

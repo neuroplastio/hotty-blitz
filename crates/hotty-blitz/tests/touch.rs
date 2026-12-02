@@ -143,13 +143,8 @@ fn a_tie_drags_where_no_pan_is_allowed_and_a_move_within_the_slop_decides_nothin
         );
         assert_eq!(swipe(&mut h, 20.0, 20.0).0, Touch::Terminal, "{value}");
     }
-    // hotty 0.9: a tie pans.
     let mut h = host();
-    h.handle(&cmd(&[("a", "q"), ("v", "0.9")], ""));
     place(&mut h, None, doc);
-    let (moved, ev) = swipe(&mut h, 20.0, 20.0);
-    assert_eq!(moved, Touch::Terminal);
-    assert!(ev.is_empty(), "{ev:?}");
 
     // 7 CSS px is within the 8 px slop: still undecided, and lifting there
     // is a tap, a click with no drag.

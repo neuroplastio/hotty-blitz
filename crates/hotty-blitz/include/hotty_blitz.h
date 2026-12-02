@@ -95,23 +95,25 @@ typedef struct hotty_inlet hotty_inlet;
 hotty_inlet *hotty_host_inlet(const hotty_host *h);
 void hotty_inlet_free(hotty_inlet *i);
 /* One OSC 7279 body without the host: true if the host need not see it now
- * (a chunk, a malformed command, an a=ready that asks for no reply, or a
+ * (a chunk, a malformed command, an a=ready that only answers, or a
  * delta: queued for a surface rendering away, else held for the next
  * hotty_host_osc or render, as hotty_host_has_dirty reports). False if a
  * command waits for the host: call hotty_host_osc(h, NULL, 0, fx) before
- * any other call on it. */
+ * any other call on it. Every command's ack is heard here (SPEC 9.10). */
 bool hotty_inlet_osc(const hotty_inlet *i, const uint8_t *body, size_t len);
-/* What the program's answers to paced surfaces released, sent through fx's
- * reply without the host: call it after hotty_inlet_osc, so that a paint
- * under way holds no event back. */
+/* What the program's answers (ack, SPEC 9.10) released of what paced
+ * surfaces and the terminal's stream held, sent through fx's reply without
+ * the host: call it after hotty_inlet_osc, so that a paint under way holds
+ * no event back. */
 void hotty_inlet_replies(const hotty_inlet *i, const hotty_effects *fx);
 bool hotty_host_has_dirty(const hotty_host *h);
 /* Milliseconds until an animated image (GIF, APNG, WebP) on a placed surface
  * shows its next frame, scrollbars that fade are drawn again, a CSS animation
  * or transition on one is mid-flight (at the display's rate,
- * hotty_host_set_refresh_rate), or a scroll that held a view back comes
- * to rest (SPEC 9.5): render then (hotty_host_has_dirty
- * is true by that time). 0 when one is due now, -1 when nothing plays or
+ * hotty_host_set_refresh_rate), a scroll that held a view back comes
+ * to rest (SPEC 9.5), a move waits for the next frame (SPEC 9.4), or what a
+ * paced surface holds may go (SPEC 9.10): render then, and take the
+ * events (hotty_host_has_dirty is true by that time). 0 when one is due now, -1 when nothing plays or
  * nothing that plays is in a placement's window, no scrollbar fades and no
  * view waits. Ask again after every call that renders, handles commands or
  * hands the host input, and keep one timer. */
@@ -206,8 +208,8 @@ void hotty_host_unplaced(hotty_host *h, const char *surface, const hotty_effects
  * buttons, and each finger on a touchscreen; hotty_host_scroll a wheel, a
  * touchpad's scroll, and a finger's pan the terminal scrolls with;
  * hotty_host_pinch a touchpad's pinch and rotation. The session's version
- * decides what the program hears (SPEC 15): in a 0.9 session no pointer,
- * finger, cut, gesture or wheel events, and a second finger ends a touch.
+ * decides what the program hears (SPEC 15): in a 0.10 session no move
+ * events, no steps on a press or a click, and no points in a drag.
  * hotty_host_set_pointers tells which pointers the device has, for the
  * media features (SPEC 8), in every session.
  *
@@ -266,8 +268,9 @@ typedef struct {
   uint32_t flags; /* HOTTY_INPUT_* */
   uint32_t time;  /* the platform's event time in milliseconds (GTK's
                      gdk_event_get_time, AppKit's timestamp), on any clock of
-                     its own; 0 when it does not know. A precise drag's steps
-                     are timed by it (V11-01, provisional). */
+                     its own; 0 when it does not know. A precise drag's
+                     points count from its press on it, else on the host's
+                     clock (SPEC 9.1). */
   float pressure; /* a pen's pressure from 0 to 1; negative when unknown */
 } hotty_input;
 
@@ -430,7 +433,7 @@ typedef struct {
  * one, which hears gesturestart, a gesture at most once a frame, and
  * gestureend. The pointer is the gesture's until the end. Returns false
  * when it is the terminal's (a zoom, where it zooms): over any other
- * element, in a 0.9 session, or after a begin that was not taken. */
+ * element, or after a begin that was not taken. */
 bool hotty_host_pinch(hotty_host *h, const char *surface, const hotty_pinch *pinch,
                       const hotty_effects *fx);
 
@@ -585,9 +588,23 @@ const char *hotty_host_edit_command(hotty_host *h, const uint8_t *physical, size
 void hotty_host_command_key_sent(hotty_host *h, const uint8_t *key, size_t len);
 /* Sends the program in the cells the edit command `name` (SPEC 10.6)
  * through fx's reply: from the key `key` (NULL from a menu), and, for a
- * paste, the clipboard's UTF-8 `text` (NULL when it holds no text). */
-void hotty_host_command(const char *name, const uint8_t *key, size_t key_len,
-                        const uint8_t *text, size_t text_len, const hotty_effects *fx);
+ * paste, the clipboard's UTF-8 `text` (NULL when it holds no text).
+ * repeat: the key is held and this is one of its repeats. Where the
+ * screen's a=edit asked for pace=1, repeats wait while the program has not
+ * answered, and go as one command with times (SPEC 9.10); any other
+ * command sends what waits first. */
+void hotty_host_command(hotty_host *h, const char *name, const uint8_t *key, size_t key_len,
+                        const uint8_t *text, size_t text_len, bool repeat,
+                        const hotty_effects *fx);
+/* What paced surfaces and the terminal's stream hold, through fx's reply.
+ * Call it before writing anything to the program's input yourself (a key's
+ * bytes, a paste, a mouse report), then write those: what was held before
+ * goes before them (SPEC 9.10). */
+void hotty_host_flush(hotty_host *h, const hotty_effects *fx);
+/* The modifier keys held changed (mods as for pointer input) with no
+ * pointer move: the pointer over an element with move in its data-on sends
+ * move with them (SPEC 9.4), through fx. */
+void hotty_host_modifiers(hotty_host *h, uint32_t mods, const hotty_effects *fx);
 /* A key that reaches the program in the cells while a level of its menu may
  * show (SPEC 10.7): "escape", and a key the level does not list, hide it.
  * The key has up to two names (physical, other, as for

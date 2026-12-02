@@ -167,6 +167,42 @@ fn per_frame(got: &[&Message]) -> Result<Vec<(Control, Value)>, String> {
     Ok(out)
 }
 
+/// A precise drag's `pts` against the vector's (conformance/README,
+/// Points): arrays of three ints, the vector's `[x, y]` among them in
+/// order, the last the vector's last, and each `ms` 0 or more and none
+/// less than the one before it.
+fn same_points(got: &Value, want: &Value) -> bool {
+    let (Some(g), Some(w)) = (got.as_array(), want.as_array()) else {
+        return false;
+    };
+    let mut pts = Vec::new();
+    for p in g {
+        let Some(p) = p.as_array().filter(|p| p.len() == 3) else {
+            return false;
+        };
+        let ints: Option<Vec<i64>> = p
+            .iter()
+            .map(|v| v.as_i64().filter(|_| !v.is_f64()))
+            .collect();
+        let Some(ints) = ints else {
+            return false;
+        };
+        pts.push(ints);
+    }
+    if pts.iter().any(|p| p[2] < 0) || pts.windows(2).any(|w| w[1][2] < w[0][2]) {
+        return false;
+    }
+    let want: Vec<(i64, i64)> = w
+        .iter()
+        .filter_map(|p| Some((p[0].as_i64()?, p[1].as_i64()?)))
+        .collect();
+    if want.last() != pts.last().map(|p| (p[0], p[1])).as_ref() {
+        return false;
+    }
+    let mut it = pts.iter().map(|p| (p[0], p[1]));
+    want.iter().all(|w| it.any(|g| g == *w))
+}
+
 /// A detail's value against the vector's (conformance/README): equal as
 /// values, each of its type; a float within 1% of the vector's, or 0.01
 /// under 1; a wheel's `dx` and `dy` written in cells.
@@ -186,6 +222,9 @@ fn same_detail(e: &str, got: &Value, want: &Value) -> bool {
         let Some(gv) = g.get(k) else {
             return false;
         };
+        if k == "pts" {
+            return same_points(gv, wv);
+        }
         match (gv.as_f64(), wv.as_f64()) {
             (Some(a), Some(b)) if wv.is_f64() && gv.is_f64() => {
                 let b = match (e, k.as_str()) {
@@ -296,7 +335,7 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
                     0,
                     false,
                 );
-                append(o.effects, &mut sent);
+                append(host.pace(o.effects), &mut sent);
             }
             mouse.surface = s;
             (mouse.x, mouse.y) = (x, y);
@@ -321,7 +360,7 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
                 0,
                 false,
             );
-            append(o.effects, &mut sent);
+            append(host.pace(o.effects), &mut sent);
             return check_events(step, &events(&from_host(&sent)?));
         }
         other => return Err(format!("unknown pointer {other}")),
@@ -403,9 +442,10 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
             && mouse.middle_paste
             && !modifiers.alt
             && (!mouse.reports || modifiers.shift);
-    append(out.effects, &mut sent);
+    append(host.pace(out.effects), &mut sent);
     if paste {
-        append(host.paste(&mouse.primary).unwrap_or_default(), &mut sent);
+        let pasted = host.paste(&mouse.primary).unwrap_or_default();
+        append(host.pace(pasted), &mut sent);
     }
     if let Some(want) = step.get("mouse") {
         let got = if !out.taken
@@ -493,16 +533,22 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
         };
         let out = host.scroll(&surface, &wheel(dx, dy, phase));
         terminal |= !out.taken;
-        for e in out.effects {
+        for e in host.pace(out.effects) {
             if let Effect::Reply(b) = e {
                 sent.extend(b);
             }
         }
     }
     // The gesture ends before the next step.
-    host.scroll(&surface, &wheel(0.0, 0.0, ScrollPhase::End));
+    let end = host.scroll(&surface, &wheel(0.0, 0.0, ScrollPhase::End));
+    for e in host.pace(end.effects) {
+        if let Effect::Reply(b) = e {
+            sent.extend(b);
+        }
+    }
     host.render_dirty(&mut |_, _, _| {});
-    for e in host.take_events() {
+    let fx = host.take_events();
+    for e in host.pace(fx) {
         if let Effect::Reply(b) = e {
             sent.extend(b);
         }
@@ -609,7 +655,7 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
                 ..PointerInput::default()
             },
         );
-        keep(out.effects, sent);
+        keep(host.pace(out.effects), sent);
         reported.extend(out.mouse);
         out.touch
     };
@@ -667,7 +713,7 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
                                 ..ScrollInput::default()
                             },
                         );
-                        keep(out.effects, &mut sent);
+                        keep(host.pace(out.effects), &mut sent);
                         terminal |= !out.taken;
                     }
                     f.from = f.at;
@@ -688,7 +734,7 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
                         ..ScrollInput::default()
                     },
                 );
-                keep(out.effects, &mut sent);
+                keep(host.pace(out.effects), &mut sent);
             }
         }
         // The finger stays down until the host takes the touch as a long
@@ -703,7 +749,8 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
         other => return Err(format!("unknown touch {other}")),
     }
     host.render_dirty(&mut |_, _, _| {});
-    keep(host.take_events(), &mut sent);
+    let fx = host.take_events();
+    keep(host.pace(fx), &mut sent);
     check_terminal(step, terminal)?;
     check_mouse(step, &reported)?;
     check_events(step, &events(&from_host(&sent)?))
@@ -764,7 +811,7 @@ fn pinch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
                 mods: mods(step),
             },
         );
-        for e in out.effects {
+        for e in host.pace(out.effects) {
             if let Effect::Reply(b) = e {
                 sent.extend(b);
             }
@@ -772,7 +819,8 @@ fn pinch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
     }
     mouse.pinch = (phase != PinchPhase::End).then_some((surface, now, scale, angle));
     host.render_dirty(&mut |_, _, _| {});
-    for e in host.take_events() {
+    let fx = host.take_events();
+    for e in host.pace(fx) {
         if let Effect::Reply(b) = e {
             sent.extend(b);
         }
@@ -900,9 +948,16 @@ fn menu_step(host: &mut Host, step: &Value) -> Result<(), String> {
             }
         }
         "pick" => {
-            let sent = host
+            let picked = host
                 .menu_pick(step["name"].as_str().unwrap())
+                .map(|b| vec![Effect::Reply(b)])
                 .unwrap_or_default();
+            let mut sent = Vec::new();
+            for e in host.pace(picked) {
+                if let Effect::Reply(b) = e {
+                    sent.extend(b);
+                }
+            }
             check_events(step, &events(&from_host(&sent)?))
         }
         other => Err(format!("unknown menu step {other}")),
@@ -1073,7 +1128,7 @@ fn key_step(host: &mut Host, mouse: &Mouse, step: &Value) -> Result<(), String> 
             host.key(s, &key)
         };
         terminal = !out.consumed;
-        append(out.effects, &mut sent);
+        append(host.pace(out.effects), &mut sent);
     }
     let taken = if mouse.alt_screen {
         &mouse.alt_taken
@@ -1084,7 +1139,7 @@ fn key_step(host: &mut Host, mouse: &Mouse, step: &Value) -> Result<(), String> 
         && let Some(c) = host.edit_command(&name, "")
         && taken.contains(&c)
     {
-        sent.extend(Host::command_event(&c, Some(&name), None));
+        append(host.send_command(&c, Some(&name), None, false), &mut sent);
         host.command_key_sent(&name);
         terminal = false;
     }
@@ -1095,7 +1150,7 @@ fn key_step(host: &mut Host, mouse: &Mouse, step: &Value) -> Result<(), String> 
     {
         let out = host.key_bytes(s, &bytes);
         terminal = !out.consumed;
-        append(out.effects, &mut sent);
+        append(host.pace(out.effects), &mut sent);
     }
     if terminal
         && (context || shift_f10)
@@ -1103,16 +1158,19 @@ fn key_step(host: &mut Host, mouse: &Mouse, step: &Value) -> Result<(), String> 
     {
         let effects = host.menu_key(s, shift_f10);
         terminal = effects.is_empty();
-        append(effects, &mut sent);
+        append(host.pace(effects), &mut sent);
     }
     // A key that reaches the cells may hide the level shown (SPEC §10.7).
     if terminal {
         host.cells_key(&name, "");
+        // The key's bytes go to the program after what is held (SPEC §9.10).
+        append(host.flush_held(), &mut sent);
     }
     // A key's scroll comes to rest at once: the frame drawn then, and what
     // that frame tells the program (`view`, SPEC §9.5), as for a wheel.
     host.render_dirty(&mut |_, _, _| {});
-    for e in host.take_events() {
+    let fx = host.take_events();
+    for e in host.pace(fx) {
         if let Effect::Reply(b) = e {
             sent.extend(b);
         }
@@ -1203,7 +1261,8 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
         let (cmds, _) = decode(hotty::encode(&control, &payload).as_bytes());
         let mut sent = Vec::new();
         for cmd in &cmds {
-            for e in host.handle(cmd) {
+            let fx = host.handle(cmd);
+            for e in host.pace(fx) {
                 match e {
                     Effect::Reply(b) => sent.extend(b),
                     Effect::Edit(names) if mouse.alt_screen => mouse.alt_taken = names,
@@ -1220,7 +1279,8 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
                 host.repaint();
             }
             host.render_dirty(&mut |_, _, _| {});
-            for e in host.take_events() {
+            let fx = host.take_events();
+            for e in host.pace(fx) {
                 if let Effect::Reply(b) = e {
                     sent.extend(b);
                 }
@@ -1312,8 +1372,8 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
 
 /// The version is the spec's (gov P-5 rule 6): the package's MAJOR.MINOR,
 /// which the capabilities send in `version`, is the highest hotty version the
-/// host speaks and the one the vectors are for. hotty 0.10 is hotty-blitz
-/// 0.10.x, which speaks 0.9 as well (HOST.md §5).
+/// host speaks and the one the vectors are for. hotty 0.11 is hotty-blitz
+/// 0.11.x, which speaks 0.10 as well (HOST.md §5).
 #[test]
 fn the_version_is_the_specs() {
     let pkg = env!("CARGO_PKG_VERSION");
@@ -1343,7 +1403,7 @@ fn protocol_vectors() {
         // hottyterm does, and hotty-blitz sends hover, scrolls, takes touch,
         // drags in steps, takes drop targets, tells `view`, keeps a history
         // for its text fields, takes a touchpad's pinch and how its fingers move,
-        // and speaks 0.9 as well.
+        // and speaks 0.10 as well.
         let has = |r: &Value| {
             matches!(
                 r.as_str(),
@@ -1362,7 +1422,7 @@ fn protocol_vectors() {
                         | "drop"
                         | "view"
                         | "pressed"
-                        | "speaks-0.9"
+                        | "speaks-0.10"
                         | "pinch"
                         | "pinch-pan"
                         | "middle-paste"
@@ -1392,6 +1452,8 @@ fn protocol_vectors() {
         host.set_passthrough(true);
         host.set_counts(true);
         host.set_backdrops(true);
+        // What a paced surface holds is the same on every host (SPEC §16).
+        host.set_pace_window_one(true);
         // Its terminal takes edit commands and shows menus.
         host.set_keys(KeySettings {
             commands: true,
