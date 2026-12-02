@@ -104,6 +104,16 @@ impl Pacer {
         self.released.extend(effects);
     }
 
+    /// What answers released, up to the first effect that is not a reply.
+    pub fn take_replies(&mut self) -> Vec<Effect> {
+        let n = self
+            .released
+            .iter()
+            .take_while(|e| matches!(e, Effect::Reply(_)))
+            .count();
+        self.released.drain(..n).collect()
+    }
+
     /// How long a frame of the display shows.
     pub fn set_frame(&mut self, frame: Duration) {
         self.frame = frame;

@@ -95,11 +95,16 @@ typedef struct hotty_inlet hotty_inlet;
 hotty_inlet *hotty_host_inlet(const hotty_host *h);
 void hotty_inlet_free(hotty_inlet *i);
 /* One OSC 7279 body without the host: true if the host need not see it now
- * (a chunk, a malformed command, or a delta: queued for a surface rendering
- * away, else held for the next hotty_host_osc or render, as
- * hotty_host_has_dirty reports). False if a command waits for the host:
- * call hotty_host_osc(h, NULL, 0, fx) before any other call on it. */
+ * (a chunk, a malformed command, an a=ready that asks for no reply, or a
+ * delta: queued for a surface rendering away, else held for the next
+ * hotty_host_osc or render, as hotty_host_has_dirty reports). False if a
+ * command waits for the host: call hotty_host_osc(h, NULL, 0, fx) before
+ * any other call on it. */
 bool hotty_inlet_osc(const hotty_inlet *i, const uint8_t *body, size_t len);
+/* What the program's answers to paced surfaces released, sent through fx's
+ * reply without the host: call it after hotty_inlet_osc, so that a paint
+ * under way holds no event back. */
+void hotty_inlet_replies(const hotty_inlet *i, const hotty_effects *fx);
 bool hotty_host_has_dirty(const hotty_host *h);
 /* Milliseconds until an animated image (GIF, APNG, WebP) on a placed surface
  * shows its next frame, scrollbars that fade are drawn again, a CSS animation

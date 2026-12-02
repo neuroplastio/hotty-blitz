@@ -263,8 +263,6 @@ pub struct Rect {
 }
 
 pub struct Host {
-    /// Paced surfaces' held events (V11-01, provisional).
-    pacer: pace::Pacer,
     /// The device's time and pressure of the input the embedder is passing
     /// on, for a precise drag's steps (pace.rs).
     pub(crate) input_meta: Option<pace::Meta>,
@@ -794,7 +792,6 @@ impl Host {
             heard: None,
             version: VERSION,
             owed: Vec::new(),
-            pacer: pace::Pacer::default(),
             input_meta: None,
             menu: MenuState::default(),
         }
@@ -1191,7 +1188,7 @@ impl Host {
             return;
         }
         self.frame = frame;
-        self.pacer.set_frame(frame);
+        self.inlet.lock().pacer.set_frame(frame);
         let own = self.menu.shown.as_mut().map(|(_, s)| s);
         for s in self.surfaces.values_mut().chain(own) {
             s.set_frame_interval(frame);
@@ -1811,7 +1808,7 @@ impl Host {
         }
         let fx = self.commands(queued);
         self.owed.extend(fx);
-        let paced = self.pacer.paced(name);
+        let paced = self.inlet.lock().pacer.paced(name);
         for (p, meta) in moved {
             if !self.surfaces.contains_key(name) {
                 break;
@@ -1821,7 +1818,7 @@ impl Host {
                 // Paced now, with the move's own time, and passed out as
                 // it is: paced again, it would be held a second time.
                 let fx = self.pace_input(out.effects, meta);
-                self.pacer.pass(fx);
+                self.inlet.lock().pacer.pass(fx);
             } else {
                 self.owed.extend(out.effects);
             }
@@ -1876,7 +1873,7 @@ impl Host {
         if p.device == Device::Touch && !self.finger_drags(name, p.id) {
             return false;
         }
-        let paced = self.pacer.paced(name);
+        let paced = self.inlet.lock().pacer.paced(name);
         let Some(a) = self.away.get_mut(name) else {
             return false;
         };
@@ -1901,7 +1898,7 @@ impl Host {
         if self.queue_if_away(c) {
             return Vec::new();
         }
-        self.handle(c)
+        self.handle_answered(c)
     }
 
     /// The deltas the inlet held, applied; what they owe the program goes
@@ -2033,11 +2030,12 @@ impl Host {
     /// stays until the program answers it. The embedder passes every
     /// effect through it on the way to the program.
     pub fn pace(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
-        if !self.pacer.any() {
+        let mut inlet = self.inlet.lock();
+        if !inlet.pacer.any() {
             return effects;
         }
         let surfaces = &self.surfaces;
-        self.pacer.pace(
+        inlet.pacer.pace(
             effects,
             &|s, t| surfaces.get(s).is_some_and(|s| s.listens_id(t, "path")),
             self.input_meta,
@@ -2160,14 +2158,19 @@ impl Host {
     }
 
     pub fn handle(&mut self, cmd: &Message) -> Vec<Effect> {
+        self.inlet.lock().pacer.command(cmd);
+        self.handle_answered(cmd)
+    }
+
+    /// [`Host::handle`] for a command the pacer already heard: the inlet
+    /// that decoded it answered its surface (pace.rs), so that an answer
+    /// that comes while a paint has the host releases what it held at once.
+    pub(crate) fn handle_answered(&mut self, cmd: &Message) -> Vec<Effect> {
         let start = self.frame_log.is_some().then(std::time::Instant::now);
         let t0 = trace::now();
         self.menu.stale = true;
         enter(&mut self.working, cmd.get("s").unwrap_or_default());
         let effects = self.handle_command(cmd);
-        // An answer on a paced surface releases what it held, to go out
-        // with the next effects the embedder paces (pace.rs).
-        self.pacer.command(cmd);
         // The animated images the command had documents load start now.
         let now = std::time::Instant::now();
         for (name, s) in self.surfaces.iter_mut() {
@@ -4681,6 +4684,66 @@ mod away_tests {
         sizes(&mut h);
         h.home_all();
         assert_eq!(h.text_rows("x").concat().trim(), "b");
+    }
+
+    /// The program answers while a paint has the host: the inlet takes the
+    /// answer, and what it released goes out from there, once.
+    #[test]
+    fn an_answer_the_inlet_takes_releases_what_was_held_once() {
+        let mut h = host();
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x"), ("q", "2")],
+            b"<body style='margin:0'><div id=c data-on=drag data-steps='200 80' style='width:200px;height:80px'></div></body>",
+        );
+        send(
+            &mut h,
+            &[
+                ("a", "place"),
+                ("s", "x"),
+                ("c", "20"),
+                ("r", "4"),
+                ("P", "1"),
+                ("q", "2"),
+            ],
+            b"",
+        );
+        sizes(&mut h);
+        let drags = |fx: &[Effect]| {
+            let mut xs = Vec::new();
+            let mut sp = hotty::host::Splitter::with_max(MAX_COMMAND_BYTES);
+            for e in fx {
+                if let Effect::Reply(b) = e {
+                    sp.feed(b, &mut |o| {
+                        if let hotty::host::Output::Command(c) = o
+                            && c.get("e") == Some("drag")
+                        {
+                            let v: serde_json::Value = rmp_serde::from_slice(&c.payload).unwrap();
+                            xs.push(v["x"].as_i64().unwrap());
+                        }
+                    });
+                }
+            }
+            xs
+        };
+        for (kind, x) in [
+            (PointerKind::Move, 10.0),
+            (PointerKind::Down, 10.0),
+            (PointerKind::Move, 20.0),
+            (PointerKind::Move, 30.0),
+            (PointerKind::Move, 40.0),
+        ] {
+            let fx = h.pointer("x", kind, x, 40.0, Mods::default());
+            h.pace(fx);
+        }
+        assert!(
+            h.inlet
+                .lock()
+                .take(&body(&[("a", "ready"), ("s", "x")], b""))
+        );
+        let out = h.inlet.lock().replies();
+        assert_eq!(drags(&out), [40]);
+        assert!(drags(&h.pace(Vec::new())).is_empty());
     }
 
     /// The OSC body of a command, as the inlet is fed it.

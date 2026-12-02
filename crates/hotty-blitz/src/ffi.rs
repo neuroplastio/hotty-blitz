@@ -266,10 +266,15 @@ unsafe fn config(c: &HottyConfig) -> Config {
 /// [`run_effects`] for a host's effects, paced (`Host::pace`).
 fn run_paced(h: &mut HottyHost, effects: Vec<Effect>, fx: Option<&HottyEffects>) {
     let effects = h.host.pace(effects);
+    trace_send(&effects);
+    run_effects(effects, fx);
+}
+
+/// What the program hears, for its rate and bytes (V11-01).
+fn trace_send(effects: &[Effect]) {
     if trace::on() {
-        // What the program hears, for its rate and bytes (V11-01).
         let (mut n, mut bytes) = (0u64, 0u64);
-        for e in &effects {
+        for e in effects {
             if let Effect::Reply(b) = e {
                 n += 1;
                 bytes += b.len() as u64;
@@ -279,7 +284,6 @@ fn run_paced(h: &mut HottyHost, effects: Vec<Effect>, fx: Option<&HottyEffects>)
             trace::instant("blitz.send", &[("n", Arg::U(n)), ("bytes", Arg::U(bytes))]);
         }
     }
-    run_effects(effects, fx);
 }
 
 fn run_effects(effects: Vec<Effect>, fx: Option<&HottyEffects>) {
@@ -554,6 +558,23 @@ pub unsafe extern "C" fn hotty_inlet_osc(
         &[("n", Arg::U(len as u64)), ("taken", Arg::U(taken as u64))],
     );
     taken
+}
+
+/// What the program's answers to paced surfaces released (V11-01), sent
+/// through `fx`'s reply without the host: call it after
+/// `hotty_inlet_osc`, so that a paint under way holds no event back.
+///
+/// # Safety
+/// `i` must be valid or null; `fx` must be valid or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_inlet_replies(i: *const HottyInlet, fx: *const HottyEffects) {
+    let (Some(i), Some(fx)) = (unsafe { i.as_ref() }, unsafe { fx.as_ref() }) else {
+        return;
+    };
+    let effects = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| i.0.lock().replies()))
+        .unwrap_or_default();
+    trace_send(&effects);
+    run_effects(effects, Some(fx));
 }
 
 /// # Safety

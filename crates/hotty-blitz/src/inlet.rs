@@ -1,12 +1,16 @@
-//! What the program sends, decoded where it arrives: chunks joined, and a
-//! delta for a surface rendering away queued for it. The embedder's
-//! stream thread uses it while another thread holds the host (a paint),
-//! and waits for the host only for a command the host must handle.
+//! What the program sends, decoded where it arrives: chunks joined, a
+//! paced surface answered (pace.rs), and a delta for a surface rendering
+//! away queued for it. The embedder's stream thread uses it while another
+//! thread holds the host (a paint), and waits for the host only for a
+//! command the host must handle.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hotty::{Decoder, Fed, Message};
+
+use crate::Effect;
+use crate::pace::Pacer;
 
 pub(crate) struct Inlet {
     decoder: Decoder,
@@ -16,6 +20,9 @@ pub(crate) struct Inlet {
     /// Whole commands decoded without the host, for it to handle next, in
     /// order.
     pub held: VecDeque<Message>,
+    /// Paced surfaces' held events: every command decoded here answers its
+    /// surface, before the host sees it.
+    pub pacer: Pacer,
 }
 
 /// An inlet the host and the embedder's stream thread share.
@@ -28,6 +35,7 @@ impl Shared {
             decoder: Decoder::with_max(max),
             away: HashMap::new(),
             held: VecDeque::new(),
+            pacer: Pacer::default(),
         })))
     }
 
@@ -40,7 +48,8 @@ impl Shared {
 
 impl Inlet {
     /// Decodes one OSC body, `ESC ] 7279 ;` and its terminator left out:
-    /// the command, once it is whole.
+    /// the command, once it is whole, which answers its surface if it is
+    /// paced.
     pub fn feed(&mut self, body: &[u8]) -> Option<Message> {
         let mut framed = Vec::with_capacity(body.len() + 12);
         framed.extend_from_slice(b"\x1b]");
@@ -49,20 +58,27 @@ impl Inlet {
         framed.extend_from_slice(body);
         framed.extend_from_slice(b"\x1b\\");
         match self.decoder.feed(&framed) {
-            Fed::Complete(c) => Some(c),
+            Fed::Complete(c) => {
+                self.pacer.command(&c);
+                Some(c)
+            }
             _ => None,
         }
     }
 
     /// Takes one OSC body without the host: true if the host need not see
-    /// it now (a chunk, a malformed command, or a delta: queued for a
-    /// surface rendering away, else held for the host's next call or
-    /// render); false if a command is held that the host must handle
-    /// before anything else.
+    /// it now (a chunk, a malformed command, an `a=ready` that asks for no
+    /// reply, which only answers, or a delta: queued for a surface
+    /// rendering away, else held for the host's next call or render);
+    /// false if a command is held that the host must handle before
+    /// anything else.
     pub fn take(&mut self, body: &[u8]) -> bool {
         let Some(c) = self.feed(body) else {
             return true;
         };
+        if c.action() == "ready" && c.get("s").is_some() && c.get("n").is_none() {
+            return true;
+        }
         // Nothing passes a command already held.
         if self.held.is_empty() && self.queue(&c) {
             return true;
@@ -101,6 +117,13 @@ impl Inlet {
         true
     }
 
+    /// What answers released for the program, up to the first effect
+    /// that is not for it: the stream thread sends them at once, while a
+    /// paint has the host.
+    pub fn replies(&mut self) -> Vec<Effect> {
+        self.pacer.take_replies()
+    }
+
     /// Surface `name` went away: deltas for it queue from now.
     pub fn went(&mut self, name: &str) {
         self.away.entry(name.to_string()).or_default();
@@ -136,6 +159,7 @@ mod tests {
             decoder: Decoder::with_max(1 << 20),
             away: HashMap::new(),
             held: VecDeque::new(),
+            pacer: Pacer::default(),
         }
     }
 
