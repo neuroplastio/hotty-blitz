@@ -340,8 +340,21 @@ impl Window {
         match self.sent.back() {
             None => true,
             Some(&(last, _)) => {
-                self.sent.len() < self.w.max(1) as usize && now.duration_since(last) >= frame
+                self.sent.len() < self.w.max(1) as usize
+                    && now.duration_since(last) >= self.gate(frame)
             }
+        }
+    }
+
+    /// How far apart rounds go while one is out: a frame, or the round
+    /// trip when it is shorter, so a near program that answers in less
+    /// than a frame isn't held for one. Never under a quarter frame: what
+    /// comes at once is one round.
+    fn gate(&self, frame: Duration) -> Duration {
+        if self.latencies.is_empty() {
+            frame
+        } else {
+            frame.min(self.base()).max(frame / 4)
         }
     }
 
@@ -350,7 +363,7 @@ impl Window {
         if self
             .sent
             .back()
-            .is_none_or(|&(last, _)| now.duration_since(last) >= frame)
+            .is_none_or(|&(last, _)| now.duration_since(last) >= self.gate(frame))
         {
             let full = self.sent.len() + 1 >= self.w.max(1) as usize;
             self.sent.push_back((now, full));
@@ -665,6 +678,22 @@ mod tests {
             |k| ms(k.wrapping_mul(2_654_435_761) % 21),
         );
         assert!(w >= 8, "{w}");
+    }
+
+    #[test]
+    fn a_near_program_is_not_held_a_frame() {
+        // Answers in 4 ms: with one round out, the next goes once the
+        // round trip has passed, not a frame.
+        let t0 = Instant::now();
+        let mut w = Window::default();
+        for k in 0..40u64 {
+            let at = t0 + ms(4 * k);
+            w.send(at, FRAME);
+            w.answer(at + ms(4), FRAME);
+        }
+        let at = t0 + ms(200);
+        w.send(at, FRAME);
+        assert!(w.room(at + ms(5), FRAME));
     }
 
     #[test]
