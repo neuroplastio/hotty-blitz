@@ -670,9 +670,10 @@ fn merge(held: &mut Event, next: Event) {
 /// oldest round was already out when the answer before it came gives the
 /// gap between the two as a sample, and the pace is the median of the last
 /// 8, once there are 3. The window is the base over the larger of the pace
-/// and a frame: two at least while the program keeps up, a round waiting
-/// while it renders the last; it grows by one on an answer to a round that
-/// went while the window was full, and shrinks at once. With a round out,
+/// and a frame. On a link longer than a frame it is two at least while the
+/// program keeps up, a round waiting while it renders the last; where the
+/// base is under a frame it is one. It grows by one on an answer to a round
+/// that went while the window was full, and shrinks at once. With a round out,
 /// the next goes at most once a gate.
 #[derive(Default)]
 pub struct Window {
@@ -829,14 +830,16 @@ impl Window {
     fn target(&self, now: Instant, frame: Duration) -> u32 {
         let base = self.base();
         let over = |d: Duration| (base.as_secs_f64() / d.max(frame).as_secs_f64()).round() as u32;
+        // On a link longer than a frame, a program that keeps up has a round
+        // waiting while it renders the last, as it would unpaced. Where the
+        // base is under a frame, one round out is answered within it.
+        let far = base > frame;
         match self.gap {
-            // A program that keeps up has a round waiting while it renders
-            // the last, as it would unpaced: it never waits for the host.
             Some((gap, at)) if now.duration_since(at) < GAP_STALE => {
-                let least = if gap <= frame { 2 } else { 1 };
+                let least = if far && gap <= frame { 2 } else { 1 };
                 over(gap).clamp(least, WINDOW_MAX)
             }
-            _ => over(frame).clamp(2, WINDOW_MAX),
+            _ => over(frame).clamp(if far { 2 } else { 1 }, WINDOW_MAX),
         }
     }
 
@@ -946,10 +949,29 @@ mod tests {
         assert!(w >= 8, "{w}");
     }
 
+    /// The window after rounds sent one at a time, each answered `latency`
+    /// later before the next goes: a base and no pace.
+    fn window_at(latency: Duration) -> u32 {
+        let t0 = Instant::now();
+        let mut w = Window::default();
+        for k in 0..40u64 {
+            let at = t0 + ms(100 * k);
+            w.send(at, FRAME, k + 1);
+            w.answer(at + latency, FRAME, k + 1);
+        }
+        w.w
+    }
+
     #[test]
-    fn a_near_program_is_not_held_a_frame() {
-        // Answers in 4 ms: with one round out, the next goes once the
-        // round trip has passed, not a frame.
+    fn the_window_is_one_where_the_base_is_under_a_frame_and_two_past_it() {
+        assert_eq!(window_at(ms(4)), 1);
+        assert_eq!(window_at(ms(14)), 1);
+        // The base over a frame rounds to one past a frame: two all the same.
+        assert_eq!(window_at(ms(22)), 2);
+    }
+
+    #[test]
+    fn a_near_program_gets_its_next_round_at_its_answer() {
         let t0 = Instant::now();
         let mut w = Window::default();
         for k in 0..40u64 {
@@ -959,7 +981,9 @@ mod tests {
         }
         let at = t0 + ms(200);
         w.send(at, FRAME, 41);
-        assert!(w.room(at + ms(5), FRAME));
+        assert!(!w.room(at + ms(1), FRAME));
+        w.answer(at + ms(4), FRAME, 41);
+        assert!(w.room(at + ms(4), FRAME));
     }
 
     #[test]
@@ -1022,8 +1046,10 @@ mod tests {
     }
 
     #[test]
-    fn a_near_program_that_keeps_up_has_a_round_waiting() {
-        assert_eq!(settle(ms(1), ms(3), ms(3000)).0, 2);
+    fn a_program_answering_within_a_frame_has_one_round_out() {
+        // A base of about 5 ms, and of about 14 ms: both under a frame.
+        assert_eq!(settle(ms(1), ms(3), ms(3000)).0, 1);
+        assert_eq!(settle(ms(5), ms(4), ms(3000)).0, 1);
     }
 
     #[test]
