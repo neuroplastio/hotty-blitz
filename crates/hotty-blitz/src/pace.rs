@@ -390,12 +390,10 @@ impl Pacer {
             match read(bytes) {
                 Read::Event(m) => self.event(m, e, repeat, now, &mut out),
                 Read::Replies(msgs) => {
-                    if msgs.iter().any(|m| m.action() == "ev") {
-                        self.flush(now, &mut out, |_| true, true);
-                    } else if msgs.iter().any(answers_query) {
-                        // The stream's count starts again after what it held.
-                        self.flush(now, &mut out, |k| k == STREAM, true);
-                    }
+                    // Order: what is held goes before a reply too, every
+                    // surface's and the stream's; a reply to a query then
+                    // starts the stream's count again.
+                    self.flush(now, &mut out, |_| true, true);
                     self.sent(&msgs, now);
                     out.push(e);
                 }
@@ -462,13 +460,10 @@ impl Pacer {
                 self.hold(key, event, now);
                 return;
             }
-        } else if !held_kind {
+        } else if !held_kind || out_of {
             // Order: what is held goes first, every surface's and the
-            // stream's.
+            // stream's, before anything not held, an out included.
             self.flush(now, out, |_| true, true);
-        } else if out_of {
-            // An out is never held, and what its surface holds goes first.
-            self.flush(now, out, |k| k == key, true);
         }
         out.push(e);
         self.count(&key, typed.as_ref(), now);
@@ -1286,5 +1281,109 @@ mod tests {
         p.pace_with(vec![command("undo", "super+z")], true);
         p.set_screen(true);
         assert_eq!(events(&p.pace(Vec::new())).len(), 2);
+    }
+
+    /// A drag of element `t` on surface `s`, at `x`.
+    fn drag_on(s: &str, t: &str, x: i64) -> Effect {
+        let e = Event {
+            drag: Some(hotty::Drag {
+                c: x,
+                x: Some(x),
+                ..hotty::Drag::default()
+            }),
+            ..Event::default()
+        };
+        ev(&[("s", s), ("e", "drag"), ("t", t)], &e)
+    }
+
+    /// A reply of the host's, `a=ok` to `re`.
+    fn reply(re: &str) -> Effect {
+        let c = hotty::Control::from([("a", "ok"), ("re", re)]);
+        Effect::Reply(hotty::encode(&c, b"").into_bytes())
+    }
+
+    /// Surfaces `x` and `y` paced, each holding a drag behind its round
+    /// out, and the stream a held key's repeat behind its own.
+    fn holding() -> Pacer {
+        let mut p = paced();
+        p.created("y");
+        p.set_paced("y", true);
+        p.set_edit(vec!["undo".into()], true);
+        for s in ["x", "y"] {
+            p.pace(vec![drag_on(s, "a", 1)]);
+            assert!(p.pace(vec![drag_on(s, "a", 2)]).is_empty());
+        }
+        p.pace_with(vec![command("undo", "ctrl+z")], true);
+        assert!(
+            p.pace_with(vec![command("undo", "ctrl+z")], true)
+                .is_empty()
+        );
+        p
+    }
+
+    #[test]
+    fn a_reply_sends_everything_held_first() {
+        let mut p = holding();
+        let out = p.pace(vec![reply("place")]);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[3], reply("place"));
+        let got: Vec<(Option<String>, String)> = events(&out[..3])
+            .into_iter()
+            .map(|e| (e.surface, e.kind))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("x".into()), "drag".into()),
+                (Some("y".into()), "drag".into()),
+                (None, "command".into())
+            ]
+        );
+        assert!(p.flush_all().is_empty());
+    }
+
+    #[test]
+    fn a_query_reply_sends_what_is_held_then_starts_the_streams_count() {
+        let mut p = holding();
+        let out = p.pace(vec![reply("q")]);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[3], reply("q"));
+        // The count starts again with nothing out: a repeat goes at once,
+        // as the first of the new count, and an ack of 1 answers it.
+        assert_eq!(
+            events(&p.pace_with(vec![command("undo", "ctrl+z")], true)).len(),
+            1
+        );
+        assert!(
+            p.pace_with(vec![command("undo", "ctrl+z")], true)
+                .is_empty()
+        );
+        p.answer(&ready(None, "1"));
+        assert_eq!(events(&p.pace(Vec::new())).len(), 1);
+    }
+
+    #[test]
+    fn an_out_sends_everything_held_first() {
+        let mut p = holding();
+        let out_of = Event {
+            hover: Some(hotty::Hover {
+                c: None,
+                r: None,
+                out: true,
+            }),
+            ..Event::default()
+        };
+        let out = events(&p.pace(vec![ev(&[("s", "x"), ("e", "hover")], &out_of)]));
+        let got: Vec<(Option<String>, String)> =
+            out.into_iter().map(|e| (e.surface, e.kind)).collect();
+        assert_eq!(
+            got,
+            [
+                (Some("x".into()), "drag".into()),
+                (Some("y".into()), "drag".into()),
+                (None, "command".into()),
+                (Some("x".into()), "hover".into())
+            ]
+        );
     }
 }
