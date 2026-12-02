@@ -3,8 +3,8 @@
 //! of events goes out, the next drag, wheel, gesture, hover, caret, view,
 //! fit and input are held, and merged, until the program sends the surface
 //! anything (`a=ready` when nothing changed). One answer releases all of
-//! them. Every other event sends what is held first, then itself, so a
-//! merged event never jumps one.
+//! them. Every other event, of any surface or none, sends what is held
+//! first, then itself, so a merged event never jumps one.
 //!
 //! Drags merge per element and finger: coalesced, the last step; precise
 //! (`path` beside `drag` in the element's `data-on`), every step since the
@@ -201,11 +201,26 @@ impl Pacer {
                 continue;
             };
             let surface = m.get("s").unwrap_or_default().to_string();
-            if m.action() != "ev" || !self.surfaces.contains_key(&surface) {
+            if m.action() != "ev" {
                 out.push(e);
                 continue;
             }
             let kind = m.get("e").unwrap_or_default().to_string();
+            if !self.surfaces.contains_key(&surface) {
+                // An event of no paced surface (a command from a key, one
+                // on another surface) goes after what every paced surface
+                // holds, so that order is kept across them too.
+                if !HELD.contains(&kind.as_str()) {
+                    for (name, p) in &mut self.surfaces {
+                        if !p.held.is_empty() {
+                            flush(name, p, &mut out);
+                            p.win.send(now, self.frame);
+                        }
+                    }
+                }
+                out.push(e);
+                continue;
+            }
             let target = m.get("t").unwrap_or_default().to_string();
             let body: Value = if m.payload.is_empty() {
                 Value::Null
@@ -704,6 +719,53 @@ mod tests {
         let at = t0 + ms(200);
         w.send(at, FRAME);
         assert!(w.room(at + ms(5), FRAME));
+    }
+
+    /// A command from a key names no surface: what a paced surface holds
+    /// goes before it.
+    #[test]
+    fn an_event_of_no_paced_surface_goes_after_what_is_held() {
+        let ev = |pairs: &[(&str, &str)], body: Value| {
+            let control: Control = pairs.iter().copied().collect();
+            Effect::Reply(encode(&control, &body))
+        };
+        let kinds = |fx: &[Effect]| -> Vec<String> {
+            let mut d = Decoder::default();
+            fx.iter()
+                .filter_map(|e| match e {
+                    Effect::Reply(b) => match d.feed(b) {
+                        Fed::Complete(m) => Some(m.get("e").unwrap_or_default().to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut p = Pacer::default();
+        p.command(&Message::new(
+            [("a", "place"), ("s", "x"), ("P", "1")]
+                .into_iter()
+                .collect(),
+            Vec::new(),
+        ));
+        let never = |_: &str, _: &str| false;
+        let drag = |x: i64| {
+            ev(
+                &[("a", "ev"), ("s", "x"), ("e", "drag"), ("t", "c")],
+                json!({"c": 0, "r": 0, "x": x, "y": 0}),
+            )
+        };
+        assert_eq!(kinds(&p.pace(vec![drag(1)], &never, None)), ["drag"]);
+        assert!(p.pace(vec![drag(2)], &never, None).is_empty());
+        let out = p.pace(
+            vec![ev(
+                &[("a", "ev"), ("e", "command")],
+                json!({"name": "undo"}),
+            )],
+            &never,
+            None,
+        );
+        assert_eq!(kinds(&out), ["drag", "command"]);
     }
 
     #[test]
