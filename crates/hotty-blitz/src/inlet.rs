@@ -212,6 +212,64 @@ mod tests {
         assert_eq!(i.back("x")[0].payload, big);
     }
 
+    /// An inlet whose pacer paces `x` a round at a time, with a drag out
+    /// and the next held.
+    fn holding() -> Inlet {
+        let mut i = inlet();
+        i.pacer.set_window_one(true);
+        i.pacer.created("x");
+        i.pacer.set_paced("x", true);
+        let drag = |x: i64| {
+            let e = hotty::Event {
+                kind: "drag".into(),
+                surface: Some("x".into()),
+                target: "a".into(),
+                drag: Some(hotty::Drag {
+                    c: x,
+                    x: Some(x),
+                    ..hotty::Drag::default()
+                }),
+                ..hotty::Event::default()
+            };
+            Effect::Reply(hotty::host::encode_event(&e).into_bytes())
+        };
+        assert_eq!(i.pacer.pace(vec![drag(1)]).len(), 1);
+        assert!(i.pacer.pace(vec![drag(2)]).is_empty());
+        i
+    }
+
+    #[test]
+    fn a_commands_ack_answers_at_its_last_chunk_before_the_host_handles_it() {
+        let mut i = holding();
+        let mut x = 7u32;
+        let big: Vec<u8> = (0..9000)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let bs = bodies(&[("a", "delta"), ("s", "x"), ("ack", "1")], &big);
+        assert!(bs.len() > 1, "{} chunks", bs.len());
+        let (last, chunks) = bs.split_last().expect("chunks");
+        for b in chunks {
+            assert!(i.take(b));
+            assert!(i.replies().is_empty());
+        }
+        assert!(i.take(last));
+        // The held drag goes now, while the delta still waits for the host.
+        assert_eq!(i.replies().len(), 1);
+        assert_eq!(i.held.len(), 1);
+    }
+
+    #[test]
+    fn an_ack_that_is_no_count_answers_nothing() {
+        let mut i = holding();
+        assert!(i.take(&bodies(&[("a", "delta"), ("s", "x"), ("ack", "07")], b"")[0]));
+        assert!(i.replies().is_empty());
+        assert!(i.take(&bodies(&[("a", "delta"), ("s", "x"), ("ack", "1")], b"")[0]));
+        assert_eq!(i.replies().len(), 1);
+    }
+
     #[test]
     fn a_command_for_the_host_waits_and_nothing_passes_it() {
         let mut i = inlet();
