@@ -1,0 +1,66 @@
+From cf2d149846e19d08f63223686433284965e9d9d2 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 2 Dec 2026 15:28:52 +0100
+Subject: [PATCH] blitz-dom: a text selection drag still clicks, on the element
+ that holds its press and its release
+
+A browser fires click after a pointer that pressed, selected text and
+released, on the nearest element that holds both where it was pressed and
+where it was released. The click was dropped after any selection drag.
+---
+ packages/blitz-dom/src/events/pointer.rs | 32 +++++++++++++++++++++---
+ 1 file changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/packages/blitz-dom/src/events/pointer.rs b/packages/blitz-dom/src/events/pointer.rs
+index 32044e782..3ea24146c 100644
+--- a/packages/blitz-dom/src/events/pointer.rs
++++ b/packages/blitz-dom/src/events/pointer.rs
+@@ -561,6 +561,24 @@ pub(crate) fn handle_pointerdown(
+     }
+ }
+ 
++/// The nearest node that is `a` or holds it and is `b` or holds it.
++fn common_ancestor(doc: &BaseDocument, a: Option<NodeId>, b: NodeId) -> Option<NodeId> {
++    let mut held = Vec::new();
++    let mut node = a;
++    while let Some(id) = node {
++        held.push(id);
++        node = doc.get_node(id).and_then(|n| n.parent);
++    }
++    let mut node = Some(b);
++    while let Some(id) = node {
++        if held.contains(&id) {
++            return Some(id);
++        }
++        node = doc.get_node(id).and_then(|n| n.parent);
++    }
++    None
++}
++
+ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
+     doc: &mut BaseDocument,
+     target: NodeId,
+@@ -583,9 +601,17 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
+     // locally for use within this function
+     let drag_mode = doc.drag_mode.take();
+ 
+-    // Don't dispatch click if we were doing a text selection drag or panning
+-    // the document with a touch
+-    let do_click = drag_mode == DragMode::None;
++    // Don't dispatch click if we were panning the document with a touch. A
++    // text selection drag still clicks, as in a browser: on the nearest
++    // element that holds both where the press was and where the release is.
++    let (do_click, target) = match &drag_mode {
++        DragMode::None => (true, target),
++        DragMode::Selecting => match common_ancestor(doc, doc.mousedown_node_id, target) {
++            Some(common) => (true, common),
++            None => (false, target),
++        },
++        _ => (false, target),
++    };
+ 
+     // Repaint so a dragged scrollbar thumb drops its active styling, and
+     // restart its fade-out delay now that the drag no longer holds it shown
+-- 
+2.56.1
+
