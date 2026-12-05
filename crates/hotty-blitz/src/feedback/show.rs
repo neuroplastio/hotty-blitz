@@ -221,7 +221,15 @@ impl Feedback {
                 .collect();
             if !set.is_empty() || !add.is_empty() {
                 changed = true;
-                damage.touch(doc, node, scale);
+                // A move of the translation alone may be a pan whose pixels
+                // the next frame moves rather than paints (`Surface::pan_plan`).
+                let pan =
+                    add.is_empty() && set.iter().all(|(k, _)| TRANSLATE.contains(&k.as_str()));
+                if pan {
+                    damage.touch_pan(doc, node, scale);
+                } else {
+                    damage.touch(doc, node, scale);
+                }
                 let mut doc = doc.mutate();
                 for (name, value) in set {
                     doc.set_host_property(node, name, Some(value));

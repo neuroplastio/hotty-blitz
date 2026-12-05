@@ -35,6 +35,7 @@ use stylo_dom::ElementState;
 mod date;
 mod feedback;
 mod field;
+mod pan;
 
 pub use feedback::Look;
 
@@ -314,6 +315,9 @@ pub(crate) struct Surface {
     paint_modes: Vec<bool>,
     /// What to repaint at the next render (paint.rs).
     damage: paint::Tracker,
+    /// The styles a pan changes, as the last frame painted them
+    /// (`pan.rs`): the next render may move its pixels.
+    pan_start: Option<pan::PanStart>,
     /// The root's scroll that `frame` shows, in whole device pixels: a
     /// render that finds it scrolled since moves those pixels rather than
     /// painting them again (`blit`). None: nothing painted to move.
@@ -327,6 +331,9 @@ pub(crate) struct Surface {
     blits: u32,
     #[cfg(test)]
     painted: u64,
+    /// Renders that moved a pan's pixels (`pan.rs`).
+    #[cfg(test)]
+    shifts: u32,
     /// Renders whose rectangles were drawn from one shared recording, and
     /// of those, the ones drawn in one render of it, piped or not.
     #[cfg(test)]
@@ -1112,12 +1119,15 @@ impl Surface {
             #[cfg(test)]
             paint_modes: Vec::new(),
             damage: paint::Tracker::full(),
+            pan_start: None,
             shown_scroll: None,
             tracked_scroll: (0.0, 0.0),
             #[cfg(test)]
             blits: 0,
             #[cfg(test)]
             painted: 0,
+            #[cfg(test)]
+            shifts: 0,
             #[cfg(test)]
             shared_paints: 0,
             #[cfg(test)]
@@ -1867,6 +1877,11 @@ impl Surface {
         // old extents go there too, or a node would seem to have moved by
         // the part of a pixel the scroll was snapped by.
         self.track_root_scroll();
+        // A pan moves the pixels of the last frame, which it needs here.
+        let pan = (!self.damage.full && self.shown_scroll == Some(dev))
+            .then(|| self.pan_plan((w, h), scale))
+            .flatten();
+        self.pan_start = None;
         // Piped, the frame's pixels come later, so the loop cache, which
         // watches each frame's pixels with its document, waits: a frame
         // pipes only while it backs off. A move of the pixels (`blit`)
@@ -1879,6 +1894,7 @@ impl Surface {
                     .stop_if_doomed(&self.doc, &self.animated, t, scale, (w, h));
         let piped = can_pipe
             && !redeliver
+            && pan.is_none()
             && self.frame.width == w
             && self.frame.height == h
             && self.shown_scroll == Some(dev);
@@ -1898,6 +1914,7 @@ impl Surface {
             redeliver,
             renderers,
             piped,
+            pan,
             (t0, t1, s1),
         );
         self.doc.set_viewport_scroll(exact);
@@ -2132,6 +2149,7 @@ impl Surface {
         redeliver: bool,
         renderers: &mut Renderers,
         piped: bool,
+        pan: Option<pan::PanPlan>,
         (t0, t1, s1): (std::time::Instant, std::time::Instant, u64),
     ) -> Option<Damage> {
         // Why the frame is painted whole, for the trace: 1 damage said so,
@@ -2147,6 +2165,17 @@ impl Surface {
         let mut full = whole != 0;
         let mut moved = false;
         let mut uncovered = Vec::new();
+        // A pan moved the pixels inside a box's clip: what the frame
+        // changed there.
+        let mut shifted = None;
+        if let Some(plan) = pan.filter(|_| !full) {
+            uncovered = self.shift(&plan);
+            shifted = Some(plan.changed());
+            #[cfg(test)]
+            {
+                self.shifts += 1;
+            }
+        }
         if !full && self.shown_scroll != Some(dev) {
             let shown = self.shown_scroll;
             let margin = (8.0 * scale).ceil();
@@ -2179,13 +2208,20 @@ impl Surface {
             return redeliver.then_some(Damage::Full);
         } else {
             let margin = (8.0 * scale).ceil();
-            let mut rects = self.damage.take(&self.doc, scale, w, h, margin);
+            let mut rects = if shifted.is_some() {
+                // The panned element's extents are the clip, which the
+                // move covers: only what it left is painted.
+                self.damage.clear();
+                Vec::new()
+            } else {
+                self.damage.take(&self.doc, scale, w, h, margin)
+            };
             // What a move uncovered goes unmerged: the strip it uncovered
             // and a scrollbar's strip meet at a corner, and as one
             // rectangle they would be the whole frame.
             rects.extend(uncovered);
             self.asked_rects = Some(rects.clone());
-            self.changed_rects = (!moved).then(|| {
+            self.changed_rects = (!moved && shifted.is_none()).then(|| {
                 (
                     self.damage.taken_changed().to_vec(),
                     self.damage.taken_nodes().to_vec(),
@@ -2292,6 +2328,7 @@ impl Surface {
                     ("w", trace::Arg::U(w as u64)),
                     ("h", trace::Arg::U(h as u64)),
                     ("moved", trace::Arg::U(moved as u64)),
+                    ("shifted", trace::Arg::U(shifted.is_some() as u64)),
                 ],
             );
         }
@@ -2305,6 +2342,9 @@ impl Surface {
         // Moved pixels are all new to the host.
         Some(if full || redeliver || moved {
             Damage::Full
+        } else if let Some(changed) = shifted {
+            // What it painted again is inside the clip too.
+            Damage::Rects(vec![changed])
         } else {
             Damage::Rects(rects)
         })
@@ -5750,8 +5790,26 @@ impl Surface {
     /// from `a` to `b`: both chains, up to (not including) their common
     /// ancestor, which is where `:hover` and `:focus-within` stop changing.
     fn touch_chains(&mut self, a: Option<NodeId>, b: Option<NodeId>) {
+        for n in self.chains(a, b) {
+            let scale = self.viewport.2 as f64;
+            self.damage.touch(&self.doc, n, scale);
+        }
+    }
+
+    /// As `touch_chains`, for the hover's: a pan may still move pixels if
+    /// none of them changes its style (`pan.rs`).
+    fn touch_hover_chains(&mut self, a: Option<NodeId>, b: Option<NodeId>) {
+        for n in self.chains(a, b) {
+            let scale = self.viewport.2 as f64;
+            self.damage.touch_hover(&self.doc, n, scale);
+        }
+    }
+
+    /// The nodes of both chains, `a`'s and `b`'s, up to (not including)
+    /// their common ancestor.
+    fn chains(&self, a: Option<NodeId>, b: Option<NodeId>) -> Vec<NodeId> {
         if a == b {
-            return;
+            return Vec::new();
         }
         let chain = |doc: &BaseDocument, mut id: Option<NodeId>| {
             let mut out = Vec::new();
@@ -5762,14 +5820,11 @@ impl Surface {
             out
         };
         let (ca, cb) = (chain(&self.doc, a), chain(&self.doc, b));
-        let scale = self.viewport.2 as f64;
-        for n in ca
-            .iter()
+        ca.iter()
             .filter(|n| !cb.contains(n))
             .chain(cb.iter().filter(|n| !ca.contains(n)))
-        {
-            self.damage.touch(&self.doc, *n, scale);
-        }
+            .copied()
+            .collect()
     }
 
     fn drive(&mut self, ui: UiEvent) -> Vec<Event> {
@@ -5884,7 +5939,10 @@ impl Surface {
                 self.doc.get_hover_node_id(),
                 self.doc.get_focussed_node_id(),
             );
-            self.touch_chains(before.0, after.0);
+            if before.0 != after.0 {
+                self.note_hover();
+                self.touch_hover_chains(before.0, after.0);
+            }
             self.touch_chains(before.1, after.1);
             let scale = self.viewport.2 as f64;
             if is_key && let Some(f) = focused {

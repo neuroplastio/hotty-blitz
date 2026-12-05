@@ -627,6 +627,7 @@ impl Surface {
     pub(super) fn show_feedback(&mut self) {
         let scale = f64::from(self.viewport.2);
         let mut changed = self.feedback.show(&mut self.doc, &mut self.damage, scale);
+        self.note_pan();
         for r in self.feedback.inked.drain(..) {
             changed = true;
             let r = r.scale_from_origin(scale);

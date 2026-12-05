@@ -705,7 +705,7 @@ pub fn extent(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) 
 /// How far past its border box an element paints, in device pixels, as
 /// blitz-paint measures it to cull: its outer box-shadows (spread, offset
 /// and three standard deviations of blur) and its outline.
-fn ink_outset(style: &style::properties::ComputedValues, scale: f64) -> kurbo::Insets {
+pub(crate) fn ink_outset(style: &style::properties::ComputedValues, scale: f64) -> kurbo::Insets {
     let mut out = kurbo::Insets::ZERO;
     for shadow in style.get_effects().box_shadow.0.iter().filter(|s| !s.inset) {
         let (dx, dy) = (
@@ -860,6 +860,24 @@ pub struct Tracker {
     taken_changed: Vec<Rect>,
     /// The nodes the last `take` found changed by those causes.
     taken_nodes: Vec<blitz_dom::NodeId>,
+    /// Whether everything recorded since the last `take` is `touch_pan`s
+    /// of one node.
+    pan: Pan,
+    /// How many times `take` or `clear` emptied it.
+    epoch: u64,
+    /// The nodes `touch_hover` recorded since the last `take`.
+    hovered: Vec<blitz_dom::NodeId>,
+}
+
+/// What the touches since the last `take` were, as `Tracker::pan` asks.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Pan {
+    #[default]
+    Nothing,
+    /// Only `touch_pan`s of this node.
+    One(blitz_dom::NodeId),
+    /// Anything else.
+    Mixed,
 }
 
 impl Tracker {
@@ -872,10 +890,58 @@ impl Tracker {
     }
 
     pub fn touch(&mut self, doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) {
+        self.pan = Pan::Mixed;
+        self.touch_changed(doc, id, scale);
+    }
+
+    /// As `touch`, for a node whose host translation alone changed (SPEC
+    /// §9.11): while nothing else is recorded, `pan` names it.
+    pub fn touch_pan(&mut self, doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) {
+        self.pan = match self.pan {
+            Pan::Nothing => Pan::One(id),
+            Pan::One(n) if n == id => Pan::One(n),
+            _ => Pan::Mixed,
+        };
+        self.touch_changed(doc, id, scale);
+    }
+
+    /// As `touch`, for a node the pointer moved onto or off: it leaves
+    /// `pan` as it was, and is among `hovered`.
+    pub fn touch_hover(
+        &mut self,
+        doc: &blitz_dom::BaseDocument,
+        id: blitz_dom::NodeId,
+        scale: f64,
+    ) {
+        self.hovered.push(id);
+        self.touch_changed(doc, id, scale);
+    }
+
+    /// The nodes `touch_hover` recorded since the last `take`.
+    pub fn hovered(&self) -> &[blitz_dom::NodeId] {
+        &self.hovered
+    }
+
+    fn touch_changed(&mut self, doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) {
         if !self.full {
             self.changed.insert(id);
         }
-        self.touch_animated(doc, id, scale);
+        self.record(doc, id, scale);
+    }
+
+    /// Counts the times it was emptied: what was recorded since is told
+    /// apart from what came before.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The node `touch_pan` named, when nothing else was recorded since
+    /// the last `take`.
+    pub fn pan(&self) -> Option<blitz_dom::NodeId> {
+        match self.pan {
+            Pan::One(n) if !self.full && self.rects.is_empty() => Some(n),
+            _ => None,
+        }
     }
 
     /// As `touch`, for a node only an animation moved: its damage is not
@@ -886,6 +952,11 @@ impl Tracker {
         id: blitz_dom::NodeId,
         scale: f64,
     ) {
+        self.pan = Pan::Mixed;
+        self.record(doc, id, scale);
+    }
+
+    fn record(&mut self, doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) {
         if self.full {
             return;
         }
@@ -915,6 +986,7 @@ impl Tracker {
 
     /// Damages rectangle `r` of the surface, in device pixels.
     pub fn add(&mut self, r: DevRect) {
+        self.pan = Pan::Mixed;
         if !self.full {
             self.rects.push(r);
         }
@@ -1021,6 +1093,9 @@ impl Tracker {
         self.lines.clear();
         self.taken_nodes = self.changed.drain().collect();
         self.full = false;
+        self.pan = Pan::Nothing;
+        self.hovered.clear();
+        self.epoch += 1;
         let waste = crate::surface::SHARED_RECT_PX;
         self.taken_changed = merge(changed, 16, 64, waste);
         merge(out, 16, 64, waste)
@@ -1047,6 +1122,9 @@ impl Tracker {
         self.taken_changed.clear();
         self.taken_nodes.clear();
         self.full = false;
+        self.pan = Pan::Nothing;
+        self.hovered.clear();
+        self.epoch += 1;
     }
 }
 

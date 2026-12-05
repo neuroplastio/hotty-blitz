@@ -4429,10 +4429,14 @@ mod away_tests {
         assert_eq!(sizes(&mut h), vec![]);
         assert!(h.away.contains_key("x"));
         // The frame's events still carry the wheel.
-        let wheel = h.take_events().iter().any(|e| {
-            matches!(e, Effect::Reply(b) if b.windows(7).any(|w| w == b"e=wheel"))
-        });
-        assert!(wheel, "the owed wheel went missing while the surface was away");
+        let wheel = h
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, Effect::Reply(b) if b.windows(7).any(|w| w == b"e=wheel")));
+        assert!(
+            wheel,
+            "the owed wheel went missing while the surface was away"
+        );
     }
 
     #[test]
