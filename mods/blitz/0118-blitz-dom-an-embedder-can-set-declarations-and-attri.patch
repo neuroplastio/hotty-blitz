@@ -1,0 +1,434 @@
+From a3adfadbc8063d1623e6c6739f463d8eedfd1790 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Fri, 4 Dec 2026 19:56:51 +0100
+Subject: [PATCH] blitz-dom: an embedder can set declarations and attributes on
+ an element that its document does not hold
+
+An embedder sometimes shows state of its own on an element, such as where
+it holds one that is being dragged, or that it is waiting for an answer.
+Writing that into the style attribute or the attributes would put it in the
+document, where the page's own code and mutation records see it and its
+next change to the attribute drops it.
+
+DocumentMutator::set_host_property sets a declaration that cascades as an
+!important one of the style attribute, and set_host_attribute an attribute
+that selectors match where the element has none of that name.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ packages/blitz-dom/src/document.rs          |   6 +-
+ packages/blitz-dom/src/mutator.rs           |  38 +++++
+ packages/blitz-dom/src/node/element.rs      | 147 +++++++++++++++++---
+ packages/blitz-dom/src/node/host_overlay.rs |  67 +++++++++
+ packages/blitz-dom/src/node/mod.rs          |   1 +
+ packages/blitz-dom/src/stylo/dom.rs         |  11 +-
+ 6 files changed, 239 insertions(+), 31 deletions(-)
+ create mode 100644 packages/blitz-dom/src/node/host_overlay.rs
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index c43bc9f25..b0ec20569 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -2030,9 +2030,9 @@ impl BaseDocument {
+ 
+         let (attrs, changed_attrs) = if needs_attrs {
+             let node = &self.nodes[node_id];
+-            let attrs: Option<Vec<_>> = node.attrs().map(|attrs| {
+-                attrs
+-                    .iter()
++            let attrs: Option<Vec<_>> = node.element_data().map(|element| {
++                element
++                    .matched_attrs()
+                     .map(|attr| {
+                         let ident = AttrIdentifier {
+                             local_name: GenericAtomIdent(attr.name.local.clone()),
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 980a436e3..3dab726b9 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -662,6 +662,44 @@ impl DocumentMutator<'_> {
+         }
+     }
+ 
++    /// Sets, or with no `value` removes, a declaration the embedder shows on an element: it
++    /// wins over the document's, as an `!important` style attribute would, and the element's
++    /// `style` attribute does not hold it. Returns whether it changed anything.
++    pub fn set_host_property(&mut self, node_id: NodeId, name: &str, value: Option<&str>) -> bool {
++        let url_extra_data = self.doc.url.url_extra_data();
++        let node = &mut self.doc.nodes[node_id];
++        let Some(element) = node.element_data_mut() else {
++            return false;
++        };
++        let changed = element.set_host_property(name, value, url_extra_data);
++        if changed {
++            node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
++            self.mutations_occurred |= node.flags.is_in_document();
++        }
++        changed
++    }
++
++    /// Sets, or with no `value` removes, an attribute the embedder shows on an element:
++    /// selectors match it where the element has no attribute of that name, and the element's
++    /// attributes do not hold it.
++    pub fn set_host_attribute(&mut self, node_id: NodeId, name: QualName, value: Option<&str>) {
++        let node = &self.doc.nodes[node_id];
++        let Some(element) = node.element_data() else {
++            return;
++        };
++        if element.host_attribute(&name.local) == value {
++            return;
++        }
++        if node.flags.is_in_document() {
++            self.doc.snapshot_node(node_id, &name.local);
++            self.restyle_for_attribute_change(node_id, &name.local);
++            self.mutations_occurred = true;
++        }
++        if let Some(element) = self.doc.nodes[node_id].element_data_mut() {
++            element.set_host_attribute(name, value);
++        }
++    }
++
+     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
+         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+         self.doc.set_style_property(node_id, name, value);
+diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/node/element.rs
+index 55cd98b03..c37090296 100644
+--- a/packages/blitz-dom/src/node/element.rs
++++ b/packages/blitz-dom/src/node/element.rs
+@@ -28,6 +28,7 @@ use taffy::prelude::Layout;
+ use thin_vec::ThinVec;
+ use url::Url;
+ 
++use super::host_overlay::HostOverlay;
+ use super::stylo_data::StyloData;
+ #[cfg(feature = "svg")]
+ use super::svg::SvgImageData;
+@@ -45,6 +46,21 @@ macro_rules! local_names {
+     };
+ }
+ 
++/// The context a style attribute's declarations parse in.
++fn parser_context(url_extra_data: &UrlExtraData) -> ParserContext<'_> {
++    ParserContext::new(
++        Origin::Author,
++        url_extra_data,
++        Some(CssRuleType::Style),
++        ParsingMode::DEFAULT,
++        QuirksMode::NoQuirks,
++        /* namespaces = */ Default::default(),
++        None,
++        None,
++        /* attr_taint = */ Default::default(),
++    )
++}
++
+ pub(crate) fn parse_classes(value: &str) -> ThinVec<Atom> {
+     value.split_ascii_whitespace().map(Atom::from).collect()
+ }
+@@ -71,6 +87,9 @@ pub struct ElementData {
+     /// The element's parsed style attribute (used by stylo)
+     pub style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+ 
++    /// Declarations and attributes the embedder shows on this element.
++    pub(crate) host: Option<Box<HostOverlay>>,
++
+     /// The declaration blocks of the element's presentational hints, built from its
+     /// attributes when style matching first asks for them. Cleared when an attribute changes.
+     pub(crate) presentational_hints: OnceLock<PresentationalHints>,
+@@ -342,6 +361,7 @@ impl Clone for ElementData {
+             template_contents: self.template_contents,
+ 
+             // Runtime state: reset to defaults.
++            host: None,
+             presentational_hints: OnceLock::new(),
+             stylo_element_data: Default::default(),
+             selector_flags: Cell::new(ElementSelectorFlags::empty()),
+@@ -457,6 +477,7 @@ impl ElementData {
+             attrs: Attributes::new(attrs),
+             is_focussable: false,
+             style_attribute: Default::default(),
++            host: None,
+             presentational_hints: OnceLock::new(),
+             presentation_attributes: Default::default(),
+             inline_layout_data: None,
+@@ -828,7 +849,108 @@ impl ElementData {
+         }
+     }
+ 
++    /// The declarations the style attribute stands for in the cascade: the attribute's, with
++    /// the embedder's over them.
++    pub(crate) fn cascaded_style_attribute(
++        &self,
++    ) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
++        match (&self.host, &self.guard) {
++            (Some(host), Some(guard)) if host.has_declarations() => {
++                Some(host.merged_over(self.style_attribute.as_ref(), guard))
++            }
++            _ => self.style_attribute.as_ref(),
++        }
++    }
++
++    /// The attributes selectors match: the element's, then each of the embedder's whose name
++    /// the element has none of.
++    pub(crate) fn matched_attrs(&self) -> impl Iterator<Item = &Attribute> {
++        let shown = self.host.iter().flat_map(|host| &host.attrs);
++        self.attrs
++            .iter()
++            .chain(shown.filter(|a| self.attrs.iter().all(|own| own.name.local != a.name.local)))
++    }
++
++    /// The embedder's value of `name`, a longhand or custom property, if it set one.
++    pub fn host_property(&self, name: &str) -> Option<String> {
++        let host = self.host.as_ref()?;
++        let id = PropertyId::parse_enabled_for_all_content(name).ok()?;
++        let index = host.declarations().first_declaration_to_remove(&id)?;
++        let mut value = String::new();
++        host.declarations().declarations()[index]
++            .to_css(&mut value)
++            .ok()?;
++        Some(value)
++    }
++
++    /// The value of the embedder's attribute `name`.
++    pub fn host_attribute(&self, name: &LocalName) -> Option<&str> {
++        let attrs = &self.host.as_ref()?.attrs;
++        attrs
++            .iter()
++            .find(|a| a.name.local == *name)
++            .map(|a| a.value.as_str())
++    }
++
++    /// Sets or removes the embedder's value of `name`. Returns whether it changed anything.
++    pub(crate) fn set_host_property(
++        &mut self,
++        name: &str,
++        value: Option<&str>,
++        url_extra_data: UrlExtraData,
++    ) -> bool {
++        let mut context = parser_context(&url_extra_data);
++        let Ok(id) = PropertyId::parse(name, &context) else {
++            return false;
++        };
++        let Some(value) = value else {
++            let Some(host) = &mut self.host else {
++                return false;
++            };
++            let Some(index) = host.declarations().first_declaration_to_remove(&id) else {
++                return false;
++            };
++            host.declarations_mut().remove_property(&id, index);
++            self.drop_empty_host();
++            return true;
++        };
++        let mut source = SourcePropertyDeclaration::default();
++        let mut parser = Parser::new(value);
++        if PropertyDeclaration::parse_into(&mut source, id, &mut context, &mut parser).is_err() {
++            return false;
++        }
++        self.host.get_or_insert_default().set(source);
++        true
++    }
++
++    /// Sets or removes the embedder's attribute `name`.
++    pub(crate) fn set_host_attribute(&mut self, name: QualName, value: Option<&str>) {
++        if let Some(host) = &mut self.host {
++            host.attrs.retain(|a| a.name != name);
++        }
++        match value {
++            Some(value) => self.host.get_or_insert_default().attrs.push(Attribute {
++                name,
++                value: value.to_string(),
++            }),
++            None => self.drop_empty_host(),
++        }
++    }
++
++    fn drop_empty_host(&mut self) {
++        if self.host.as_ref().is_some_and(|host| host.is_empty()) {
++            self.host = None;
++        }
++    }
++
++    fn style_attribute_changed(&mut self) {
++        if let Some(host) = &mut self.host {
++            host.forget_merged();
++        }
++    }
++
+     pub fn flush_style_attribute(&mut self, guard: &SharedRwLock, url_extra_data: &UrlExtraData) {
++        self.style_attribute_changed();
+         self.style_attribute = self.attr(local_name!("style")).map(|style_str| {
+             ServoArc::new(guard.wrap(parse_style_attribute(
+                 style_str,
+@@ -847,17 +969,7 @@ impl ElementData {
+         guard: &SharedRwLock,
+         url_extra_data: UrlExtraData,
+     ) -> bool {
+-        let mut context = ParserContext::new(
+-            Origin::Author,
+-            &url_extra_data,
+-            Some(CssRuleType::Style),
+-            ParsingMode::DEFAULT,
+-            QuirksMode::NoQuirks,
+-            /* namespaces = */ Default::default(),
+-            None,
+-            None,
+-            /* attr_taint = */ Default::default(),
+-        );
++        let mut context = parser_context(&url_extra_data);
+ 
+         let Ok(property_id) = PropertyId::parse(name, &context) else {
+             #[cfg(feature = "tracing")]
+@@ -891,6 +1003,7 @@ impl ElementData {
+         &mut self,
+         guard: &SharedRwLock,
+     ) -> &ServoArc<Locked<PropertyDeclarationBlock>> {
++        self.style_attribute_changed();
+         let cloned = match &self.style_attribute {
+             None => Some(PropertyDeclarationBlock::new()),
+             Some(arc) => {
+@@ -914,17 +1027,7 @@ impl ElementData {
+         guard: &SharedRwLock,
+         url_extra_data: UrlExtraData,
+     ) -> bool {
+-        let context = ParserContext::new(
+-            Origin::Author,
+-            &url_extra_data,
+-            Some(CssRuleType::Style),
+-            ParsingMode::DEFAULT,
+-            QuirksMode::NoQuirks,
+-            /* namespaces = */ Default::default(),
+-            None,
+-            None,
+-            /* attr_taint = */ Default::default(),
+-        );
++        let context = parser_context(&url_extra_data);
+         let Ok(property_id) = PropertyId::parse(name, &context) else {
+             #[cfg(feature = "tracing")]
+             tracing::warn!(property = name, "Unsupported property");
+diff --git a/packages/blitz-dom/src/node/host_overlay.rs b/packages/blitz-dom/src/node/host_overlay.rs
+new file mode 100644
+index 000000000..738b3e45e
+--- /dev/null
++++ b/packages/blitz-dom/src/node/host_overlay.rs
+@@ -0,0 +1,67 @@
++//! What an embedder shows on an element that its document does not hold: declarations that win
++//! over the document's, as an `!important` style attribute would, and attributes that
++//! selectors match where the element has none of the same name. The element's own attributes,
++//! its serialization and its mutation records do not see them.
++
++use std::sync::OnceLock;
++
++use style::properties::{Importance, PropertyDeclarationBlock, SourcePropertyDeclaration};
++use style::servo_arc::Arc as ServoArc;
++use style::shared_lock::{Locked, SharedRwLock};
++
++use super::Attribute;
++
++#[derive(Default)]
++pub(crate) struct HostOverlay {
++    declarations: PropertyDeclarationBlock,
++    pub(crate) attrs: Vec<Attribute>,
++    /// The style attribute with `declarations` over it, built when styling first asks.
++    merged: OnceLock<ServoArc<Locked<PropertyDeclarationBlock>>>,
++}
++
++impl HostOverlay {
++    pub(crate) fn is_empty(&self) -> bool {
++        self.declarations.is_empty() && self.attrs.is_empty()
++    }
++
++    pub(crate) fn has_declarations(&self) -> bool {
++        !self.declarations.is_empty()
++    }
++
++    pub(crate) fn declarations(&self) -> &PropertyDeclarationBlock {
++        &self.declarations
++    }
++
++    pub(crate) fn set(&mut self, mut source: SourcePropertyDeclaration) {
++        self.declarations
++            .extend(source.drain(), Importance::Important);
++        self.forget_merged();
++    }
++
++    pub(crate) fn declarations_mut(&mut self) -> &mut PropertyDeclarationBlock {
++        self.forget_merged();
++        &mut self.declarations
++    }
++
++    /// The style attribute changed, so what is merged with it is stale.
++    pub(crate) fn forget_merged(&mut self) {
++        self.merged = OnceLock::new();
++    }
++
++    pub(crate) fn merged_over(
++        &self,
++        style_attribute: Option<&ServoArc<Locked<PropertyDeclarationBlock>>>,
++        guard: &SharedRwLock,
++    ) -> &ServoArc<Locked<PropertyDeclarationBlock>> {
++        self.merged.get_or_init(|| {
++            let mut block = match style_attribute {
++                Some(arc) => arc.read_with(&guard.read()).clone(),
++                None => PropertyDeclarationBlock::new(),
++            };
++            for declaration in self.declarations.declarations() {
++                block.push(declaration.clone(), Importance::Important);
++            }
++            ServoArc::new(guard.wrap(block))
++        })
++    }
++}
+diff --git a/packages/blitz-dom/src/node/mod.rs b/packages/blitz-dom/src/node/mod.rs
+index 77f412082..26da32c74 100644
+--- a/packages/blitz-dom/src/node/mod.rs
++++ b/packages/blitz-dom/src/node/mod.rs
+@@ -4,6 +4,7 @@ mod attributes;
+ #[cfg(feature = "custom-widget")]
+ mod custom_widget;
+ mod element;
++mod host_overlay;
+ mod node;
+ pub(crate) mod scrollbar;
+ mod serialize;
+diff --git a/packages/blitz-dom/src/stylo/dom.rs b/packages/blitz-dom/src/stylo/dom.rs
+index 92ed00eb2..2f2fd5df4 100644
+--- a/packages/blitz-dom/src/stylo/dom.rs
++++ b/packages/blitz-dom/src/stylo/dom.rs
+@@ -258,10 +258,10 @@ impl selectors::Element for BlitzNode<'_> {
+         local_name: &GenericAtomIdent<LocalNameStaticSet>,
+         operation: &AttrSelectorOperation<&AtomString>,
+     ) -> bool {
+-        let Some(attrs) = self.data.attrs() else {
++        let Some(element) = self.element_data() else {
+             return false;
+         };
+-        attrs.iter().any(|attr| {
++        element.matched_attrs().any(|attr| {
+             attr.name.local == local_name.0
+                 && match ns {
+                     NamespaceConstraint::Any => true,
+@@ -473,8 +473,7 @@ impl<'a> TElement for BlitzNode<'a> {
+     fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
+         self.element_data()
+             .expect("Not an element")
+-            .style_attribute
+-            .as_ref()
++            .cascaded_style_attribute()
+             .map(|f| f.borrow_arc())
+     }
+ 
+@@ -509,8 +508,8 @@ impl<'a> TElement for BlitzNode<'a> {
+     where
+         F: FnMut(&style::LocalName),
+     {
+-        if let Some(attrs) = self.data.attrs() {
+-            for attr in attrs.iter() {
++        if let Some(element) = self.element_data() {
++            for attr in element.matched_attrs() {
+                 callback(GenericAtomIdent::cast(&attr.name.local));
+             }
+         }
+-- 
+2.56.1
+

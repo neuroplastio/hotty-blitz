@@ -1,0 +1,95 @@
+From f3f76ea7287c7a549298a6da548732d86edc0d30 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Fri, 4 Dec 2026 19:57:37 +0100
+Subject: [PATCH] blitz-dom: an embedder can hold :active on an element
+
+A pointer that drags an element leaves it, and a second pointer may press
+another, so :active following the one press the document tracks loses it.
+hold_active keeps an element and its ancestors matching :active until
+release_active, whatever the pointer does.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ packages/blitz-dom/src/document.rs | 40 +++++++++++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index b0ec20569..a3447ef21 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -307,6 +307,8 @@ pub struct BaseDocument {
+     pub(crate) caret_shown: bool,
+     /// The node which is currently active (if any)
+     pub(crate) active_node_id: Option<NodeId>,
++    /// The elements the embedder holds `:active` on, and how many holds each has.
++    held_active: HashMap<NodeId, u32>,
+     /// The node which recieved a mousedown event (if any)
+     pub(crate) mousedown_node_id: Option<NodeId>,
+     /// The last time a mousedown was made (for double-click detection)
+@@ -590,6 +592,7 @@ impl BaseDocument {
+             focus_node_id: None,
+             caret_shown: true,
+             active_node_id: None,
++            held_active: HashMap::new(),
+             mousedown_node_id: None,
+             has_active_animations: false,
+             next_animation_change: None,
+@@ -1235,6 +1238,9 @@ impl BaseDocument {
+         if self.active_node_id == Some(node_id) {
+             self.active_node_id = self.nearest_surviving_element_ancestor(node_id);
+         }
++        if self.held_active.remove(&node_id).is_some() {
++            self.nodes[node_id].unactive();
++        }
+         if self.focus_node_id == Some(node_id) {
+             let shell_provider = self.shell_provider.clone();
+             self.nodes[node_id].blur(shell_provider);
+@@ -2411,12 +2417,44 @@ impl BaseDocument {
+ 
+         let node_path = self.maybe_node_element_ancestors(Some(active_node_id));
+         for &id in node_path.iter() {
+-            self.snapshot_node_and(id, ElementState::ACTIVE, |node| node.unactive());
++            if !self.held_active.contains_key(&id) {
++                self.snapshot_node_and(id, ElementState::ACTIVE, |node| node.unactive());
++            }
+         }
+ 
+         true
+     }
+ 
++    /// Holds `:active` on `node_id` and its element ancestors whatever the pointer does, until
++    /// [`Self::release_active`] of what this returns. Holds on an element add up.
++    pub fn hold_active(&mut self, node_id: NodeId) -> Vec<NodeId> {
++        let chain = self.maybe_node_element_ancestors(Some(node_id));
++        for &id in chain.iter() {
++            *self.held_active.entry(id).or_default() += 1;
++            self.snapshot_node_and(id, ElementState::ACTIVE, |node| node.active());
++        }
++        chain
++    }
++
++    /// Ends a hold [`Self::hold_active`] returned. An element no other hold and no pressed
++    /// pointer keeps active stops matching `:active`.
++    pub fn release_active(&mut self, chain: &[NodeId]) {
++        let pressed = self.maybe_node_element_ancestors(self.active_node_id);
++        for &id in chain {
++            let Some(holds) = self.held_active.get_mut(&id) else {
++                continue;
++            };
++            *holds -= 1;
++            if *holds > 0 {
++                continue;
++            }
++            self.held_active.remove(&id);
++            if !pressed.contains(&id) {
++                self.snapshot_node_and(id, ElementState::ACTIVE, |node| node.unactive());
++            }
++        }
++    }
++
+     /// The scrollbar thumb currently under the pointer, if any.
+     pub fn hovered_scrollbar(&self) -> Option<crate::node::ScrollbarRef> {
+         self.hovered_scrollbar
+-- 
+2.56.1
+
