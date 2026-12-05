@@ -1,0 +1,88 @@
+From 3820fa6059ae99ca879118d705bb8ac443985285 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Fri, 4 Dec 2026 23:17:46 +0100
+Subject: [PATCH] blitz-paint: a linear gradient's angle is measured in its own
+ tile
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+linear-gradient(<angle>, …) centred the gradient line on the element's
+border box, while every other direction uses the tile being painted. With a
+background-size, or wherever the box is not at its tile's origin, the line
+missed the tile and one colour padded over it.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ packages/blitz-paint/src/gradient.rs          |  6 +-----
+ packages/blitz-paint/src/render/background.rs | 10 ++--------
+ 2 files changed, 3 insertions(+), 13 deletions(-)
+
+diff --git a/packages/blitz-paint/src/gradient.rs b/packages/blitz-paint/src/gradient.rs
+index 9ad3b362d..7f69ecf9c 100644
+--- a/packages/blitz-paint/src/gradient.rs
++++ b/packages/blitz-paint/src/gradient.rs
+@@ -48,7 +48,6 @@ type ConicGradient<'a> = (
+ pub(crate) fn to_peniko_gradient(
+     gradient: &StyloGradient,
+     origin_rect: Rect,
+-    bounding_box: Rect,
+     scale: f64,
+     current_color: &AbsoluteColor,
+ ) -> (peniko::Gradient, Option<Affine>) {
+@@ -63,7 +62,6 @@ pub(crate) fn to_peniko_gradient(
+         } => linear_gradient(
+             (direction, items, *flags),
+             origin_rect,
+-            bounding_box,
+             scale,
+             current_color,
+         ),
+@@ -88,20 +86,18 @@ pub(crate) fn to_peniko_gradient(
+ fn linear_gradient(
+     gradient: LinearGradient,
+     rect: Rect,
+-    bounding_box: Rect,
+     scale: f64,
+     current_color: &AbsoluteColor,
+ ) -> (peniko::Gradient, Option<Affine>) {
+     let (direction, items, flags) = gradient;
+ 
+-    let center = bounding_box.center();
+     let (start, end) = match direction {
+         LineDirection::Angle(angle) => {
+             let angle = -angle.radians64() + std::f64::consts::PI;
+             let offset_length =
+                 rect.width() / 2.0 * angle.sin().abs() + rect.height() / 2.0 * angle.cos().abs();
+             let offset_vec = Vec2::new(angle.sin(), angle.cos()) * offset_length;
+-            (center - offset_vec, center + offset_vec)
++            (rect.center() - offset_vec, rect.center() + offset_vec)
+         }
+         LineDirection::Horizontal(horizontal) => {
+             let start = Point::new(rect.x0, rect.y0 + rect.height() / 2.0);
+diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-paint/src/render/background.rs
+index acce2b794..79edb5544 100644
+--- a/packages/blitz-paint/src/render/background.rs
++++ b/packages/blitz-paint/src/render/background.rs
+@@ -647,16 +647,10 @@ impl ElementCx<'_, '_> {
+             return;
+         }
+ 
+-        let bounding_box = self.frame.border_box.bounding_box();
+         let current_color = self.style.clone_color();
+ 
+-        let (gradient, gradient_transform) = to_peniko_gradient(
+-            gradient,
+-            tile_rect,
+-            bounding_box,
+-            self.scale,
+-            &current_color,
+-        );
++        let (gradient, gradient_transform) =
++            to_peniko_gradient(gradient, tile_rect, self.scale, &current_color);
+         let brush = anyrender::Paint::Gradient(&gradient);
+ 
+         let transform = base_transform.then_translate(Vec2 {
+-- 
+2.56.1
+
