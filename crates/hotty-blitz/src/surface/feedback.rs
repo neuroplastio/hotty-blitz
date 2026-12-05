@@ -330,13 +330,22 @@ impl Surface {
             .map_or(at, |r| [at[0] - r.x, at[1] - r.y])
     }
 
-    /// Whether the element with id `id` has `data-wheel="move"`.
+    /// Whether the element with id `id` has `data-wheel="move"` or
+    /// `"move hold"`.
     pub(crate) fn wheel_moves(&self, id: &str) -> bool {
-        self.doc
+        self.wheel_policy(id).is_some()
+    }
+
+    /// What `data-wheel` says of the element with id `id`: none where the
+    /// wheel does not move it, `Some(true)` where it holds the plain
+    /// wheel's moves until `wheelend`'s round is answered.
+    fn wheel_policy(&self, id: &str) -> Option<bool> {
+        let value = self
+            .doc
             .get_element_by_id(id)
             .and_then(|n| self.doc.get_node(n))
-            .and_then(|n| n.attr(LocalName::from("data-wheel")))
-            .is_some_and(|v| v.trim() == "move")
+            .and_then(|n| n.attr(LocalName::from("data-wheel")))?;
+        wheel_words(value)
     }
 
     /// A wheel of `by` CSS pixels at `at` over the element with id
@@ -350,11 +359,15 @@ impl Surface {
         ctrl: Option<bool>,
         at: (f32, f32),
     ) {
-        if !self.local() || !self.wheel_moves(target) {
+        if !self.local() {
             return;
         }
+        let Some(hold) = self.wheel_policy(target) else {
+            return;
+        };
         if self.feedback.wheel(target).is_none() {
             let mut part = Part::new(target.to_string(), What::Wheel, None);
+            part.hold = hold;
             if let Some(release) = self
                 .doc
                 .get_element_by_id(target)
@@ -711,6 +724,20 @@ fn ink_strokes(doc: &BaseDocument, parts: &[Part], scale: f64) -> Vec<Stroke> {
         .collect()
 }
 
+/// `data-wheel`'s words: `move`, or `move hold`, separated by whitespace;
+/// anything else does not move the element.
+fn wheel_words(value: &str) -> Option<bool> {
+    let mut words = value.split_ascii_whitespace();
+    if words.next() != Some("move") {
+        return None;
+    }
+    match (words.next(), words.next()) {
+        (None, _) => Some(false),
+        (Some("hold"), None) => Some(true),
+        _ => None,
+    }
+}
+
 /// How far past a limit a ratio is, 1 where only rounding says it is.
 fn past(ratio: f64) -> f64 {
     if (ratio - 1.0).abs() < 1e-9 {
@@ -728,4 +755,20 @@ fn property_value(doc: &BaseDocument, id: &str, release: &Release) -> f64 {
         .zip(doc.get_element_by_id(id))
         .and_then(|(name, node)| doc.resolved_style_value(node, name).trim().parse().ok())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wheel_words;
+
+    #[test]
+    fn data_wheel_takes_move_and_move_hold_alone() {
+        assert_eq!(wheel_words("move"), Some(false));
+        assert_eq!(wheel_words(" move "), Some(false));
+        assert_eq!(wheel_words("move hold"), Some(true));
+        assert_eq!(wheel_words("\tmove\n  hold "), Some(true));
+        for other in ["", "hold", "hold move", "move hold hold", "move coast", "moves"] {
+            assert_eq!(wheel_words(other), None, "{other:?}");
+        }
+    }
 }

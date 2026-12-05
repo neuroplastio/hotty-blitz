@@ -87,6 +87,9 @@ pub(crate) struct Part {
     pub ink: Option<Ink>,
     /// It was let go: the round with its end answers it.
     pub released: bool,
+    /// The wheel's plain moves are held until the answer to `wheelend`'s
+    /// round, not taken out round by round (`data-wheel="move hold"`).
+    pub hold: bool,
     round: Option<u64>,
 }
 
@@ -115,6 +118,7 @@ impl Part {
             release: Release::default(),
             ink: None,
             released: false,
+            hold: false,
             round: None,
         }
     }
@@ -370,7 +374,8 @@ impl Feedback {
 
     /// A command answered up to `ack`: the parts whose end it covers are
     /// dropped, or wait for their coast to rest; ink commits what it
-    /// covers, and so do the wheel's moves where no policy settles them.
+    /// covers, and so do the wheel's moves where no policy settles them,
+    /// but for the plain wheel's under `hold`.
     pub fn answered(&mut self, ack: u64) {
         let covers = |round: Option<u64>| round.is_some_and(|r| r <= ack);
         let mut i = 0;
@@ -379,7 +384,10 @@ impl Feedback {
             let ended = covers(p.round);
             let gone = if p.what == What::Wheel {
                 if p.release.stays() {
-                    p.wheels.retain(|w| !covers(w.round));
+                    let hold = p.hold;
+                    p.wheels.retain(|w| {
+                        !covers(w.round) || (hold && matches!(w.op, WheelOp::Pan(_)))
+                    });
                 }
                 ended
             } else if p.cut.is_some() {
