@@ -364,6 +364,10 @@ pub struct Host {
     moves_sent: BTreeSet<String>,
     moves_owed: BTreeMap<String, Event>,
     moves_at: Option<std::time::Instant>,
+    /// How many pointer inputs reached a surface's document: hit-tested,
+    /// hovered, made events. A frame's moves taken as one count once
+    /// ([`Host::input_moves`]).
+    pointer_rounds: u64,
     /// The program's menu (SPEC §10.7).
     menu: MenuState,
     /// Surfaces rendering on threads of their own (away.rs), out of
@@ -821,6 +825,7 @@ impl Host {
             moves_sent: BTreeSet::new(),
             moves_owed: BTreeMap::new(),
             moves_at: None,
+            pointer_rounds: 0,
             menu: MenuState::default(),
         }
     }
@@ -1886,11 +1891,20 @@ impl Host {
         let fx = self.commands(queued);
         self.owed.extend(fx);
         let paced = self.inlet.lock().pacer.paced(name);
-        for (p, stamp) in moved {
+        for (i, (p, stamp)) in moved.iter().enumerate() {
             if !self.surfaces.contains_key(name) {
                 break;
             }
-            let out = self.input_at(Some(name), &p, stamp);
+            // A run of one pointer's moves is taken as one, as a frame's
+            // are (Host::input_moves): each one's point, its last's events.
+            if moved
+                .get(i + 1)
+                .is_some_and(|(next, _)| fingers::same_pointer(p, next))
+            {
+                self.trail_at(Some(name), p, *stamp);
+                continue;
+            }
+            let out = self.input_at(Some(name), p, *stamp);
             if paced {
                 // Paced now, in the order the moves came, and passed out as
                 // they are: paced again, they would be counted twice.
@@ -3019,6 +3033,7 @@ impl Host {
             (x / m.cell_w.max(1) as f32).floor() as i32,
             (y / m.cell_h.max(1) as f32).floor() as i32,
         );
+        self.pointer_rounds += 1;
         let (lead, mut events) = s.pointer_input(kind, x / m.scale, y / m.scale, cell, mods);
         // Where the pointer is now, for `hover` (SPEC §9.4): not while a
         // button is held, and at the release after everything it caused.

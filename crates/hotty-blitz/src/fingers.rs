@@ -118,6 +118,20 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f64 {
     f64::from(b.0 - a.0).hypot(f64::from(b.1 - a.1))
 }
 
+/// Whether `a` and `b` come from one pointer: the mouse, the pen and a
+/// touchpad's pointer are one, a finger is its own by its id.
+pub(crate) fn same_pointer(a: &PointerInput, b: &PointerInput) -> bool {
+    let touch = |p: &PointerInput| p.device == Device::Touch;
+    touch(a) == touch(b) && (!touch(a) || a.id == b.id)
+}
+
+/// Whether `moves` are all moves of one pointer ([`Host::input_moves`]).
+fn one_pointer_moves(moves: &[PointerInput]) -> bool {
+    moves
+        .iter()
+        .all(|p| p.phase == Phase::Move && same_pointer(p, &moves[0]))
+}
+
 fn mean(points: &[(f32, f32)]) -> (f32, f32) {
     let n = points.len().max(1) as f32;
     let (x, y) = points
@@ -230,6 +244,91 @@ impl Host {
             }
         }
         out
+    }
+
+    /// The moves of one pointer since the last input, oldest first, as one
+    /// (SPEC §9.1, §9.4): what a terminal passes once a frame for a device
+    /// that reports far more often. Each but the last only adds its point,
+    /// at its own time, to what needs every point the platform reported: a
+    /// drag's path, its ink and its release's velocity. The last is handled
+    /// as [`Host::input`] handles a move, once for all of them: hit test,
+    /// hover, what the host shows, and the events, at most one round.
+    ///
+    /// Inputs that are not all moves of one pointer (one kind, one finger)
+    /// are handled one by one, as [`Host::input`] handles each. Returns what
+    /// the last one made, with every input's effects.
+    pub fn input_moves(&mut self, surface: Option<&str>, moves: &[PointerInput]) -> InputOutcome {
+        let Some((last, rest)) = moves.split_last() else {
+            return InputOutcome::default();
+        };
+        if !one_pointer_moves(moves) {
+            let mut effects = Vec::new();
+            let mut out = InputOutcome::default();
+            for p in moves {
+                out = self.input(surface, p);
+                effects.append(&mut out.effects);
+            }
+            out.effects = effects;
+            return out;
+        }
+        for p in rest {
+            self.trail_at(surface, p, input::Stamp::of(p));
+        }
+        self.input(surface, last)
+    }
+
+    /// A move of a run that a later move of the same pointer follows
+    /// ([`Host::input_moves`]), which happened at `stamp`: only a drag it
+    /// moves hears it, for its path, its ink and its velocity. Anything
+    /// else waits for the run's last move, which may still decide it.
+    pub(crate) fn trail_at(
+        &mut self,
+        surface: Option<&str>,
+        p: &PointerInput,
+        stamp: input::Stamp,
+    ) {
+        let _stamp = input::stamped(stamp);
+        let scale = self.config.metrics.scale.max(f32::EPSILON);
+        let (x, y) = (p.x / scale, p.y / scale);
+        if p.device == Device::Touch {
+            let Some(name) = surface else {
+                return;
+            };
+            if !self.finger_drags(name, p.id) {
+                return;
+            }
+            let Some(n) = self.finger_at(p.id).map(|i| self.fingers[i].number) else {
+                return;
+            };
+            self.use_slot(name, Some(n));
+            if let Some(s) = self.surfaces.get_mut(name) {
+                s.trail(x, y);
+            }
+            self.slot = (surface::MOUSE_SLOT, None);
+            return;
+        }
+        if self.pinching() || self.program_press {
+            return;
+        }
+        let Some(name) = self
+            .button_hold
+            .as_ref()
+            .filter(|hold| hold.taken)
+            .map(|hold| hold.surface.clone())
+        else {
+            return;
+        };
+        let slot = self.slot;
+        if let Some(s) = self.surfaces.get_mut(&name) {
+            s.use_slot(slot.0, slot.1);
+            s.trail(x, y);
+        }
+    }
+
+    /// How many pointer inputs reached a surface's document, for a test.
+    #[doc(hidden)]
+    pub fn pointer_rounds(&self) -> u64 {
+        self.pointer_rounds
     }
 
     /// `pointer` (SPEC §9): the user pressed, touched or scrolled with

@@ -184,6 +184,11 @@ and replaces every input call before it (`hotty_host_pointer`,
   the cells, whether the program reads the mouse and whether the screen
   shows). It returns whose the input is: the terminal's (0), undecided
   (1: hold a finger's moves) or the surface's (2).
+- `hotty_host_input_moves` (`Host::input_moves`): one pointer's moves
+  since the last call, a frame's from a 1000 Hz mouse, as one. Each move's
+  point reaches what needs every point (a precise drag's `pts`, ink, the
+  release's velocity); the hit test, hover, what the host shows and the
+  events happen once, for the last.
 - `hotty_host_scroll` (`Host::scroll`): a wheel, a touchpad's scroll or a
   finger's pan, in CSS pixels, lines or pages, with whether the device is
   precise and the platform's phase (begin, update, end, momentum).

@@ -826,6 +826,78 @@ fn device(kind: u32) -> Device {
     }
 }
 
+/// A C input as the host takes it; none for a phase it does not know.
+fn pointer_input(i: &HottyInput) -> Option<PointerInput> {
+    let phase = match i.phase {
+        HOTTY_PHASE_DOWN => Phase::Down,
+        HOTTY_PHASE_MOVE => Phase::Move,
+        HOTTY_PHASE_UP => Phase::Up,
+        HOTTY_PHASE_CANCEL => Phase::Cancel,
+        HOTTY_PHASE_HOLD => Phase::Hold,
+        HOTTY_PHASE_LEAVE => Phase::Leave,
+        _ => return None,
+    };
+    Some(PointerInput {
+        device: device(i.kind),
+        id: i.id,
+        phase,
+        x: i.x,
+        y: i.y,
+        button: i.button,
+        mods: mods(i.mods),
+        count: i.count,
+        context: i.flags & HOTTY_INPUT_CONTEXT != 0,
+        reports: i.flags & HOTTY_INPUT_REPORTS != 0,
+        at_screen: i.flags & HOTTY_INPUT_AT_SCREEN != 0,
+        time: (i.time != 0).then_some(i.time),
+        pressure: (i.pressure >= 0.0).then_some(i.pressure),
+    })
+}
+
+/// Whose an input is, as `hotty_host_input` returns it.
+fn whose(out: &crate::input::InputOutcome) -> u32 {
+    match out.touch {
+        Touch::Terminal if out.taken => 2,
+        Touch::Terminal => 0,
+        Touch::Undecided => 1,
+        Touch::Surface => 2,
+    }
+}
+
+/// The mouse reports an input made, into `mouse` from slot `*nmouse` on, at
+/// most `HOTTY_MOUSE_MAX` in all.
+unsafe fn write_mouse(
+    out: &crate::input::InputOutcome,
+    mouse: *mut HottyMouse,
+    nmouse: *mut usize,
+) {
+    if mouse.is_null() {
+        return;
+    }
+    let to = unsafe { std::slice::from_raw_parts_mut(mouse, HOTTY_MOUSE_MAX) };
+    let from = unsafe { nmouse.as_ref() }.copied().unwrap_or(0);
+    let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+    let mut n = from;
+    for (slot, m) in to.iter_mut().skip(from).zip(&out.mouse) {
+        *slot = HottyMouse {
+            kind: match m.kind {
+                PointerKind::Down => 1,
+                PointerKind::Up => 2,
+                PointerKind::Move | PointerKind::Leave => 0,
+            },
+            x: m.x,
+            y: m.y,
+            c: clamp(m.c),
+            r: clamp(m.r),
+            mods: mod_bits(m.mods),
+        };
+        n += 1;
+    }
+    if let Some(count) = unsafe { nmouse.as_mut() } {
+        *count = n;
+    }
+}
+
 /// One pointer input, a mouse's, a pen's, a touchpad's or a finger's (SPEC
 /// §9, §9.1): see include/hotty_blitz.h and `Host::input`. Returns whose
 /// it is: 0 the terminal's, 1 undecided, 2 the surface's (for the mouse,
@@ -844,87 +916,85 @@ pub unsafe extern "C" fn hotty_host_input(
     nmouse: *mut usize,
     fx: *const HottyEffects,
 ) -> u32 {
-    if let Some(n) = unsafe { nmouse.as_mut() } {
-        *n = 0;
+    unsafe { hotty_host_input_moves(h, surface, input, 1, mouse, nmouse, fx) }
+}
+
+/// The moves of one pointer since the last call, oldest first, taken as
+/// one (SPEC §9.1, §9.4; `Host::input_moves`): each one's point reaches a
+/// drag's path, its ink and its velocity, and the last is handled once for
+/// all of them. Inputs that are not all moves of one pointer are handled
+/// one by one. Returns whose the last is, as `hotty_host_input`; the mouse
+/// reports all of them made go to `mouse`, at most `HOTTY_MOUSE_MAX`.
+///
+/// # Safety
+/// `h` must be valid and `moves` hold `n` inputs; `surface` NUL-terminated
+/// or null over the cells; `mouse`, `nmouse` and `fx` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_input_moves(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    moves: *const HottyInput,
+    n: usize,
+    mouse: *mut HottyMouse,
+    nmouse: *mut usize,
+    fx: *const HottyEffects,
+) -> u32 {
+    if let Some(count) = unsafe { nmouse.as_mut() } {
+        *count = 0;
     }
-    let Some(i) = (unsafe { input.as_ref() }).copied() else {
+    if moves.is_null() || n == 0 {
+        return 0;
+    }
+    let given = unsafe { std::slice::from_raw_parts(moves, n) };
+    let inputs: Vec<PointerInput> = given.iter().filter_map(pointer_input).collect();
+    let (Some(first), Some(last)) = (given.first(), inputs.last()) else {
         return 0;
     };
     let surface = unsafe { name(surface) }.filter(|s| !s.is_empty());
     let fx = unsafe { fx.as_ref() };
-    let phase = match i.phase {
-        HOTTY_PHASE_DOWN => Phase::Down,
-        HOTTY_PHASE_MOVE => Phase::Move,
-        HOTTY_PHASE_UP => Phase::Up,
-        HOTTY_PHASE_CANCEL => Phase::Cancel,
-        HOTTY_PHASE_HOLD => Phase::Hold,
-        HOTTY_PHASE_LEAVE => Phase::Leave,
-        _ => return 0,
-    };
-    let p = PointerInput {
-        device: device(i.kind),
-        id: i.id,
-        phase,
-        x: i.x,
-        y: i.y,
-        button: i.button,
-        mods: mods(i.mods),
-        count: i.count,
-        context: i.flags & HOTTY_INPUT_CONTEXT != 0,
-        reports: i.flags & HOTTY_INPUT_REPORTS != 0,
-        at_screen: i.flags & HOTTY_INPUT_AT_SCREEN != 0,
-        time: (i.time != 0).then_some(i.time),
-        pressure: (i.pressure >= 0.0).then_some(i.pressure),
-    };
+    let moves_of_one = inputs
+        .iter()
+        .all(|p| p.phase == Phase::Move && crate::fingers::same_pointer(p, last));
     guard_at(h, 0, Home::None, |h| {
         if let Some(name) = surface {
             // A move of the mouse, or of a finger dragging on it, over a
             // surface rendering away waits for it there: the pointer's
-            // thread doesn't wait for the render.
-            if phase == Phase::Move && h.host.move_if_away(name, &p) {
+            // thread doesn't wait for the render. One pointer's moves all
+            // wait, or none does.
+            if moves_of_one && h.host.move_if_away(name, &inputs[0]) {
+                for p in &inputs[1..] {
+                    h.host.move_if_away(name, p);
+                }
                 return 2;
             }
             h.host.home(name);
         }
         let t0 = trace::now();
-        let out = h.host.input(surface, &p);
-        run_paced(h, out.effects, fx);
-        if !mouse.is_null() {
-            let to = unsafe { std::slice::from_raw_parts_mut(mouse, HOTTY_MOUSE_MAX) };
-            let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
-            for (slot, m) in to.iter_mut().zip(&out.mouse) {
-                *slot = HottyMouse {
-                    kind: match m.kind {
-                        PointerKind::Down => 1,
-                        PointerKind::Up => 2,
-                        PointerKind::Move | PointerKind::Leave => 0,
-                    },
-                    x: m.x,
-                    y: m.y,
-                    c: clamp(m.c),
-                    r: clamp(m.r),
-                    mods: mod_bits(m.mods),
-                };
+        let out = if !moves_of_one {
+            let mut out = crate::input::InputOutcome::default();
+            for p in &inputs {
+                out = h.host.input(surface, p);
+                run_paced(h, std::mem::take(&mut out.effects), fx);
+                unsafe { write_mouse(&out, mouse, nmouse) };
             }
-            if let Some(n) = unsafe { nmouse.as_mut() } {
-                *n = out.mouse.len().min(HOTTY_MOUSE_MAX);
-            }
-        }
+            out
+        } else {
+            let mut out = h.host.input_moves(surface, &inputs);
+            run_paced(h, std::mem::take(&mut out.effects), fx);
+            unsafe { write_mouse(&out, mouse, nmouse) };
+            out
+        };
         trace::span(
             "blitz.input",
             t0,
             &[
-                ("phase", Arg::U(u64::from(i.phase))),
-                ("x", Arg::U(i.x.max(0.0) as u64)),
-                ("y", Arg::U(i.y.max(0.0) as u64)),
+                ("phase", Arg::U(u64::from(first.phase))),
+                ("x", Arg::U(last.x.max(0.0) as u64)),
+                ("y", Arg::U(last.y.max(0.0) as u64)),
+                ("n", Arg::U(inputs.len() as u64)),
             ],
         );
-        match out.touch {
-            Touch::Terminal if out.taken => 2,
-            Touch::Terminal => 0,
-            Touch::Undecided => 1,
-            Touch::Surface => 2,
-        }
+        whose(&out)
     })
 }
 
@@ -2506,5 +2576,90 @@ mod tests {
     #[test]
     fn a_panic_while_painting_costs_that_surface_alone() {
         a_fault_costs_its_surface(crate::surface::Fault::Paint);
+    }
+
+    #[test]
+    fn a_frames_moves_through_the_c_abi_are_one_round() {
+        let h = host_new();
+        let cmd = |pairs: &[(&str, &str)], payload: &str| {
+            hotty::Message::new(pairs.iter().copied().collect(), payload.as_bytes().to_vec())
+        };
+        let host = unsafe { &mut (*h).host };
+        host.handle(&cmd(
+            &[("a", "doc"), ("s", "x"), ("q", "2")],
+            "<style>body{margin:0}#c{width:320px;height:68px}</style>\
+             <div id=c data-on=\"drag path\" data-steps=\"320 0\"></div>",
+        ));
+        host.handle(&cmd(
+            &[("a", "place"), ("s", "x"), ("c", "20"), ("r", "4")],
+            "",
+        ));
+        host.render_dirty(&mut |_, _, _| {});
+        let mut sent: Vec<u8> = Vec::new();
+        let sp = &mut sent as *mut Vec<u8>;
+        let fx = HottyEffects {
+            ctx: sp as *mut c_void,
+            reply: Some(collect),
+            place: None,
+            remove: None,
+            hide: None,
+            clipboard: None,
+            paste: None,
+            edit: None,
+            menu: None,
+        };
+        let s = c"x";
+        let at = |phase: u32, x: f32, time: u32| HottyInput {
+            kind: HOTTY_POINTER_MOUSE,
+            phase,
+            x,
+            y: 20.0,
+            time,
+            pressure: -1.0,
+            ..HottyInput::default()
+        };
+        let null = std::ptr::null_mut();
+        let one = |i: HottyInput| unsafe {
+            hotty_host_input(h, s.as_ptr(), &i, null, std::ptr::null_mut(), &fx)
+        };
+        one(at(HOTTY_PHASE_MOVE, 20.0, 1000));
+        assert_eq!(one(at(HOTTY_PHASE_DOWN, 20.0, 1000)), 2);
+        sent.clear();
+        let frame: Vec<HottyInput> = (1..=8)
+            .map(|i| at(HOTTY_PHASE_MOVE, 20.0 + 10.0 * i as f32, 1000 + i))
+            .collect();
+        let before = unsafe { &(*h).host }.pointer_rounds();
+        let r = unsafe {
+            hotty_host_input_moves(
+                h,
+                s.as_ptr(),
+                frame.as_ptr(),
+                frame.len(),
+                null,
+                std::ptr::null_mut(),
+                &fx,
+            )
+        };
+        assert_eq!(r, 2);
+        assert_eq!(unsafe { &(*h).host }.pointer_rounds(), before + 1);
+        let mut events = Vec::new();
+        hotty::host::Splitter::with_max(crate::MAX_COMMAND_BYTES).feed(&sent, &mut |o| {
+            if let hotty::host::Output::Command(c) = o {
+                let body: serde_json::Value = rmp_serde::from_slice(&c.payload).unwrap();
+                events.push((c.get("e").unwrap_or("").to_string(), body));
+            }
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "drag");
+        // Device pixels at scale 2: 100 CSS px at the last move.
+        assert_eq!(events[0].1["x"], 50);
+        let ms: Vec<i64> = events[0].1["pts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p[2].as_i64().unwrap())
+            .collect();
+        assert_eq!(ms, (1..=8).collect::<Vec<i64>>());
+        unsafe { hotty_host_free(h) };
     }
 }

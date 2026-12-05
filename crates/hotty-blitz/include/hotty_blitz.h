@@ -357,6 +357,27 @@ typedef struct {
  * their kind. */
 uint32_t hotty_host_input(hotty_host *h, const char *surface, const hotty_input *input,
                           hotty_mouse *mouse, size_t *nmouse, const hotty_effects *fx);
+/* The moves of one pointer since the last call, oldest first, as one: for a
+ * device that reports more often than the display shows frames (a 1000 Hz
+ * mouse), pass a frame's moves together, as a browser coalesces them, rather
+ * than each through hotty_host_input. Each but the last only adds its point,
+ * at its own time and pressure, to what needs every point the platform
+ * reported: a precise drag's pts and pressure (SPEC 9.1), its ink, and the
+ * velocity at its release (SPEC 9.11). The last is handled as
+ * hotty_host_input handles a move, once for all of them: the hit test, hover,
+ * what the host shows, and the events. surface is as for the last one; every
+ * x and y counts from its top left.
+ *
+ * One pointer: the mouse, the pen and a touchpad's pointer are one; a finger
+ * is its own, by its id. Inputs that are not all moves of one pointer are
+ * handled one by one, as hotty_host_input handles each, in order. Pass the
+ * moves before a down, an up, a leave or a cancel first, then that input:
+ * nothing waits here between calls. Returns what hotty_host_input returns
+ * for the last input; the mouse reports all of them made go to mouse, at
+ * most HOTTY_MOUSE_MAX. n == 1 is hotty_host_input. */
+uint32_t hotty_host_input_moves(hotty_host *h, const char *surface, const hotty_input *moves,
+                                size_t n, hotty_mouse *mouse, size_t *nmouse,
+                                const hotty_effects *fx);
 void hotty_host_set_middle_paste(hotty_host *h, bool enabled);
 void hotty_host_set_context_menu_on_release(hotty_host *h, bool on_release);
 /* For ContextMenu or Shift+F10 that remains ordinary input after surface

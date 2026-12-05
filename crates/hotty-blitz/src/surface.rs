@@ -3977,6 +3977,38 @@ impl Surface {
         (lead, events)
     }
 
+    /// A move of the pointer in use to CSS pixel (`x`, `y`) that a later
+    /// move of the same frame follows: only what needs every point the
+    /// platform reported hears it, a drag's path (SPEC §9.1), its ink and
+    /// its release's velocity (§9.11). The frame's last move goes through
+    /// [`Surface::pointer_input`], which hit-tests, hovers, shows feedback
+    /// and makes the events once for all of them.
+    pub(crate) fn trail(&mut self, x: f32, y: f32) {
+        if self.detached || self.on_scrollbar() {
+            return;
+        }
+        let Some(mut d) = self.drag.take() else {
+            return;
+        };
+        if d.path.is_some() {
+            self.resolve_for_input();
+            let steps = self.drag_steps(&d, x, y);
+            if let Some(p) = &mut d.path {
+                p.point(steps);
+            }
+        }
+        d.motion.moved((x, y));
+        if let Some(ink) = self
+            .feedback
+            .drag(d.finger)
+            .and_then(|part| part.ink.as_mut())
+        {
+            let changed = ink.push((x, y));
+            self.feedback.inked.extend(changed);
+        }
+        self.drag = Some(d);
+    }
+
     /// The text field at CSS pixel (`x`, `y`) in the current layout, if any.
     fn text_field_at(&self, x: f32, y: f32) -> Option<NodeId> {
         let (x, y) = self.page(x, y);
