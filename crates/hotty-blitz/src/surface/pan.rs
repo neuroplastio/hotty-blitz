@@ -211,12 +211,11 @@ impl Surface {
             }
         }
         // What paints over the box stays where it is, but the move took
-        // what it showed along: both are painted again.
+        // what it showed along: both are painted again, as one rectangle.
         let d = Vec2::new(by.0 as f64, by.1 as f64);
         let over: Vec<Rect> = tops
             .iter()
-            .flat_map(|r| [*r, *r + d])
-            .filter_map(|r| to_rect(r.inflate(1.0, 1.0).intersect(clip.expand())))
+            .filter_map(|r| to_rect(r.union(*r + d).inflate(1.0, 1.0).intersect(clip.expand())))
             .collect();
         // Worth it only where the box covers more than the move uncovers:
         // as usual, its old and new extents are painted.
@@ -314,7 +313,7 @@ fn overlaps(a: KRect, b: KRect) -> bool {
 fn translated(old: &ComputedValues, new: &ComputedValues) -> Option<bool> {
     macro_rules! same {
         ($($get:ident),*) => {
-            $(if old.$get() != new.$get() {
+            $(if !std::ptr::eq(old.$get(), new.$get()) && old.$get() != new.$get() {
                 return None;
             })*
         };
@@ -345,7 +344,7 @@ fn translated(old: &ComputedValues, new: &ComputedValues) -> Option<bool> {
         return None;
     }
     let (a, b) = (old.get_box(), new.get_box());
-    if a == b {
+    if std::ptr::eq(a, b) || a == b {
         return Some(false);
     }
     let mut c = b.clone();
@@ -1002,7 +1001,7 @@ mod tests {
         for scale in [1.0, 1.6, 2.0] {
             let doc = canvas("");
             let runs = drag(scale, &doc, MOVES);
-            let area = 800 * 480;
+            let area = (800.0 * 480.0 * scale * scale) as u64;
             // The first move starts the drag, which marks the element.
             for (i, &(shifted, px)) in runs.iter().enumerate().skip(1) {
                 assert!(shifted, "scale {scale}: move {i} painted as usual");
@@ -1022,12 +1021,13 @@ mod tests {
     fn a_move_paints_what_it_uncovered_and_the_bar_over_the_canvas() {
         let runs = drag(1.0, &canvas(""), &[(390.0, 300.0), (380.0, 300.0)]);
         // A strip 10 pixels wide down the canvas, and the bar, a pixel
-        // wider for its edges, where it is and where the move took it.
-        let strip = 10 * 400;
-        let bar = 302 * 38;
+        // wider for its edges, from where it is to where the move took it,
+        // each with a blit's margin of 8 pixels.
+        let strip = (10 + 16) * (400 + 16);
+        let bar = (300 + 10 + 2 + 16) * (36 + 2 + 16);
         let (shifted, px) = runs[1];
         assert!(shifted);
-        assert_eq!(px, strip + 2 * bar);
+        assert_eq!(px, strip + bar);
     }
 
     #[test]

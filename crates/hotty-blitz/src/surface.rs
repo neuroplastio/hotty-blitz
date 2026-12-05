@@ -2210,8 +2210,21 @@ impl Surface {
             let margin = (8.0 * scale).ceil();
             let mut rects = if shifted.is_some() {
                 // The panned element's extents are the clip, which the
-                // move covers: only what it left is painted.
+                // move covers: only what it left is painted, with the
+                // margin a blit's strips get, for ink past a box's edge.
                 self.damage.clear();
+                uncovered = std::mem::take(&mut uncovered)
+                    .into_iter()
+                    .filter_map(|r| {
+                        paint::DevRect {
+                            x0: r.x as f64,
+                            y0: r.y as f64,
+                            x1: (r.x + r.w) as f64,
+                            y1: (r.y + r.h) as f64,
+                        }
+                        .to_rect(margin, w, h)
+                    })
+                    .collect();
                 Vec::new()
             } else {
                 self.damage.take(&self.doc, scale, w, h, margin)
