@@ -2140,6 +2140,18 @@ impl Host {
     }
 
     pub fn take_events(&mut self) -> Vec<Effect> {
+        // What is owed names surfaces that may be away painting: each
+        // comes home first, or what is owed to it would find no surface.
+        let named: Vec<String> = self
+            .owed_surface()
+            .into_iter()
+            .chain(self.fits.iter().map(|(name, _)| name.clone()))
+            .chain(self.views.iter().map(|(name, _)| name.clone()))
+            .filter(|name| self.away.contains_key(name))
+            .collect();
+        for name in named {
+            self.home(&name);
+        }
         let input = self.take_input();
         let lost = std::mem::take(&mut self.lost);
         let owed = std::mem::take(&mut self.owed);
@@ -4377,6 +4389,50 @@ mod away_tests {
         let mut out = Vec::new();
         h.render_dirty(&mut |name, f, _| out.push((name.to_string(), f.width, f.height)));
         out
+    }
+
+    #[test]
+    fn a_wheel_owed_while_its_surface_paints_away_reaches_the_program() {
+        let mut h = host();
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<body style='margin:0'><div id=w data-on=wheel style='height:100px'><p id=p>a</p></div></body>",
+        );
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")],
+            b"",
+        );
+        assert_eq!(sizes(&mut h), vec![("x".to_string(), 100, 100)]);
+        h.take_events();
+        // A wheel's notch over the element: its event is owed to the next
+        // frame.
+        let out = h.scroll(
+            "x",
+            &ScrollInput {
+                x: 20.0,
+                y: 20.0,
+                dy: 3.0,
+                unit: ScrollUnit::Lines,
+                ..ScrollInput::default()
+            },
+        );
+        assert!(out.taken);
+        // Slow, and changed: the frame's render sends it away to paint.
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        let ops = rmp_serde::to_vec_named(&serde_json::json!({
+            "ops": [{"op": "text", "t": "p", "v": "b"}]
+        }))
+        .unwrap();
+        send(&mut h, &[("a", "delta"), ("s", "x")], &ops);
+        assert_eq!(sizes(&mut h), vec![]);
+        assert!(h.away.contains_key("x"));
+        // The frame's events still carry the wheel.
+        let wheel = h.take_events().iter().any(|e| {
+            matches!(e, Effect::Reply(b) if b.windows(7).any(|w| w == b"e=wheel"))
+        });
+        assert!(wheel, "the owed wheel went missing while the surface was away");
     }
 
     #[test]

@@ -1542,6 +1542,11 @@ impl Host {
                 .is_some_and(|g| g.pending.is_some())
     }
 
+    /// The surface the owed wheel is for.
+    pub(crate) fn owed_surface(&self) -> Option<String> {
+        self.wheel_sum.as_ref().map(|w| w.surface.clone())
+    }
+
     pub(crate) fn take_input(&mut self) -> Vec<Effect> {
         let mut effects: Vec<Effect> = self.flush_wheel().into_iter().collect();
         if let Some(g) = self.recogniser.as_mut()
