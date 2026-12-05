@@ -5950,7 +5950,15 @@ impl Surface {
             }
             if dragging {
                 // The text whose highlight changed, and a text field's own
-                // selection (a drag inside the focused field).
+                // selection (a drag inside the focused field). A focused
+                // element that is no field has none.
+                let focused = focused.filter(|&f| {
+                    self.doc.get_node(f).is_some_and(|n| {
+                        n.is_editing_host()
+                            || n.element_data()
+                                .is_some_and(|e| e.text_input_data().is_some())
+                    })
+                });
                 let now = self.doc.get_text_selection_ranges();
                 let changed: Vec<NodeId> = selected
                     .iter()
