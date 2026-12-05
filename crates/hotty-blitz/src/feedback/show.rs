@@ -88,7 +88,7 @@ fn attribute(name: &str) -> QualName {
 
 impl Feedback {
     /// What each element should show: its parts' transforms composed.
-    fn wanted(&self) -> BTreeMap<String, Shown> {
+    fn wanted(&self, scale: f64) -> BTreeMap<String, Shown> {
         let mut elements: BTreeMap<&str, Sum> = BTreeMap::new();
         for part in &self.parts {
             let Sum {
@@ -125,7 +125,20 @@ impl Feedback {
                 let mut set = |name: &str, value: String| {
                     shown.properties.insert(name.into(), value);
                 };
+                // A pan alone, while it moves, is shown in whole device
+                // pixels, as a browser scrolls: the next frame can then move
+                // the last one's pixels (`surface/pan.rs`). At rest it shows
+                // where the pointer or the coast put it.
+                let whole = moved.origin.is_none()
+                    && !gesture
+                    && scale > 0.0
+                    && shown.attributes.contains_key("data-hotty-moving");
                 for (name, v) in TRANSLATE.into_iter().zip(moved.translate()) {
+                    let v = if whole {
+                        (v * scale).round() / scale
+                    } else {
+                        v
+                    };
                     set(name, css_number(v));
                 }
                 if let Some(origin) = moved.origin {
@@ -163,7 +176,7 @@ impl Feedback {
         if self.parts.is_empty() && self.shown.is_empty() {
             return false;
         }
-        let mut wanted = self.wanted();
+        let mut wanted = self.wanted(scale);
         for (id, shown) in &mut wanted {
             shown.node = doc.get_element_by_id(id);
         }

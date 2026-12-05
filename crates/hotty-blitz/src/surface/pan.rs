@@ -1031,13 +1031,20 @@ mod tests {
     }
 
     #[test]
-    fn a_move_by_part_of_a_device_pixel_paints_as_usual() {
-        let runs = drag(
-            1.0,
-            &canvas(""),
-            &[(390.0, 300.0), (380.5, 300.0), (371.0, 300.25)],
-        );
-        assert!(runs.iter().all(|r| !r.0), "{runs:?}");
+    fn a_move_by_part_of_a_device_pixel_shows_whole_ones_and_moves_pixels() {
+        for scale in [1.0, 1.6] {
+            let runs = drag(
+                scale,
+                &canvas(""),
+                &[
+                    (390.0, 300.0),
+                    (380.5, 300.0),
+                    (371.3, 300.25),
+                    (365.7, 290.6),
+                ],
+            );
+            assert!(runs.iter().skip(1).all(|r| r.0), "{runs:?}");
+        }
     }
 
     #[test]
