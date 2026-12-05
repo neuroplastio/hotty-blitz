@@ -319,7 +319,11 @@ impl Event {
         {
             e.pointer = kind.to_string();
         }
-        hotty::host::encode_event(&e).into_bytes()
+        let version = match self.detail {
+            Some(body::Detail::Gesture { angle: true, .. }) => "0.11",
+            _ => hotty::VERSION,
+        };
+        hotty::host::encode_event_in(&e, version).into_bytes()
     }
 }
 
@@ -366,6 +370,15 @@ impl Stamp {
             at: std::time::Instant::now(),
             time: p.time,
             pressure: p.pressure.filter(|_| p.device == Device::Pen),
+        }
+    }
+
+    /// The milliseconds from `press` to this: on the device's clock where
+    /// it timed both, else on the host's.
+    pub fn ms_since(&self, press: &Stamp) -> i64 {
+        match (press.time, self.time) {
+            (Some(t0), Some(t)) => i64::from(t.wrapping_sub(t0)),
+            _ => self.at.saturating_duration_since(press.at).as_millis() as i64,
         }
     }
 }

@@ -1,4 +1,4 @@
-//! hotty 0.10's input past what the conformance vectors reach (SPEC §9.1,
+//! hotty's input past what the conformance vectors reach (SPEC §9.1,
 //! §9.8, §9.9): a touchpad's pinch whose centre moves, a finger lost in
 //! the middle of a gesture, a scroll's end phase, and the media features
 //! of the device's pointers (§8).
@@ -30,7 +30,7 @@ fn cmd(pairs: &[(&str, &str)], payload: &str) -> Message {
     Message::new(pairs.iter().copied().collect(), payload.as_bytes().to_vec())
 }
 
-/// A 0.10 or 0.11 session (`v`) with surface x, 30×8 cells, showing `body`.
+/// A 0.11 or 0.12 session (`v`) with surface x, 30×8 cells, showing `body`.
 fn session(v: &str, body: &str) -> Host {
     let mut h = host();
     h.handle(&cmd(&[("a", "q"), ("v", v)], ""));
@@ -64,10 +64,17 @@ fn events(h: &mut Host, effects: Vec<Effect>) -> Vec<(String, String, Value)> {
                 if let Output::Command(c) = o
                     && c.get("a") == Some("ev")
                 {
+                    // A gesture's travel and origin (SPEC §9.8) are the
+                    // shared vectors' to check.
+                    let mut detail = body(&c.payload);
+                    if let Some(d) = detail.as_object_mut() {
+                        d.remove("translation");
+                        d.remove("origin");
+                    }
                     out.push((
                         c.get("e").unwrap_or("").to_string(),
                         c.get("t").unwrap_or("").to_string(),
-                        body(&c.payload),
+                        detail,
                     ));
                 }
             });
@@ -128,7 +135,7 @@ const CANVAS: &str = "<div id=g data-on='gesture wheel' data-steps='20 4' \
 
 #[test]
 fn a_touchpads_pinch_is_a_gesture_whose_centre_moves_where_the_platform_says() {
-    let mut h = session("0.10", CANVAS);
+    let mut h = session("0.11", CANVAS);
     let (taken, ev) = pinch(&mut h, PinchPhase::Begin, 1.0, 0.0, (0.0, 0.0));
     assert!(taken);
     // The kind of pointer first, a touchpad's being the mouse's.
@@ -191,14 +198,14 @@ fn a_touchpads_pinch_is_a_gesture_whose_centre_moves_where_the_platform_says() {
         )]
     );
     // Over no element with `gesture`, it is the terminal's.
-    let mut h = session("0.10", "<div id=n style='width:200px;height:80px'></div>");
+    let mut h = session("0.11", "<div id=n style='width:200px;height:80px'></div>");
     assert!(!pinch(&mut h, PinchPhase::Begin, 1.0, 0.0, (0.0, 0.0)).0);
     assert!(!pinch(&mut h, PinchPhase::Update, 2.0, 0.0, (0.0, 0.0)).0);
 }
 
 #[test]
 fn a_finger_lost_in_a_gesture_ends_it_and_is_gone() {
-    let mut h = session("0.10", CANVAS);
+    let mut h = session("0.11", CANVAS);
     // A first finger where nothing drags: the terminal's, to scroll with.
     assert_eq!(
         finger(&mut h, 7, Phase::Down, (25.0, 30.0)).0,
@@ -239,7 +246,7 @@ fn a_finger_lost_in_a_gesture_ends_it_and_is_gone() {
     );
     // Then a finger is a first finger again, numbered 0.
     let mut h = session(
-        "0.10",
+        "0.11",
         "<div id=d data-on=drag style='touch-action:none;width:200px;height:80px'></div>",
     );
     finger(&mut h, 3, Phase::Down, (15.0, 10.0));
@@ -292,7 +299,7 @@ fn scroll(
 #[test]
 fn a_scrolls_end_phase_ends_the_gesture_an_element_took() {
     let doc = format!("{CANVAS}<div id=o style='left:0;top:80px;width:300px;height:400px'>o</div>");
-    let mut h = session("0.10", &doc);
+    let mut h = session("0.11", &doc);
     let (taken, ev) = scroll(&mut h, ScrollPhase::Begin, 3.0, (15.0, 10.0));
     assert!(taken);
     assert_eq!(ev[0].0, "pointer");
@@ -357,7 +364,7 @@ fn the_media_features_follow_the_devices_pointers() {
     let doc = "<style>html{background:#000}\
         @media (pointer: coarse) and (hover: none) {html{background:#f00}}\
         @media (any-pointer: coarse) and (pointer: fine) {html{background:#0f0}}</style>";
-    let mut h = session("0.10", doc);
+    let mut h = session("0.11", doc);
     let pixel = |h: &mut Host| {
         let mut got = None;
         h.render_dirty(&mut |_, f, _| got = Some((f.rgba[0], f.rgba[1], f.rgba[2])));
@@ -408,10 +415,7 @@ fn pressing(v: &str, body: &str) -> Host {
 fn a_taps_press_carries_its_steps_in_an_element_with_data_steps() {
     let doc = "<div id=c data-on=drag data-steps='20 8' \
                style='touch-action:none;width:200px;height:80px'></div>";
-    for (v, want) in [
-        ("0.11", (json!(6), json!(3))),
-        ("0.10", (Value::Null, Value::Null)),
-    ] {
+    for (v, want) in [("0.11", (json!(6), json!(3)))] {
         let mut h = pressing(v, doc);
         finger(&mut h, 1, Phase::Down, (55.0, 30.0));
         let (_, ev) = finger(&mut h, 1, Phase::Up, (55.0, 30.0));

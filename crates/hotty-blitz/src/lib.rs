@@ -10,6 +10,7 @@ mod away;
 pub mod body;
 pub mod delta;
 mod edit;
+mod feedback;
 pub mod fetch;
 pub mod ffi;
 mod fingers;
@@ -41,16 +42,16 @@ pub use input::{
     Pointers, ScrollInput, ScrollPhase, ScrollUnit, Touch, TouchOutcome, TouchPhase, WheelOutcome,
 };
 pub use menu::{MENU, Shown};
-pub use surface::{Damage, Frame, Timings};
+pub use surface::{Damage, Frame, Look, Timings};
 
 /// The hotty version this host speaks, the highest of the two it speaks
 /// (SPEC §4, §15): the one a package's MAJOR.MINOR names (gov P-5 rule 6),
 /// and the one a session is in until a query says otherwise. It is a string
 /// literal on one line, which hottyterm's scripts/versions.sh reads; a test
-/// holds it to the hotty crate's, which also lists the lower one it speaks
-/// ([`hotty::VERSIONS`]: 0.10 and 0.11, HOST.md §5). A query that lists
-/// neither is answered with `EVERSION`.
-pub const VERSION: &str = "0.11";
+/// holds it to the hotty crate's, which also lists the lower ones it speaks
+/// ([`hotty::VERSIONS`]: 0.11 and 0.12, HOST.md §5). A query that
+/// lists none of them is answered with `EVERSION`.
+pub const VERSION: &str = "0.12";
 
 /// The most bytes one command's payload decodes to, after base64 and zlib
 /// (SPEC §3.4): what the capabilities report as `limits.message` (§13). A
@@ -355,6 +356,9 @@ pub struct Host {
     version: &'static str,
     /// `caps` events that settings changed, for [`Host::take_events`].
     owed: Vec<Effect>,
+    /// The events whose rounds the hold follows, of surfaces rendering
+    /// away.
+    went: Vec<feedback::Sent>,
     /// The surfaces a `move` went to since the last render, and the latest
     /// of those after it, which wait for the next (SPEC §9.4).
     moves_sent: BTreeSet<String>,
@@ -623,15 +627,28 @@ fn pans_along(dx: f32, dy: f32, pans: (bool, bool)) -> bool {
 }
 
 /// A wheel gesture: a wheel's notches, or a touchpad's scroll and its
-/// momentum, as long as they come within [`GESTURE`] of each other.
+/// momentum, as long as they come within [`GESTURE`] of each other; or a
+/// finger's pan, until it ends.
 struct Gesture {
     route_x: Option<(String, scroll::Route)>,
     route_y: Option<(String, scroll::Route)>,
     scrolled: BTreeSet<String>,
     at: std::time::Instant,
+    /// A finger's pan under way: it ends when the platform says, not when
+    /// the finger holds still.
+    held: bool,
 }
 
 impl Gesture {
+    /// When it ends if nothing more scrolls: never of itself while held.
+    fn ends(&self) -> Option<std::time::Instant> {
+        (!self.held).then(|| self.at + GESTURE)
+    }
+
+    fn live(&self, now: std::time::Instant) -> bool {
+        self.ends().is_none_or(|end| now < end)
+    }
+
     fn slot(&mut self, axis: scroll::Axis) -> &mut Option<(String, scroll::Route)> {
         match axis {
             scroll::Axis::X => &mut self.route_x,
@@ -663,7 +680,7 @@ const GESTURE: std::time::Duration = std::time::Duration::from_millis(150);
 fn scrolling(gesture: &Option<Gesture>, surface: &str, now: std::time::Instant) -> bool {
     gesture
         .as_ref()
-        .is_some_and(|g| g.scrolls(surface) && now < g.at + GESTURE)
+        .is_some_and(|g| g.scrolls(surface) && g.live(now))
 }
 
 /// When the `view` that `s`, named `surface`, owes (SPEC §9.5) can be found:
@@ -679,10 +696,17 @@ fn view_rest(
     if !(s.placed && s.view_due) || s.scroll_held() {
         return None;
     }
-    Some(match gesture {
-        Some(g) if g.scrolls(surface) => (g.at + GESTURE).max(now),
-        _ => now,
-    })
+    // While the host's feedback moves it, the release or the coast's rest
+    // draws it again; a wheel's has a known end.
+    let after = match s.feedback_motion(now) {
+        Some(None) => return None,
+        Some(Some(end)) => end,
+        None => now,
+    };
+    match gesture {
+        Some(g) if g.scrolls(surface) => g.ends().map(|end| end.max(after)),
+        _ => Some(after),
+    }
 }
 
 /// When the wheel gesture that scrolled `s`, named `surface`, comes to rest
@@ -697,10 +721,10 @@ fn wheel_rest_at(
     if !s.wheel_owed() {
         return None;
     }
-    Some(match gesture {
-        Some(g) if g.scrolls(surface) => (g.at + GESTURE).max(now),
-        _ => now,
-    })
+    match gesture {
+        Some(g) if g.scrolls(surface) => g.ends().map(|end| end.max(now)),
+        _ => Some(now),
+    }
 }
 
 /// `HOTTY_FRAME_LOG=<file>`: one tab-separated line per rendered surface,
@@ -793,6 +817,7 @@ impl Host {
             heard: None,
             version: VERSION,
             owed: Vec::new(),
+            went: Vec::new(),
             moves_sent: BTreeSet::new(),
             moves_owed: BTreeMap::new(),
             moves_at: None,
@@ -830,6 +855,9 @@ impl Host {
             ("count", self.counts),
             ("menu", self.keys.menus),
             ("backdrop", self.backdrops),
+            // Local feedback (SPEC §9.11), which a session before 0.12
+            // does not have.
+            ("feedback", self.v012()),
         ];
         Heard {
             cellcss: cellcss(&self.config.metrics),
@@ -1485,6 +1513,10 @@ impl Host {
             if s.placed && !s.unseen {
                 enter(&mut self.working, name);
                 s.advance(now);
+                let mut events = s.reaim();
+                events.extend(s.rest_wheels(now));
+                self.owed
+                    .extend(events.into_iter().map(|e| Effect::Reply(e.encode(name))));
             }
         }
     }
@@ -1576,7 +1608,7 @@ impl Host {
             let version = self.version;
             let all = self.reset();
             self.version = version;
-            self.inlet.lock().pacer.set_session(self.v011());
+            self.inlet.lock().pacer.set_session(self.version);
             self.lost.extend(all);
             None
         }
@@ -1838,7 +1870,7 @@ impl Host {
         self.costs.insert(name.to_string(), b.cost);
         self.own_renderers.insert(name.to_string(), b.renderers);
         let mut surface = b.surface;
-        surface.v011 = self.v011();
+        surface.v012 = self.v012();
         // What changed while it was away (Host::set_pointers).
         surface.set_media(self.media());
         self.surfaces.insert(name.to_string(), surface);
@@ -2238,7 +2270,16 @@ impl Host {
     fn handle_command(&mut self, cmd: &Message) -> Vec<Effect> {
         let mut effects = Vec::new();
         let mut failed = None;
+        self.follow_rounds();
         let result = self.dispatch(cmd, &mut effects, &mut failed);
+        // What the command answers is applied: what the host showed for it
+        // goes with the same frame (SPEC §9.11).
+        if let Ok(Some(answer)) = hotty::host::answer_of(cmd)
+            && let Some(name) = &answer.surface
+            && let Some(s) = self.surfaces.get_mut(name.as_str())
+        {
+            s.answered(answer.ack);
+        }
         // Without `q`, a command is answered only with an error, unless it
         // has `n` or is a query (SPEC §3.5, §3.6).
         let quiet = hotty::host::quiet_of(cmd);
@@ -2271,6 +2312,28 @@ impl Host {
         effects
     }
 
+    /// Tells each surface which of its events went, in which rounds.
+    fn follow_rounds(&mut self) {
+        self.went.extend(self.inlet.lock().pacer.take_sent());
+        let (surfaces, away) = (&mut self.surfaces, &self.away);
+        self.went.retain(|e| match surfaces.get_mut(&e.surface) {
+            Some(s) => {
+                s.event_went(e);
+                false
+            }
+            None => away.contains_key(&e.surface),
+        });
+    }
+
+    /// What the host shows on the element with id `id` of surface `name`
+    /// (SPEC §9.11), for a test: see `Surface::look`.
+    #[doc(hidden)]
+    pub fn look(&mut self, name: &str, id: &str, properties: &[String]) -> Option<surface::Look> {
+        self.home(name);
+        enter(&mut self.working, name);
+        self.surfaces.get_mut(name)?.look(id, properties)
+    }
+
     /// Does what a command asks. `failed` is the index of the op of a delta
     /// that an error names (SPEC §6.1).
     fn dispatch(
@@ -2293,11 +2356,8 @@ impl Host {
             }
             Ok(s)
         };
-        // An `ack` that is no count refuses the whole command (SPEC §9.10);
-        // a 0.10 session does not know the key.
-        if self.v011()
-            && let Err(e) = hotty::host::answer_of(cmd)
-        {
+        // An `ack` that is no count refuses the whole command (SPEC §9.10).
+        if let Err(e) = hotty::host::answer_of(cmd) {
             return Err(("EINVAL", e.detail));
         }
         match cmd.action() {
@@ -2312,12 +2372,25 @@ impl Host {
                     return Err(("EVERSION", hotty::VERSIONS.join(",")));
                 };
                 self.version = v;
-                self.inlet.lock().pacer.set_session(self.v011());
+                let mut pacer = self.inlet.lock();
+                pacer.pacer.set_session(self.version);
+                let paced: Vec<String> = self
+                    .surfaces
+                    .keys()
+                    .filter(|name| !pacer.pacer.paced(name))
+                    .cloned()
+                    .collect();
+                drop(pacer);
+                for name in paced {
+                    if let Some(s) = self.surfaces.get_mut(&name) {
+                        s.set_paced(false);
+                    }
+                }
                 // Each query starts the session's `pointer` again (SPEC §9).
                 self.pointer_heard = Some(None);
-                let v011 = self.v011();
+                let v012 = self.v012();
                 for s in self.surfaces.values_mut() {
-                    s.v011 = v011;
+                    s.v012 = v012;
                 }
                 let now = self.snapshot();
                 self.heard = Some(now.clone());
@@ -2380,7 +2453,8 @@ impl Host {
                             // A new document ends every drag under way, each
                             // finger's (SPEC §9.1), unless it detaches the
                             // surface (§5.5).
-                            for e in old.cancel_drags() {
+                            // And stops every coast (§9.11).
+                            for e in old.cut_coasts().into_iter().chain(old.cancel_drags()) {
                                 if !detached {
                                     effects.push(Effect::Reply(e.encode(&name)));
                                 }
@@ -2435,7 +2509,8 @@ impl Host {
                 s.placed = placed;
                 s.backdrop = backdrop;
                 s.window = window;
-                s.v011 = self.v011();
+                s.v012 = self.v012();
+                s.paced = self.inlet.lock().pacer.paced(&name);
                 s.presses = presses;
                 s.fit = fit;
                 // `hover` goes on from what the program last heard (SPEC §9.4),
@@ -2533,10 +2608,13 @@ impl Host {
                     Some("0") => s.hover = None,
                     _ => {}
                 }
-                // `pace` belongs to the surface too (SPEC §9.10): a key a
-                // 0.10 session does not know.
+                // `pace` belongs to the surface too (SPEC §9.10).
                 if let Some(on) = hotty::host::placement_of(cmd).ok().and_then(|p| p.pace) {
-                    self.inlet.lock().pacer.set_paced(&name, on);
+                    let mut inlet = self.inlet.lock();
+                    inlet.pacer.set_paced(&name, on);
+                    let paced = inlet.pacer.paced(&name);
+                    drop(inlet);
+                    s.set_paced(paced);
                 }
                 s.set_dirty();
                 effects.push(Effect::Place {
@@ -2660,8 +2738,7 @@ impl Host {
             }
             // An answer and nothing else (SPEC §9.10): its `ack`, which the
             // pacer heard, to a surface that is there or to the stream.
-            // Unknown in a 0.10 session.
-            "ready" if self.v011() => {
+            "ready" => {
                 if cmd.get("s").is_some() {
                     let name = surface_name()?;
                     if !self.surfaces.contains_key(name) && !self.away.contains_key(name) {
@@ -2737,10 +2814,7 @@ impl Host {
                     .collect();
                 // Paced repeats belong to the screen, as `take` does
                 // (SPEC §10.6).
-                self.inlet
-                    .lock()
-                    .pacer
-                    .set_edit(names.clone(), take.pace && self.v011());
+                self.inlet.lock().pacer.set_edit(names.clone(), take.pace);
                 effects.push(Effect::Edit(names));
                 Ok((Vec::new(), None))
             }
@@ -3485,7 +3559,8 @@ impl Host {
         let scale = self.config.metrics.scale;
         let (cx, cy) = (x / scale, y / scale);
         let mut gesture = match self.gesture.take() {
-            Some(g) if now.duration_since(g.at) < GESTURE => g,
+            // A pan under way takes only more of itself.
+            Some(g) if g.live(now) && (pan || !g.held) => g,
             _ => {
                 for (name, s) in self.surfaces.iter_mut().filter(|(_, s)| s.wheel_owed()) {
                     enter(&mut self.working, name);
@@ -3498,6 +3573,7 @@ impl Host {
                     route_y: None,
                     scrolled: BTreeSet::new(),
                     at: now,
+                    held: false,
                 }
             }
         };

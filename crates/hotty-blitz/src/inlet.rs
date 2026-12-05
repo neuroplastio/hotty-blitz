@@ -86,12 +86,12 @@ impl Inlet {
         delta
     }
 
-    /// Whether `c` is an `a=ready` the host would reply nothing to: in a
-    /// 0.11 session, with a well-formed `ack`, to the stream or to a
+    /// Whether `c` is an `a=ready` the host would reply nothing to: with a
+    /// well-formed `ack`, to the stream or to a
     /// surface that is there, asking for no reply but an error (SPEC §3.6,
     /// §9.10).
     fn only_answers(&self, c: &Message) -> bool {
-        if c.action() != "ready" || !self.pacer.v011() || hotty::host::answer_of(c).is_err() {
+        if c.action() != "ready" || hotty::host::answer_of(c).is_err() {
             return false;
         }
         match hotty::host::quiet_of(c) {

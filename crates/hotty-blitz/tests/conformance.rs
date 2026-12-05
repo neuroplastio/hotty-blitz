@@ -13,6 +13,7 @@ use hotty_blitz::{
     PinchInput, PinchPhase, PointerInput, PointerKind, ScrollInput, ScrollPhase, ScrollUnit, Touch,
 };
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 /// Where the vectors' mouse is (pointer steps): on a surface, at a pixel
 /// from its top left. The runner is the terminal: while the button is down
@@ -44,6 +45,15 @@ struct Mouse {
     /// The edit commands the program took (`a=edit`, SPEC §10.6), which
     /// the runner keeps as a terminal does.
     taken: Vec<String>,
+    /// A wheel step left its gesture going (`"rest": false`).
+    wheeling: bool,
+    /// The element each finger drags, by its `finger` (null for a mouse).
+    dragged: std::collections::BTreeMap<String, String>,
+    /// Each element's last `dragend`'s `translation` and `velocity`, which
+    /// a Look's `{"rest": r}` is measured from.
+    thrown: std::collections::BTreeMap<String, ([f64; 2], [f64; 2])>,
+    /// The vector requires `"feedback"`.
+    feedback: bool,
     /// The runner offers keys as pressed, then as bytes (`"pressed"`).
     pressed: bool,
     /// The program has the terminal report the mouse's buttons (`CSI ?
@@ -206,10 +216,43 @@ fn same_points(got: &Value, want: &Value) -> bool {
 /// A detail's value against the vector's (conformance/README): equal as
 /// values, each of its type; a float within 1% of the vector's, or 0.01
 /// under 1; a wheel's `dx` and `dy` written in cells.
+fn two_floats(v: &Value) -> bool {
+    v.as_array()
+        .is_some_and(|v| v.len() == 2 && v.iter().all(Value::is_f64))
+}
+
 fn same_detail(e: &str, got: &Value, want: &Value) -> bool {
     let (Some(g), Some(w)) = (got.as_object(), want.as_object()) else {
         return got == want;
     };
+    // `null` is a field the event must not have.
+    let mut w = w.clone();
+    for key in ["translation", "velocity", "origin", "offset", "to"] {
+        if w.get(key).is_some_and(Value::is_null) {
+            if g.contains_key(key) {
+                return false;
+            }
+            w.remove(key);
+        }
+    }
+    // What a vector leaves out of where and how fast is the runner's own:
+    // two floats, and not compared.
+    let own: &[&str] = match e {
+        "dragend" => &["translation", "velocity"],
+        "gestureend" => &["translation", "origin"],
+        "wheelend" | "coastcancel" => &["translation"],
+        "wheel" => &["offset"],
+        _ => &[],
+    };
+    let mut g = g.clone();
+    for &key in own {
+        if !w.contains_key(key)
+            && let Some(t) = g.remove(key)
+            && !two_floats(&t)
+        {
+            return false;
+        }
+    }
     if g.len() != w.len() {
         return false;
     }
@@ -224,6 +267,21 @@ fn same_detail(e: &str, got: &Value, want: &Value) -> bool {
         };
         if k == "pts" {
             return same_points(gv, wv);
+        }
+        // Written in cells, as a wheel's `by` is.
+        if matches!(k.as_str(), "translation" | "origin" | "offset") {
+            let (Some(a), Some(b)) = (gv.as_array(), wv.as_array()) else {
+                return false;
+            };
+            return a.len() == 2
+                && b.len() == 2
+                && a.iter()
+                    .zip(b)
+                    .zip([cellcss.0, cellcss.1])
+                    .all(|((a, b), cell)| {
+                        a.is_f64()
+                            && (a.as_f64().unwrap() - b.as_f64().unwrap() * cell).abs() <= 1.0
+                    });
         }
         match (gv.as_f64(), wv.as_f64()) {
             (Some(a), Some(b)) if wv.is_f64() && gv.is_f64() => {
@@ -342,7 +400,14 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
             PointerKind::Move
         }
         "down" => PointerKind::Down,
-        "up" => PointerKind::Up,
+        "up" => {
+            match step.get("moving").and_then(Value::as_bool) {
+                Some(true) => std::thread::sleep(Duration::from_millis(8)),
+                Some(false) => std::thread::sleep(Duration::from_millis(130)),
+                None => {}
+            }
+            PointerKind::Up
+        }
         "wheel" => return wheel_step(host, mouse, step),
         // Out of the terminal's window: the host loses the pointer.
         "leave" => {
@@ -466,7 +531,34 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
             return Err(format!("mouse: want {want}, got {got}"));
         }
     }
-    check_events(step, &events(&from_host(&sent)?))
+    let got = from_host(&sent)?;
+    record(mouse, &got);
+    check_events(step, &events(&got))
+}
+
+/// Keeps where and how fast each `dragend` says its element was let go.
+fn record(mouse: &mut Mouse, got: &[Message]) {
+    for m in got {
+        let e = m.get("e").unwrap_or("");
+        if e != "dragstart" && e != "dragend" {
+            continue;
+        }
+        let Ok(body) = rmp_serde::from_slice::<Value>(&m.payload) else {
+            continue;
+        };
+        let finger = body["finger"].to_string();
+        if e == "dragstart" {
+            let element = m.get("t").unwrap_or("").to_string();
+            mouse.dragged.insert(finger, element);
+            continue;
+        }
+        let pair = |key: &str| Some([body[key][0].as_f64()?, body[key][1].as_f64()?]);
+        if let (Some(t), Some(v)) = (pair("translation"), pair("velocity"))
+            && let Some(element) = mouse.dragged.remove(&finger)
+        {
+            mouse.thrown.insert(element, (t, v));
+        }
+    }
 }
 
 /// A wheel where the mouse is, by `by` cells (positive: right and down),
@@ -527,7 +619,7 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
             (c * cw, r * ch)
         };
         let phase = match precise {
-            Some(true) if i == 0 => ScrollPhase::Begin,
+            Some(true) if i == 0 && !mouse.wheeling => ScrollPhase::Begin,
             Some(true) => ScrollPhase::Update,
             _ => ScrollPhase::None,
         };
@@ -539,13 +631,21 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
             }
         }
     }
-    // The gesture ends before the next step.
-    let end = host.scroll(&surface, &wheel(0.0, 0.0, ScrollPhase::End));
-    for e in host.pace(end.effects) {
-        if let Effect::Reply(b) = e {
-            sent.extend(b);
+    // The gesture ends before the next step, and a wheel the host shows
+    // comes to rest.
+    let rests = step.get("rest").and_then(Value::as_bool) != Some(false);
+    if rests {
+        let end = host.scroll(&surface, &wheel(0.0, 0.0, ScrollPhase::End));
+        for e in host.pace(end.effects) {
+            if let Effect::Reply(b) = e {
+                sent.extend(b);
+            }
+        }
+        if mouse.feedback {
+            std::thread::sleep(Duration::from_millis(170));
         }
     }
+    mouse.wheeling = !rests;
     host.render_dirty(&mut |_, _, _| {});
     let fx = host.take_events();
     for e in host.pace(fx) {
@@ -554,7 +654,9 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
         }
     }
     check_terminal(step, terminal)?;
-    check_events(step, &events(&from_host(&sent)?))
+    let got = from_host(&sent)?;
+    record(mouse, &got);
+    check_events(step, &events(&got))
 }
 
 /// The centre of a step's cell `at`, in device pixels of its surface.
@@ -1223,7 +1325,96 @@ fn check_type(v: &Value, t: &Value, at: &str) -> Result<(), String> {
     }
 }
 
-/// Failures, one line each, so a run reports every disagreement at once.
+/// What the host shows for an element, which `inspect` never does
+/// (conformance/README, Look).
+fn look_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), String> {
+    let at = &step["look"];
+    let (s, id) = (at[0].as_str().unwrap(), at[1].as_str().unwrap());
+    host.render_dirty(&mut |_, _, _| {});
+    if step["rest"].as_bool() == Some(true) {
+        // The wheel's rest, then past any coast's and ease's.
+        std::thread::sleep(Duration::from_millis(170));
+        host.render_dirty(&mut |_, _, _| {});
+        host.animate(Instant::now() + Duration::from_secs(10));
+        host.render_dirty(&mut |_, _, _| {});
+        mouse.wheeling = false;
+    }
+    let mut sent = Vec::new();
+    let fx = host.take_events();
+    for e in host.pace(fx) {
+        if let Effect::Reply(b) = e {
+            sent.extend(b);
+        }
+    }
+    let got = from_host(&sent)?;
+    record(mouse, &got);
+    check_events(step, &events(&got))?;
+    let want = step["expect"].as_object().ok_or("look without expect")?;
+    let names: Vec<String> = want
+        .get("props")
+        .and_then(Value::as_object)
+        .map(|p| p.keys().cloned().collect())
+        .unwrap_or_default();
+    let got = host
+        .look(s, id, &names)
+        .ok_or_else(|| format!("#{id}: no such element"))?;
+    let m = Config::default().metrics;
+    for (key, want) in want {
+        match key.as_str() {
+            "props" => {
+                for (name, got) in names.iter().zip(&got.properties) {
+                    let want = &want[name];
+                    let cell = match name.as_str() {
+                        "--hotty-translate-x" | "--hotty-origin-x" => {
+                            Some(f64::from(m.cell_w) / f64::from(m.scale))
+                        }
+                        "--hotty-translate-y" | "--hotty-origin-y" => {
+                            Some(f64::from(m.cell_h) / f64::from(m.scale))
+                        }
+                        _ => None,
+                    };
+                    let number = got.as_deref().and_then(|v| v.trim().parse::<f64>().ok());
+                    let same = if let Some(rate) = want["rest"].as_f64() {
+                        let axis = usize::from(name.ends_with("-y"));
+                        mouse.thrown.get(id).zip(number).is_some_and(|((t, v), g)| {
+                            (g - (t[axis] - v[axis] / rate.ln())).abs() <= 1.0
+                        })
+                    } else {
+                        match (want.as_f64(), number) {
+                            _ if want.as_bool() == Some(true) => got.is_some(),
+                            (None, _) => want.is_null() && got.is_none(),
+                            (Some(w), Some(g)) => match cell {
+                                Some(cell) => (g - w * cell).abs() <= 1.0,
+                                None if w.abs() < 1.0 => (g - w).abs() <= 0.01,
+                                None => (g - w).abs() <= w.abs() * 0.01,
+                            },
+                            (Some(_), None) => false,
+                        }
+                    };
+                    if !same {
+                        return Err(format!("#{id} {name}: want {want}, got {got:?}"));
+                    }
+                }
+            }
+            "attrs" => {
+                for (name, want) in want.as_object().ok_or("attrs")? {
+                    let got = match name.as_str() {
+                        "aria-busy" => &got.busy,
+                        "data-hotty-moving" => &got.moving,
+                        _ => return Err(format!("#{id} attrs: {name} is not the host's")),
+                    };
+                    if want.as_str() != got.as_deref() {
+                        return Err(format!("#{id} {name}: want {want}, got {got:?}"));
+                    }
+                }
+            }
+            "ink" if want.as_bool() == Some(got.ink) => {}
+            _ => return Err(format!("#{id} {key}: want {want}, got {got:?}")),
+        }
+    }
+    Ok(())
+}
+
 fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), String> {
     if step.get("pointer").is_some() {
         pointer_step(host, mouse, step)
@@ -1345,6 +1536,8 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
                 Ok(())
             }
         }
+    } else if step.get("look").is_some() {
+        look_step(host, mouse, step)
     } else if let Some(at) = step.get("inspect") {
         let (s, id) = (at[0].as_str().unwrap(), at[1].as_str().unwrap());
         let got = host.inspect(s, id);
@@ -1372,8 +1565,8 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
 
 /// The version is the spec's (gov P-5 rule 6): the package's MAJOR.MINOR,
 /// which the capabilities send in `version`, is the highest hotty version the
-/// host speaks and the one the vectors are for. hotty 0.11 is hotty-blitz
-/// 0.11.x, which speaks 0.10 as well (HOST.md §5).
+/// host speaks and the one the vectors are for. hotty 0.12 is hotty-blitz
+/// 0.12.x, which speaks 0.11 as well (HOST.md §5).
 #[test]
 fn the_version_is_the_specs() {
     let pkg = env!("CARGO_PKG_VERSION");
@@ -1403,7 +1596,7 @@ fn protocol_vectors() {
         // hottyterm does, and hotty-blitz sends hover, scrolls, takes touch,
         // drags in steps, takes drop targets, tells `view`, keeps a history
         // for its text fields, takes a touchpad's pinch and how its fingers move,
-        // and speaks 0.10 as well.
+        // shows local feedback, and speaks 0.11 as well.
         let has = |r: &Value| {
             matches!(
                 r.as_str(),
@@ -1422,7 +1615,7 @@ fn protocol_vectors() {
                         | "drop"
                         | "view"
                         | "pressed"
-                        | "speaks-0.10"
+                        | "speaks-0.11"
                         | "pinch"
                         | "pinch-pan"
                         | "middle-paste"
@@ -1430,6 +1623,7 @@ fn protocol_vectors() {
                         | "menu-key"
                         | "control-click"
                         | "layout"
+                        | "feedback"
                 )
             )
         };
@@ -1464,6 +1658,7 @@ fn protocol_vectors() {
             pressed: requires("pressed") || requires("commands"),
             middle_paste: requires("middle-paste"),
             control_click: requires("control-click"),
+            feedback: requires("feedback"),
             ..Mouse::default()
         };
         host.set_middle_paste(mouse.middle_paste);

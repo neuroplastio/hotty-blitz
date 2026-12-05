@@ -2082,7 +2082,7 @@ mod tests {
             menu: None,
         };
         let s = c"x";
-        let q = c"a=q:n=1:v=0.10;";
+        let q = c"a=q:n=1:v=0.11;";
         unsafe { hotty_host_osc(h, q.as_ptr().cast(), q.to_bytes().len(), &fx) };
         sent.clear();
         let button = |surface: *const c_char, phase: u32, x: f32, y: f32, mods: u32| {
@@ -2168,7 +2168,7 @@ mod tests {
             unsafe { hotty_host_osc(h, body.as_ptr(), body.len(), &fx) };
             std::mem::take(unsafe { &mut *sp })
         };
-        for v in ["0.10", "0.11", "0.10,0.11"] {
+        for v in ["0.11", "0.12", "0.11,0.12"] {
             assert!(String::from_utf8_lossy(&query(v)).contains("a=ok"));
             let (taken, bytes) = press(40.0, 20.0, 0);
             assert!(taken);
@@ -2409,7 +2409,7 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].0, "gesture");
         assert_eq!(
-            (&ev[0].1["c"], &ev[0].1["scale"], &ev[0].1["angle"]),
+            (&ev[0].1["c"], &ev[0].1["scale"], &ev[0].1["rotation"]),
             (&4.into(), &0.5.into(), &90.0.into())
         );
         assert!(pinch(2, 0.5, 90.0, 0.0));

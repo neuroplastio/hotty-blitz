@@ -1056,6 +1056,8 @@ impl Tracker {
 pub(crate) struct RootBars {
     shapes: Vec<Thumb>,
     scale: f64,
+    /// Ink (SPEC §9.11), drawn under the bars.
+    ink: Vec<crate::feedback::Stroke>,
 }
 
 /// A thumb, its colour, the track behind it (with `scrollbar-color`), and
@@ -1080,7 +1082,11 @@ impl RootBars {
         let mut shapes = Vec::new();
         let root = doc.try_root_element();
         if opacity <= 0.0 || root.is_none() {
-            return RootBars { shapes, scale };
+            return RootBars {
+                shapes,
+                scale,
+                ink: Vec::new(),
+            };
         }
         let dark = doc.viewport().color_scheme == blitz_traits::shell::ColorScheme::Dark;
         let (rest, hover, active, edge) = if dark {
@@ -1141,12 +1147,30 @@ impl RootBars {
                 edge: stroke,
             });
         }
-        RootBars { shapes, scale }
+        RootBars {
+            shapes,
+            scale,
+            ink: Vec::new(),
+        }
+    }
+
+    /// With `ink` drawn over the document, under the bars.
+    pub(crate) fn over(mut self, ink: Vec<crate::feedback::Stroke>) -> RootBars {
+        self.ink = ink;
+        self
     }
 
     /// Paints them; `transform` maps device pixels of the surface into the
     /// scene.
     pub(crate) fn paint(&self, scene: &mut impl PaintScene, transform: Affine) {
+        for ink in &self.ink {
+            let line = Stroke::new(ink.width)
+                .with_caps(kurbo::Cap::Round)
+                .with_join(kurbo::Join::Round);
+            scene.push_clip_layer(Fill::NonZero, transform, &ink.clip);
+            scene.stroke(&line, transform, ink.color, None, &ink.path);
+            scene.pop_layer();
+        }
         for t in &self.shapes {
             if let Some((r, c)) = t.track {
                 scene.fill(Fill::NonZero, transform, c, None, &r);

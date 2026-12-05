@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/hotty-blitz", "crates/hotty"]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/neuroplastio/hotty-blitz"
@@ -13,7 +13,7 @@ repository = "https://github.com/neuroplastio/hotty-blitz"
 # by commit until it is published (gov P-5). Without its terminal, which
 # only programs need. To build against a checkout of hotty-rs beside this
 # one: `mise exec -- cargo build --config 'patch."https://github.com/neuroplastio/hotty-rs".hotty.path="../hotty-rs/crates/hotty"'`.
-hotty = { git = "https://github.com/neuroplastio/hotty-rs", rev = "ef4395fdd0f1c8c0a7fa0f0846dfde41992d2bb0", version = "0.11", default-features = false, features = ["zlib"] }
+hotty = { git = "https://github.com/neuroplastio/hotty-rs", rev = "ef4395fdd0f1c8c0a7fa0f0846dfde41992d2bb0", version = "0.12", default-features = false, features = ["zlib"] }
 hotty-blitz = { path = "crates/hotty-blitz" }
 
 # Blitz is pinned by commit. Upgrade in a leg of its own.
@@ -44,6 +44,11 @@ blitz-paint = { path = "../blitz/packages/blitz-paint" }
 blitz-traits = { path = "../blitz/packages/blitz-traits" }
 debug_timer = { path = "../blitz/packages/debug_timer" }
 stylo_taffy = { path = "../blitz/packages/stylo_taffy" }
+
+# hotty 0.12 is built against the hotty-rs worktree of the same branch
+# until its commit is pushed and pinned above.
+[patch."https://github.com/neuroplastio/hotty-rs"]
+hotty = { path = "../../hotty-rs/hotty-0.12/crates/hotty" }
 
 # AnyRender's renderer selects a zero-worker context for filtered scenes.
 [patch."https://github.com/DioxusLabs/anyrender"]

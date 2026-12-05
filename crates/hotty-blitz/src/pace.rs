@@ -23,20 +23,29 @@ use hotty::host::{Output, Splitter};
 use hotty::{Event, Message};
 
 use crate::Effect;
+use crate::feedback::{Sent, Went};
 use crate::trace::{self, Arg};
 
 /// The kinds a paced surface holds while its window is full (SPEC §9.10).
-const HELD: [&str; 9] = [
-    "drag", "move", "wheel", "gesture", "hover", "caret", "view", "fit", "input",
+const HELD: [&str; 10] = [
+    "drag",
+    "move",
+    "wheel",
+    "gesture",
+    "hover",
+    "caret",
+    "view",
+    "fit",
+    "input",
+    hotty::kind::AIM,
 ];
 
 /// The terminal's stream among the counts: no surface name is empty.
 const STREAM: &str = "";
 
 pub struct Pacer {
-    /// The session is 0.11's: before it nothing is paced, and `pace` and
-    /// `ack` are keys it does not know (SPEC §9.10, HOST.md §5).
-    v011: bool,
+    /// The version the session speaks, which a held event is written in.
+    version: &'static str,
     /// Each surface's count, and the stream's, paced or not.
     counts: HashMap<String, Count>,
     /// What paced surfaces and the stream hold, in the order held.
@@ -53,12 +62,15 @@ pub struct Pacer {
     /// screen is in use.
     edit: [(Vec<String>, bool); 2],
     alt: bool,
+    /// The paced surfaces' events the hold and ink follow (SPEC §9.11),
+    /// gone to the program since [`Pacer::take_sent`].
+    went: Vec<Sent>,
 }
 
 impl Default for Pacer {
     fn default() -> Self {
         Pacer {
-            v011: true,
+            version: hotty::VERSION,
             counts: HashMap::new(),
             held: Vec::new(),
             released: Vec::new(),
@@ -66,6 +78,7 @@ impl Default for Pacer {
             one: false,
             edit: Default::default(),
             alt: false,
+            went: Vec::new(),
         }
     }
 }
@@ -128,11 +141,11 @@ fn answers_query(m: &Message) -> bool {
     matches!(m.action(), "ok" | "err") && m.get("re") == Some("q")
 }
 
-fn encode(event: &Event) -> Vec<u8> {
+fn encode(event: &Event, version: &str) -> Vec<u8> {
     let mut e = event.clone();
     // Written from its fields, which merging changed, not as it came.
     e.message = Message::default();
-    hotty::host::encode_event(&e).into_bytes()
+    hotty::host::encode_event_in(&e, version).into_bytes()
 }
 
 impl Pacer {
@@ -144,11 +157,6 @@ impl Pacer {
     /// Whether the host counts surface `s`: it exists.
     pub fn knows(&self, s: &str) -> bool {
         self.counts.contains_key(s)
-    }
-
-    /// Whether the session is 0.11's.
-    pub fn v011(&self) -> bool {
-        self.v011
     }
 
     /// When what a paced surface or the stream holds may go without an
@@ -170,6 +178,11 @@ impl Pacer {
     /// Effects already paced, to go out first at the next [`Pacer::pace`].
     pub fn pass(&mut self, effects: Vec<Effect>) {
         self.released.extend(effects);
+    }
+
+    /// What went whose rounds the hold and ink follow, in the order sent.
+    pub(crate) fn take_sent(&mut self) -> Vec<Sent> {
+        std::mem::take(&mut self.went)
     }
 
     /// What answers released, up to the first effect that is not a reply.
@@ -198,17 +211,9 @@ impl Pacer {
         }
     }
 
-    /// The session's version, as a query answered it. A 0.10 session paces
-    /// nothing: what was held goes, as a round that needs no answer.
-    pub fn set_session(&mut self, v011: bool) {
-        self.v011 = v011;
-        if !v011 {
-            self.release_where(|_| true);
-            for c in self.counts.values_mut() {
-                c.paced = None;
-            }
-            self.edit = Default::default();
-        }
+    /// The session's version, as a query answered it.
+    pub fn set_session(&mut self, version: &'static str) {
+        self.version = version;
     }
 
     /// Everything starts again: a full reset, or the program's session
@@ -238,9 +243,6 @@ impl Pacer {
     /// for answers; off, what it holds goes at once, as a round that needs
     /// no answer, and nothing is held after.
     pub fn set_paced(&mut self, s: &str, on: bool) {
-        if !self.v011 {
-            return;
-        }
         let Some(c) = self.counts.get_mut(s) else {
             return;
         };
@@ -264,7 +266,6 @@ impl Pacer {
     /// turns `pace` off sends the held command.
     pub fn set_edit(&mut self, take: Vec<String>, pace: bool) {
         let screen = usize::from(self.alt);
-        let pace = pace && self.v011;
         let (old, was) = &self.edit[screen];
         if *old != take || (*was && !pace) {
             self.release_where(|k| k == STREAM);
@@ -309,9 +310,6 @@ impl Pacer {
     /// room. A malformed `ack` answers nothing; the host refuses the
     /// command (`EINVAL`).
     pub fn answer(&mut self, cmd: &Message) {
-        if !self.v011 {
-            return;
-        }
         let Ok(Some(a)) = hotty::host::answer_of(cmd) else {
             return;
         };
@@ -434,7 +432,7 @@ impl Pacer {
     fn event(&mut self, m: Message, e: Effect, repeat: bool, now: Instant, out: &mut Vec<Effect>) {
         let key = m.get("s").unwrap_or_default().to_string();
         let kind = m.get("e").unwrap_or_default();
-        let paced = self.v011 && self.paced(&key);
+        let paced = self.paced(&key);
         let held_kind = if key == STREAM {
             kind == "command" && repeat && paced
         } else {
@@ -455,7 +453,11 @@ impl Pacer {
                 .counts
                 .get_mut(&key)
                 .and_then(|c| c.paced.as_mut())
-                .is_some_and(|w| w.room(now, self.frame));
+                .is_some_and(|w| {
+                    // An `aim` goes in the round of the move that changed
+                    // it (SPEC §9.11).
+                    w.room(now, self.frame) || kind == hotty::kind::AIM && w.went_at(now)
+                });
             if !room || self.held.iter().any(|h| h.key == key) {
                 self.hold(key, event, now);
                 return;
@@ -467,6 +469,25 @@ impl Pacer {
         }
         out.push(e);
         self.count(&key, typed.as_ref(), now);
+        if paced
+            && let Some(went) = went_of(kind)
+            && let Some(event) = typed.or_else(|| m.event())
+        {
+            self.note(&key, &event.target, went, event.finger, 1);
+        }
+    }
+
+    /// An event of paced surface `key` went, the last counted.
+    fn note(&mut self, key: &str, target: &str, went: Went, finger: Option<u32>, merged: u32) {
+        let count = self.counts.get(key).map_or(0, |c| c.sent);
+        self.went.push(Sent {
+            surface: key.to_string(),
+            target: target.to_string(),
+            went,
+            finger,
+            count,
+            merged,
+        });
     }
 
     /// One event sent under `key`: counted, and a round of a paced one.
@@ -579,11 +600,14 @@ impl Pacer {
             {
                 continue;
             }
-            out.push(Effect::Reply(encode(&h.event)));
+            out.push(Effect::Reply(encode(&h.event, self.version)));
             keys[i].1 += 1;
             c.sent += 1;
             if let Some(hv) = h.event.hover {
                 c.hover = (!hv.out).then(|| h.event.target.clone());
+            }
+            if let Some(went) = went_of(&h.event.kind) {
+                self.note(&h.key, &h.event.target, went, h.event.finger, h.merged);
             }
         }
         for (key, events, merged, hold) in keys {
@@ -613,6 +637,18 @@ impl Pacer {
         let mut out = std::mem::take(&mut self.released);
         self.flush(Instant::now(), &mut out, which, false);
         self.released = out;
+    }
+}
+
+fn went_of(kind: &str) -> Option<Went> {
+    match kind {
+        "drag" => Some(Went::Drag),
+        "dragend" => Some(Went::DragEnd),
+        "gestureend" => Some(Went::GestureEnd),
+        "wheel" => Some(Went::Wheel),
+        "coastcancel" => Some(Went::CoastCancel),
+        "wheelend" => Some(Went::WheelEnd),
+        _ => None,
     }
 }
 
@@ -757,6 +793,11 @@ impl Window {
 
     /// Events went at `now`, the last of them making the count `last`:
     /// one round with what else went at that instant.
+    /// Whether a round went at `now`.
+    fn went_at(&self, now: Instant) -> bool {
+        self.rounds.back().is_some_and(|r| r.at == now)
+    }
+
     pub fn send(&mut self, now: Instant, _frame: Duration, last: u64) {
         if let Some(r) = self.rounds.back_mut()
             && r.at == now

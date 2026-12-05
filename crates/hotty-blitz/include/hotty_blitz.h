@@ -111,7 +111,8 @@ bool hotty_host_has_dirty(const hotty_host *h);
  * shows its next frame, scrollbars that fade are drawn again, a CSS animation
  * or transition on one is mid-flight (at the display's rate,
  * hotty_host_set_refresh_rate), a scroll that held a view back comes
- * to rest (SPEC 9.5), a move waits for the next frame (SPEC 9.4), or what a
+ * to rest (SPEC 9.5), a coast, an ease or a held pointer's aim goes on or
+ * the wheel comes to rest (SPEC 9.11), a move waits for the next frame (SPEC 9.4), or what a
  * paced surface holds may go (SPEC 9.10): render then, and take the
  * events (hotty_host_has_dirty is true by that time). 0 when one is due now, -1 when nothing plays or
  * nothing that plays is in a placement's window, no scrollbar fades and no
@@ -208,8 +209,8 @@ void hotty_host_unplaced(hotty_host *h, const char *surface, const hotty_effects
  * buttons, and each finger on a touchscreen; hotty_host_scroll a wheel, a
  * touchpad's scroll, and a finger's pan the terminal scrolls with;
  * hotty_host_pinch a touchpad's pinch and rotation. The session's version
- * decides what the program hears (SPEC 15): in a 0.10 session no move
- * events, no steps on a press or a click, and no points in a drag.
+ * decides what the program hears (SPEC 15): in a 0.11 session no local
+ * feedback, none of its events and none of 0.12's fields.
  * hotty_host_set_pointers tells which pointers the device has, for the
  * media features (SPEC 8), in every session.
  *

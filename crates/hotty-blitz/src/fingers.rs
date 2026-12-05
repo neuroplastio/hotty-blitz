@@ -75,6 +75,9 @@ pub(crate) struct Recogniser {
     spread: f64,
     last_dir: f64,
     turn: f64,
+    /// The centre at `gesturestart`, in CSS pixels, of the surface and
+    /// from the element's box.
+    began: ([f64; 2], [f64; 2]),
     /// The `gesture` owed at the next frame, and the last told.
     pending: Option<Event>,
     told: Option<Told>,
@@ -97,11 +100,12 @@ pub(crate) struct WheelSum {
 
 /// Where the wheel gesture under way goes: an element
 /// that takes the wheel, from its start to its end (SPEC §9.9), and the
-/// device's kind of scroll as first guessed.
+/// device's kind of scroll as first guessed, with the device and the Ctrl
+/// it was guessed for.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WheelRoute {
     pub element: Option<(String, String)>,
-    pub precise: Option<bool>,
+    pub precise: Option<(bool, Device, bool)>,
 }
 
 fn dir(a: (f32, f32), b: (f32, f32)) -> f64 {
@@ -123,9 +127,9 @@ fn mean(points: &[(f32, f32)]) -> (f32, f32) {
 }
 
 impl Host {
-    /// The session is hotty 0.11's, not 0.10's (SPEC §15; HOST.md §5).
-    pub(crate) fn v011(&self) -> bool {
-        self.version != "0.10"
+    /// The session is 0.12's, not 0.11's (SPEC §15; HOST.md §5).
+    pub(crate) fn v012(&self) -> bool {
+        self.version != "0.11"
     }
 
     /// One pointer input: a mouse's, a pen's or a touchpad's pointer and
@@ -336,6 +340,14 @@ impl Host {
         } else {
             None
         };
+        // A finger stops a coast, and then taps nothing.
+        let coasts = match self.surfaces.get_mut(surface) {
+            Some(s) if !backdrop => s.cut_coasts(),
+            _ => Vec::new(),
+        };
+        let caught = !coasts.is_empty();
+        out.effects
+            .extend(coasts.into_iter().map(|e| Effect::Reply(e.encode(surface))));
         let number = (0..)
             .find(|n| !self.fingers.iter().any(|f| f.number == *n))
             .unwrap_or(0);
@@ -352,7 +364,7 @@ impl Host {
             } else {
                 Touch::Terminal
             },
-            tap: !backdrop,
+            tap: !backdrop && !caught,
             context_menu: false,
             idle: false,
             gesture,
@@ -410,6 +422,7 @@ impl Host {
                         spread: 0.0,
                         last_dir: 0.0,
                         turn: 0.0,
+                        began: Default::default(),
                         pending: None,
                         told: None,
                     });
@@ -686,11 +699,20 @@ impl Host {
             .as_ref()
             .map(|g| g.members.clone())
             .unwrap_or_default();
+        let on = self
+            .recogniser
+            .as_ref()
+            .map(|g| (g.surface.clone(), g.target.clone()));
         for id in &members {
             let Some(i) = self.finger_at(*id) else {
                 continue;
             };
             if self.fingers[i].drags() {
+                if let Some((name, target)) = &on
+                    && let Some(s) = self.surfaces.get_mut(name)
+                {
+                    s.carry_drag(target, self.fingers[i].number);
+                }
                 effects.extend(self.cut_finger(i));
             }
             let f = &mut self.fingers[i];
@@ -723,9 +745,19 @@ impl Host {
         scale: f64,
         angle: f64,
         fingers: u32,
-        mods: Option<Mods>,
+        began: ([f64; 2], [f64; 2]),
+        snap: Option<String>,
     ) -> Option<Effect> {
-        let e = self.gesture_detail(kind, name, target, centre, scale, angle, fingers, mods)?;
+        let mut e = self.gesture_detail(kind, name, target, centre, scale, angle, fingers, None)?;
+        if self.v012()
+            && let Some(Detail::Gesture { end, to, .. }) = &mut e.detail
+        {
+            *to = snap;
+            let (from, origin) = began;
+            let (x, y) = self.css(centre);
+            let travel = [f64::from(x) - from[0], f64::from(y) - from[1]];
+            *end = Some((travel, origin));
+        }
         Some(Effect::Reply(e.encode(name)))
     }
 
@@ -754,9 +786,12 @@ impl Host {
                 x,
                 y,
                 scale,
-                angle,
+                rotation: angle,
                 fingers,
                 mods: mods.and_then(|m| m.bits()),
+                end: None,
+                to: None,
+                angle: !self.v012(),
             }),
         })
     }
@@ -815,6 +850,10 @@ impl Host {
         ) else {
             return;
         };
+        let at = self.css(centre);
+        if let Some(s) = self.surfaces.get_mut(&name) {
+            s.gesture_changed(scale, angle, at);
+        }
         let told = match &e.detail {
             Some(Detail::Gesture { c, r, x, y, .. }) => {
                 (*c, *r, *x, *y, scale.to_bits(), angle.to_bits(), fingers)
@@ -852,6 +891,15 @@ impl Host {
             && let Some(g) = self.recogniser.as_mut()
         {
             g.told = Some((*c, *r, *x, *y, 1f64.to_bits(), 0f64.to_bits(), fingers));
+        }
+        let at = self.css(centre);
+        let from = [f64::from(at.0), f64::from(at.1)];
+        if let Some(s) = self.surfaces.get_mut(&name) {
+            let origin = s.in_box(&target, from);
+            s.gesture_began(&target, at);
+            if let Some(g) = self.recogniser.as_mut() {
+                g.began = (from, origin);
+            }
         }
         Some(Effect::Reply(e.encode(&name)))
     }
@@ -915,6 +963,10 @@ impl Host {
             f.touch = Touch::Surface;
             f.tap = false;
         }
+        let to = self
+            .surfaces
+            .get_mut(&g.surface)
+            .and_then(|s| s.gesture_ended(false));
         self.gesture_event(
             "gestureend",
             &g.surface,
@@ -923,7 +975,8 @@ impl Host {
             g.scale,
             g.angle,
             fingers,
-            None,
+            g.began,
+            to,
         )
         .into_iter()
         .collect()
@@ -940,6 +993,11 @@ impl Host {
             } else {
                 g.members.len() as u32
             };
+            if g.started
+                && let Some(s) = self.surfaces.get_mut(surface)
+            {
+                s.gesture_ended(true);
+            }
             if g.started && tell {
                 effects.extend(self.gesture_event(
                     "gestureend",
@@ -949,6 +1007,7 @@ impl Host {
                     g.scale,
                     g.angle,
                     fingers,
+                    g.began,
                     None,
                 ));
             }
@@ -1012,6 +1071,7 @@ impl Host {
                     spread: 0.0,
                     last_dir: 0.0,
                     turn: 0.0,
+                    began: Default::default(),
                     pending: None,
                     told: None,
                 });
@@ -1041,6 +1101,11 @@ impl Host {
                     }
                 }
                 let g = self.recogniser.take().expect("checked above");
+                let at = self.css(g.centre);
+                let to = self.surfaces.get_mut(&g.surface).and_then(|s| {
+                    s.gesture_changed(g.scale, g.angle, at);
+                    s.gesture_ended(false)
+                });
                 out.effects.extend(self.gesture_event(
                     "gestureend",
                     &g.surface,
@@ -1049,7 +1114,8 @@ impl Host {
                     g.scale,
                     g.angle,
                     2,
-                    None,
+                    g.began,
+                    to,
                 ));
             }
         }
@@ -1127,7 +1193,9 @@ impl Host {
     /// takes all of it, and it goes no further when that box reaches its
     /// end, as in a browser. Scrolls with [`ScrollPhase::None`] within 150
     /// ms of each other are one gesture; a press or the pointer leaving
-    /// ends one, and so does [`ScrollPhase::End`]. Shift turns a wheel's
+    /// ends one, and so does [`ScrollPhase::End`]. A finger's pan, from
+    /// its [`ScrollPhase::Begin`] to that, is one gesture however long the
+    /// finger holds still. Shift turns a wheel's
     /// vertical delta horizontal, as browsers do, but for an element's
     /// wheel. The `view` a gesture changes (SPEC §9.5) waits for it to come
     /// to rest: [`Host::next_frame`] says when. So does what it scrolled,
@@ -1143,13 +1211,23 @@ impl Host {
         ) && !self
             .gesture
             .as_ref()
-            .is_some_and(|g| std::time::Instant::now().duration_since(g.at) < crate::GESTURE);
+            .is_some_and(|g| g.live(std::time::Instant::now()));
         if w.phase == ScrollPhase::Begin {
             self.gesture = None;
         }
         let element = self.wheel_element(surface, w, fresh || w.phase == ScrollPhase::Begin);
         let (dx, dy) = self.scroll_css(surface, w, element.as_ref().map(|(_, id)| id.as_str()));
         if dx != 0.0 || dy != 0.0 {
+            // The wheel stops a coast.
+            if w.device != Device::Touch
+                && let Some(s) = self.surfaces.get_mut(surface)
+            {
+                out.effects.extend(
+                    s.cut_coasts()
+                        .into_iter()
+                        .map(|e| Effect::Reply(e.encode(surface))),
+                );
+            }
             if w.device != Device::Touch {
                 out.effects
                     .extend(self.pointer_kind(w.device.kind(), Some(surface)));
@@ -1157,7 +1235,16 @@ impl Host {
             match element {
                 Some((name, target)) => {
                     out.taken = true;
-                    let precise = self.wheel_route.precise.unwrap_or(w.precise);
+                    // The first guess holds, so that a swipe does not
+                    // switch halfway (SPEC §9.9); another device, or Ctrl
+                    // taken or let go, is not the same swipe.
+                    let precise = match self.wheel_route.precise {
+                        Some((p, device, ctrl)) if (device, ctrl) == (w.device, w.mods.ctrl) => p,
+                        _ => {
+                            self.wheel_route.precise = Some((w.precise, w.device, w.mods.ctrl));
+                            w.precise
+                        }
+                    };
                     out.effects.extend(self.wheel_add(
                         &name,
                         &target,
@@ -1183,6 +1270,11 @@ impl Host {
                     );
                     out.taken = o.taken;
                     out.effects.extend(o.effects);
+                    let panning = w.device == Device::Touch
+                        && matches!(w.phase, ScrollPhase::Begin | ScrollPhase::Update);
+                    if let Some(g) = self.gesture.as_mut() {
+                        g.held = panning;
+                    }
                 }
             }
         }
@@ -1215,7 +1307,7 @@ impl Host {
             };
             self.wheel_route = crate::fingers::WheelRoute {
                 element,
-                precise: Some(w.precise),
+                precise: Some((w.precise, w.device, w.mods.ctrl)),
             };
             if self.wheel_route.element.is_some() {
                 // Its first scroll begins a gesture as any other does.
@@ -1224,6 +1316,7 @@ impl Host {
                     route_y: None,
                     scrolled: Default::default(),
                     at: std::time::Instant::now(),
+                    held: false,
                 });
             }
         }
@@ -1269,6 +1362,33 @@ impl Host {
         }) {
             effects.extend(self.flush_wheel());
         }
+        // A wheel that rested with no frame since: its `wheelend` goes
+        // before this one moves on.
+        let now = std::time::Instant::now();
+        if self
+            .surfaces
+            .get(surface)
+            .is_some_and(|s| s.wheel_rests(now))
+        {
+            effects.extend(self.flush_wheel());
+            if let Some(s) = self.surfaces.get_mut(surface) {
+                effects.extend(
+                    s.rest_wheels(now)
+                        .into_iter()
+                        .map(|e| Effect::Reply(e.encode(surface))),
+                );
+            }
+        }
+        if let Some(s) = self.surfaces.get_mut(surface) {
+            let (x, y) = (at.0, at.1);
+            let scale = self.config.metrics.scale;
+            s.wheel_shown(
+                target,
+                (dx, dy),
+                mods.ctrl.then_some(precise),
+                (x / scale, y / scale),
+            );
+        }
         let sum = self.wheel_sum.get_or_insert_with(|| WheelSum {
             surface: surface.to_string(),
             target: target.to_string(),
@@ -1290,6 +1410,11 @@ impl Host {
         let (c, r) = self.cell_of(w.at);
         let (cx, cy) = self.css(w.at);
         let (x, y) = s.steps_in(&w.target, cx, cy);
+        let offset = (s.local() && s.wheel_moves(&w.target))
+            .then(|| s.in_box(&w.target, [f64::from(cx), f64::from(cy)]));
+        if let Some(s) = self.surfaces.get_mut(&w.surface) {
+            s.wheel_made(&w.target);
+        }
         let e = Event {
             kind: "wheel",
             target: w.target,
@@ -1300,6 +1425,7 @@ impl Host {
                 r,
                 x,
                 y,
+                offset,
                 mods: w.mods.bits(),
                 precise: w.precise,
             }),

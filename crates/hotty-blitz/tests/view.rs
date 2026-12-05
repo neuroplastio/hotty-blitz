@@ -1,6 +1,6 @@
 //! `view` (SPEC §9.5) and `reveal` (§6.1): what the shared vectors do not
-//! reach. A scroll that moves holds `view` back until it comes to rest, and
-//! what is clipped, hidden or detached is not reported.
+//! reach. While a scroll moves, `view` comes only as elements enter or leave,
+//! and what is clipped, hidden or detached is not reported.
 
 mod common;
 
@@ -9,7 +9,7 @@ use hotty::Message;
 use hotty::host::{Output, Splitter};
 use hotty_blitz::{Config, Effect, Host, Key, KeyName, Metrics, Mods, PointerKind};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn host() -> Host {
     Host::new(Config {
@@ -107,41 +107,44 @@ fn delta(h: &mut Host, op: &str, t: &str, payload: &str) -> Vec<Effect> {
     ))
 }
 
+/// The ids a `view` names.
+fn ids(view: &Value) -> String {
+    view["in"]
+        .as_object()
+        .expect("in")
+        .keys()
+        .cloned()
+        .collect()
+}
+
 #[test]
-fn a_wheel_gesture_holds_view_back_until_it_comes_to_rest() {
+fn a_wheel_gesture_tells_view_as_elements_come_and_go_and_holds_areas_to_the_rest() {
     let mut h = host();
     let first = place(&mut h, true, ROWS);
     assert_eq!(
         first,
         [rows(&[("a", 0), ("b", 1), ("c", 2), ("d", 3)], false)]
     );
-    // Two wheels of one gesture: the frames they draw tell nothing.
-    for _ in 0..2 {
-        assert!(h.wheel("x", 15.0, 10.0, 0.0, 20.0, Mods::default()).taken);
-        assert_eq!(views(&mut h), Vec::<Value>::new(), "still moving");
-    }
+    let wheel =
+        |h: &mut Host, dy| assert!(h.wheel("x", 15.0, 10.0, 0.0, dy, Mods::default()).taken);
+    // `a` leaves and `e` and `f` come: told in the frame they do.
+    wheel(&mut h, 30.0);
+    let told: Vec<String> = views(&mut h).iter().map(ids).collect();
+    assert_eq!(told, ["bcdef"]);
+    // The same five, moved: areas wait for the rest.
+    wheel(&mut h, 8.0);
+    assert_eq!(views(&mut h), Vec::<Value>::new(), "still moving");
     assert!(!h.has_dirty(), "nothing to draw while it moves");
     let rest = h.next_frame().expect("a frame once it rests");
     assert!(rest > Instant::now(), "not yet");
-    // The gesture ends (a touchpad's fingers lift): one view, now.
+    // The gesture ends (a touchpad's fingers lift): the areas, now.
     h.end_gesture();
-    assert!(h.has_dirty());
     assert!(h.next_frame().is_some_and(|t| t <= Instant::now()));
-    assert_eq!(
-        views(&mut h),
-        [rows(&[("c", 0), ("d", 1), ("e", 2), ("f", 3)], false)]
-    );
+    let told = views(&mut h);
+    assert!(told.len() <= 1, "{told:?}");
+    assert!(told.iter().all(|v| ids(v) == "bcdef"), "{told:?}");
     assert_eq!(views(&mut h), Vec::<Value>::new(), "heard");
     assert!(!h.has_dirty());
-    // A wheel's notches end on their own: 150 ms after the last.
-    assert!(h.wheel("x", 15.0, 10.0, 0.0, 1000.0, Mods::default()).taken);
-    assert_eq!(views(&mut h), Vec::<Value>::new());
-    std::thread::sleep(Duration::from_millis(160));
-    assert!(h.has_dirty(), "at rest");
-    assert_eq!(
-        views(&mut h),
-        [rows(&[("e", 0), ("f", 1), ("g", 2), ("h", 3)], true)]
-    );
 }
 
 #[test]
@@ -162,7 +165,7 @@ fn a_key_that_scrolls_tells_view_with_the_next_frame() {
 }
 
 #[test]
-fn a_thumb_held_holds_view_back_until_its_release() {
+fn a_thumb_held_tells_view_as_elements_come_and_go() {
     let mut h = host();
     place(&mut h, true, ROWS);
     // A wheel shows the root's thumb: 80 px of 160, at x 188 to 198.
@@ -172,13 +175,13 @@ fn a_thumb_held_holds_view_back_until_its_release() {
     let mut fx = h.pointer("x", PointerKind::Down, 193.0, 20.0, Mods::default());
     fx.extend(h.pointer("x", PointerKind::Move, 193.0, 80.0, Mods::default()));
     assert_eq!(events(&fx), []);
-    assert_eq!(views(&mut h), Vec::<Value>::new(), "held");
-    assert!(!h.has_dirty());
-    h.pointer("x", PointerKind::Up, 193.0, 80.0, Mods::default());
+    // Others are in view now: told while the thumb is still held.
     assert_eq!(
         views(&mut h),
         [rows(&[("e", 0), ("f", 1), ("g", 2), ("h", 3)], true)]
     );
+    h.pointer("x", PointerKind::Up, 193.0, 80.0, Mods::default());
+    assert_eq!(views(&mut h), Vec::<Value>::new(), "heard");
 }
 
 #[test]

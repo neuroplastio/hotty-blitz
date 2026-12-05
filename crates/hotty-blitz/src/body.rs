@@ -93,7 +93,9 @@ pub enum Detail {
     /// and its step in a drop target with them (`tx`, `ty`), a touch's
     /// `finger`, and `cut` on a `dragend` that something other than the
     /// release ended; a precise drag's points since the event before, with
-    /// a pen's pressure at each (`pts`, `pressure`, SPEC §9.1).
+    /// a pen's pressure at each (`pts`, `pressure`, SPEC §9.1). A
+    /// `dragend`'s travel and velocity, and where its release settled it
+    /// (`to`, §9.11).
     Drag {
         c: i32,
         r: i32,
@@ -107,6 +109,9 @@ pub enum Detail {
         cut: bool,
         points: Vec<hotty::Point>,
         pressure: Vec<f64>,
+        translation: Option<[f64; 2]>,
+        velocity: Option<[f64; 2]>,
+        to: Option<String>,
     },
     /// `gesturestart`, `gesture` and `gestureend` (§9.8): the cell under
     /// the fingers' centre and its step in the element, the transform since
@@ -117,9 +122,26 @@ pub enum Detail {
         x: Option<u64>,
         y: Option<u64>,
         scale: f64,
-        angle: f64,
+        rotation: f64,
         fingers: u32,
+        /// A `gestureend`'s travel of the centre, and where it began from
+        /// the element's box.
+        end: Option<([f64; 2], [f64; 2])>,
+        /// The snap its scale settled on, as written.
+        to: Option<String>,
+        /// A session before 0.12 calls the turn `angle` (SPEC §9.8).
+        angle: bool,
         mods: Option<u8>,
+    },
+    /// `aim`: where a release would settle what is dragged (§9.11).
+    Aim { to: String },
+    /// `coastcancel` (§9.11): where a coast cut short stopped.
+    CoastCancel { translation: [f64; 2] },
+    /// `wheelend` (§9.11): what the wheel moved an element by until it
+    /// rested, and where `data-release` settled it.
+    WheelEnd {
+        translation: [f64; 2],
+        to: Option<String>,
     },
     /// `wheel` (§9.9): the CSS pixels it would have scrolled, the
     /// pointer's cell and step, the keys held, and whether the device
@@ -131,6 +153,9 @@ pub enum Detail {
         r: i32,
         x: Option<u64>,
         y: Option<u64>,
+        /// Over `data-wheel="move"`, the pointer in CSS pixels from the
+        /// element's box as laid out.
+        offset: Option<[f64; 2]>,
         mods: Option<u8>,
         precise: bool,
     },
@@ -192,6 +217,14 @@ fn area(a: &Area) -> hotty::Area {
         r: a.r,
         w: a.w,
         h: a.h,
+    }
+}
+
+/// A pair of CSS pixels as a body has it.
+fn vec2([x, y]: [f64; 2]) -> hotty::Vec2 {
+    hotty::Vec2 {
+        x: float(x as f32),
+        y: float(y as f32),
     }
 }
 
@@ -304,6 +337,9 @@ pub fn event(
             cut,
             points,
             pressure,
+            translation,
+            velocity,
+            to,
         } => {
             e.button = *button;
             e.mods = mods(m);
@@ -317,6 +353,9 @@ pub fn event(
                 points: points.clone(),
                 pressure: pressure.clone(),
             });
+            e.translation = translation.map(vec2);
+            e.velocity = velocity.map(vec2);
+            e.to = to.clone().unwrap_or_default();
             e.finger = *finger;
             e.cut = *cut;
         }
@@ -326,9 +365,12 @@ pub fn event(
             x,
             y,
             scale,
-            angle,
+            rotation,
             fingers,
             mods: m,
+            end,
+            to,
+            angle: _,
         } => {
             e.mods = mods(m);
             e.gesture = Some(hotty::Gesture {
@@ -337,10 +379,14 @@ pub fn event(
                 x: step(x),
                 y: step(y),
                 scale: *scale,
-                angle: *angle,
+                rotation: *rotation,
                 fingers: *fingers,
             });
+            e.translation = end.map(|e| vec2(e.0));
+            e.origin = end.map(|e| vec2(e.1));
+            e.to = to.clone().unwrap_or_default();
         }
+        Detail::Aim { to } => e.to = to.clone(),
         Detail::Wheel {
             dx,
             dy,
@@ -348,6 +394,7 @@ pub fn event(
             r,
             x,
             y,
+            offset,
             mods: m,
             precise,
         } => {
@@ -362,6 +409,12 @@ pub fn event(
                 y: step(y),
                 precise: *precise,
             });
+            e.offset = offset.map(vec2);
+        }
+        Detail::CoastCancel { translation } => e.translation = Some(vec2(*translation)),
+        Detail::WheelEnd { translation, to } => {
+            e.translation = Some(vec2(*translation));
+            e.to = to.clone().unwrap_or_default();
         }
         Detail::Pointer(kind) => e.pointer = kind.to_string(),
         Detail::Fit { r } => e.fit_rows = Some(u32::from(*r)),
@@ -468,6 +521,9 @@ mod tests {
             cut: false,
             points: Vec::new(),
             pressure: Vec::new(),
+            translation: None,
+            velocity: None,
+            to: None,
         };
         assert_eq!(detail("drag", &drag), b"\x82\xa1c\xff\xa1r\xcd\x01\x2c");
         // {"fields": [["a", "1"], ["a", "2"]]}: pairs, a name twice.

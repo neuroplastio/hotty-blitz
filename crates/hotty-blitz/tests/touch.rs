@@ -128,7 +128,7 @@ fn touch_action_decides_which_way_a_touch_drags() {
 #[test]
 fn a_tie_drags_where_no_pan_is_allowed_and_a_move_within_the_slop_decides_nothing() {
     let doc = "<div id=d data-on=drag style=\"touch-action:none\">d</div>";
-    // hotty 0.10: a tie pans only where a pan is allowed (SPEC §9.1).
+    // A tie pans only where a pan is allowed (SPEC §9.1).
     let mut h = host();
     place(&mut h, None, doc);
     let (moved, ev) = swipe(&mut h, 20.0, 20.0);

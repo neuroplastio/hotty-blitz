@@ -41,6 +41,9 @@ stylo_static_prefs = "0.24"
 stylo_dom = "0.24"
 # Computed styles (user-select, SPEC §11), as Blitz computes them: the version Blitz brings.
 stylo = "0.24"
+# `--hotty-ink`'s length and colour (SPEC §9.11), as Stylo parses them: the versions Stylo brings.
+stylo_traits = "0.24"
+cssparser = "0.38"
 kurbo = "0.13.1"
 # Which glyphs draw nothing (paint.rs, `Ink`): the version Blitz brings.
 skrifa = { version = "0.44", default-features = false, features = ["std"] }

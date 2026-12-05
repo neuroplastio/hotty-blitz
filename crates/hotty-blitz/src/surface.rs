@@ -2,6 +2,7 @@
 //! glue that turns host input into DOM events and DOM events into hotty ones.
 
 use crate::body::{Detail, MAX_INT, Steps, View};
+use crate::feedback::{Feedback, Motion};
 use crate::input::{self, Event, Key, KeyName, Mods, PointerKind};
 use crate::policy::Policy;
 use crate::scroll::{self, Route, Scroller};
@@ -32,7 +33,10 @@ use style::values::computed::UserSelect;
 use stylo_dom::ElementState;
 
 mod date;
+mod feedback;
 mod field;
+
+pub use feedback::Look;
 
 /// A surface's pixels: **premultiplied** RGBA8, `width`×`height`, row-major,
 /// no padding. GPU hosts can upload it as is; [`Frame::straight`] converts
@@ -357,15 +361,22 @@ pub(crate) struct Surface {
     /// A drag under way (SPEC §9.1), the pointer's whose slot is in use.
     drag: Option<Drag>,
     other_press: Option<OtherPress>,
+    /// What the host shows of drags and gestures itself (SPEC §9.11), and
+    /// whether the surface is paced, without which it shows none.
+    feedback: Feedback,
+    /// The translation of drags a gesture is taking over (SPEC §9.11).
+    carried: [f64; 2],
+    /// The pointer whose press stopped a coast: its release clicks nothing.
+    caught: Option<u64>,
+    pub(crate) paced: bool,
     /// The pointer whose input the surface takes now (`use_slot`), its
     /// finger's number, and the other pointers' parts.
     slot: u64,
     finger: Option<u32>,
     parked: Vec<(u64, Slot)>,
-    /// The program's session is hotty 0.11's, not 0.10's (SPEC §15;
-    /// HOST.md §5): what its events carry, and the words of `data-on` it
-    /// reads. The host keeps it as the session's.
-    pub v011: bool,
+    /// The session is 0.12's: before it there is no local feedback, and
+    /// no `view` while something moves or ahead of it.
+    pub v012: bool,
     /// A touch's tap is being passed as a press and a release
     /// (Host::touch): its press starts no drag (SPEC §9.1).
     pub tapping: bool,
@@ -644,6 +655,9 @@ struct Drag {
     /// Its element has `path` and steps: its events carry every point
     /// (SPEC §9.1).
     path: Option<Box<Path>>,
+    /// Where the pointer began and has been: `translation` and
+    /// `velocity`.
+    motion: Motion,
 }
 
 /// A precise drag's points since its last event, and the clock they are
@@ -672,12 +686,8 @@ impl Path {
     /// A move the platform reported, at step `at`, now (the input's stamp).
     fn point(&mut self, at: Steps) {
         let now = input::stamp();
-        let ms = match (self.press.time, now.time) {
-            (Some(t0), Some(t)) => i64::from(t.wrapping_sub(t0)),
-            _ => now.at.saturating_duration_since(self.press.at).as_millis() as i64,
-        };
         // Never back in time, whatever the device says.
-        self.ms = self.ms.max(ms);
+        self.ms = self.ms.max(now.ms_since(&self.press));
         self.points.push(hotty::Point {
             x: at.x.unwrap_or(0) as i64,
             y: at.y.unwrap_or(0) as i64,
@@ -735,7 +745,7 @@ enum OtherAction {
     },
     Aux {
         origin: (f32, f32),
-        drag: Option<Drag>,
+        drag: Option<Box<Drag>>,
     },
     Paste,
 }
@@ -815,6 +825,9 @@ fn drag_event(
             cut: false,
             points: Vec::new(),
             pressure: Vec::new(),
+            translation: None,
+            velocity: None,
+            to: None,
         }),
     }
 }
@@ -1121,10 +1134,14 @@ impl Surface {
             window: None,
             drag: None,
             other_press: None,
+            feedback: Feedback::default(),
+            carried: [0.0, 0.0],
+            caught: None,
+            paced: false,
             slot: MOUSE_SLOT,
             finger: None,
             parked: Vec::new(),
-            v011: true,
+            v012: true,
             tapping: false,
             pointer_at: None,
             focus_value: None,
@@ -1202,6 +1219,7 @@ impl Surface {
             changed |= p.advance(now);
         }
         changed |= self.fade_scrollbars(now);
+        self.coast(now);
         changed |= self.blink(now);
         // A CSS animation or transition whose output changes by now wants
         // a frame: the render this dirty asks for resolves the document at
@@ -1301,6 +1319,9 @@ impl Surface {
             .chain(self.fade_due())
             .chain(self.caret_due())
             .chain(self.css_due())
+            .chain(self.coasting().then(|| self.framed + self.frame_interval))
+            .chain(self.wheel_rest_due())
+            .chain(self.aim_due())
             .min()
     }
 
@@ -1971,13 +1992,15 @@ impl Surface {
         };
         let s0 = trace::now();
         let union = self.union_pays(&rects, w, h);
+        let ink = self.ink_strokes();
         let doc: &mut BaseDocument = &mut self.doc;
         let bars = paint::RootBars::new(
             doc,
             self.scroll_axes,
             &self.root_bar,
             self.root_bar.opacity(Instant::now()),
-        );
+        )
+        .over(ink);
         let mut tiles = Vec::with_capacity(rects.len());
         let mut filtered = false;
         // Many rectangles: one recording over their bounds, each tile
@@ -2305,7 +2328,8 @@ impl Surface {
     ) -> Option<Vec<Rect>> {
         let (dx, dy) = (now.0 - prev.0, now.1 - prev.1);
         let (wi, hi) = (w as i64, h as i64);
-        if dx.abs() >= wi || dy.abs() >= hi || has_fixed_root_children(&self.doc) {
+        // Ink stays where the pointer drew it, as a fixed box does.
+        if dx.abs() >= wi || dy.abs() >= hi || has_fixed_root_children(&self.doc) || self.inking() {
             return None;
         }
         let stride = w as usize * 4;
@@ -2398,10 +2422,15 @@ impl Surface {
         if askers.is_empty() {
             return;
         }
-        if scrolling || self.scroll_held() {
+        // Before 0.12 a scroll under way says nothing until it rests. From
+        // it, while something moves what is shown, only an element that
+        // comes into view or leaves it is news: the areas wait.
+        let scrolling = scrolling || self.scroll_held();
+        if scrolling && !self.v012 {
             self.view_due = true;
             return;
         }
+        let moving = scrolling || self.feedback_motion(Instant::now()).is_some();
         let (cw, ch) = self.cell;
         let window = kurbo::Rect::new(
             window.x as f64 * cw,
@@ -2417,11 +2446,19 @@ impl Surface {
             let Some(id) = self.id_of(n).filter(|id| !id.is_empty()) else {
                 continue;
             };
-            if inside.contains_key(&id) || !scroll::shown(&self.doc, n, window, slack) {
+            let margin = self
+                .doc
+                .get_node(n)
+                .filter(|_| self.v012)
+                .and_then(|n| n.attr(blitz_dom::LocalName::from("data-view-margin")))
+                .and_then(scroll::Margin::parse)
+                .unwrap_or_default();
+            if inside.contains_key(&id) || !scroll::shown(&self.doc, n, window, slack, margin) {
                 continue;
             }
-            // Its area as a click's: the whole of it (§9).
-            if let Some(area) = scroll::area(&self.doc, n, self.cell, slack) {
+            // Its area as a click's: the whole of it (§9), where it is
+            // drawn.
+            if let Some(area) = scroll::drawn_area(&self.doc, n, self.cell, slack) {
                 inside.insert(id, area);
             }
         }
@@ -2429,6 +2466,15 @@ impl Surface {
             inside,
             end: scroll::at_end(&self.doc, self.scroll_axes),
         };
+        if moving
+            && self
+                .view_heard
+                .as_ref()
+                .is_some_and(|h| h.inside.keys().eq(now.inside.keys()))
+        {
+            self.view_due = true;
+            return;
+        }
         if self.view_heard.as_ref() != Some(&now) {
             self.view_heard = Some(now.clone());
             self.view_event = Some(now);
@@ -2527,7 +2573,8 @@ impl Surface {
             self.scroll_axes,
             &self.root_bar,
             self.root_bar.opacity(Instant::now()),
-        );
+        )
+        .over(self.ink_strokes());
         self.shared.clear();
         draw_rect(
             &mut self.doc,
@@ -2569,14 +2616,17 @@ impl Surface {
         #[cfg(test)]
         let fault = self.fault;
         let mut scened = 0;
+        let ink_strokes = self.ink_strokes();
         let doc: &mut BaseDocument = &mut self.doc;
-        // The root's scrollbars, over everything (Blitz draws elements').
+        // The root's scrollbars, over everything (Blitz draws elements'),
+        // and ink under them.
         let bars = paint::RootBars::new(
             doc,
             self.scroll_axes,
             &self.root_bar,
             self.root_bar.opacity(Instant::now()),
-        );
+        )
+        .over(ink_strokes);
         // Drawn from the frame's recording: culled to the rectangle, with
         // the renderer its filters need known beforehand.
         if let Some((ox, oy)) = shared {
@@ -2742,6 +2792,8 @@ impl Surface {
             }
         }
         self.fix_focus(false);
+        // A morph may have put another node under an id the host shows on.
+        self.show_feedback();
         self.set_dirty();
         first.map_or(Ok(()), Err)
     }
@@ -2876,6 +2928,7 @@ impl Surface {
         // A button gesture under way ends with nothing more reported.
         self.drag = None;
         self.other_press = None;
+        self.forget_feedback();
         self.move_focus(None);
         self.disable_controls();
         // `:disabled` may restyle anything, not only the controls.
@@ -3651,7 +3704,7 @@ impl Surface {
                     .map(|id| {
                         let counts = self.counts_of(&id);
                         let steps = self.steps_at(&id, counts, at.x, at.y).unwrap_or_default();
-                        Drag {
+                        Box::new(Drag {
                             counts,
                             steps,
                             path: self.path_of(&id, counts, steps),
@@ -3661,7 +3714,8 @@ impl Surface {
                             keys: at.mods,
                             in_target: Steps::default(),
                             finger: None,
-                        }
+                            motion: Motion::new(input::stamp(), (at.x, at.y)),
+                        })
                     });
                 (
                     node,
@@ -3705,7 +3759,9 @@ impl Surface {
                         }
                         p.take(&mut e);
                     }
+                    self.drag_ended(&mut drag, (at.x, at.y), &mut e);
                     events.push(e);
+                    self.pointer_released();
                 } else if self
                     .pointer_node(at)
                     .and_then(|id| self.aux_target(id, press.button))
@@ -3732,6 +3788,7 @@ impl Surface {
             return Vec::new();
         };
         let mut events = std::mem::take(&mut self.focus_events);
+        let mut began = None;
         if let OtherAction::Aux { origin, drag } = &mut press.action
             && (at.x - origin.0).hypot(at.y - origin.1) >= crate::TAP_SLOP
             && let Some(drag) = drag.take()
@@ -3749,6 +3806,10 @@ impl Surface {
                 *button = Some(press.button);
             }
             events.push(start);
+            began = Some((*drag, *origin));
+        }
+        if let Some((drag, from)) = began {
+            self.drag_began(&drag, from);
             self.drag = Some(drag);
         }
         if let Some(mut drag) = self.drag.take() {
@@ -3758,11 +3819,11 @@ impl Surface {
             if let Some(p) = &mut drag.path {
                 p.point(steps);
             }
-            if target != drag.target
+            let told = target != drag.target
                 || target.is_empty() && at.cell != drag.cell
                 || steps != drag.steps
-                || in_target != drag.in_target
-            {
+                || in_target != drag.in_target;
+            if told {
                 let mut e = drag_event(
                     "drag",
                     target.clone(),
@@ -3777,6 +3838,7 @@ impl Surface {
                 }
                 events.push(e);
             }
+            events.extend(self.drag_moved(&mut drag, (at.x, at.y), told));
             (
                 drag.target,
                 drag.cell,
@@ -3947,10 +4009,30 @@ impl Surface {
         if matches!(kind, PointerKind::Down | PointerKind::Leave) {
             lead.extend(self.cancel_drag(mods));
         }
+        // A press stops a coast, and is taken by it: no click.
+        if kind == PointerKind::Down {
+            let cut = self.cut_coasts();
+            self.caught = (!cut.is_empty()).then_some(self.slot).or(self.caught);
+            lead.extend(cut);
+        }
+        let caught = kind == PointerKind::Up && self.caught == Some(self.slot);
+        if caught {
+            self.caught = None;
+            if self.drag.is_none() {
+                let (more, _) = self.pointer_input(PointerKind::Leave, x, y, cell, mods);
+                lead.extend(more);
+                self.buttons = MouseEventButtons::None;
+                self.press = false;
+                return (lead, Vec::new());
+            }
+        }
         if self.root_bar_pointer(kind, x, y) {
             return (lead, Vec::new());
         }
         let mut events = self.pointer(kind, x, y, mods);
+        if caught {
+            events.retain(|e| e.kind != "click");
+        }
         if self.detached || self.on_scrollbar() {
             return (lead, events);
         }
@@ -3979,7 +4061,7 @@ impl Surface {
                             self.finger,
                         ));
                         let path = self.path_of(&start, counts, steps);
-                        self.drag = Some(Drag {
+                        let drag = Drag {
                             start: start.clone(),
                             counts,
                             target: start,
@@ -3989,7 +4071,10 @@ impl Surface {
                             in_target: none,
                             finger: self.finger,
                             path,
-                        });
+                            motion: Motion::new(input::stamp(), (x, y)),
+                        };
+                        self.drag_began(&drag, (x, y));
+                        self.drag = Some(drag);
                     }
                     // `user-select: none` (SPEC §11): Blitz anchored a
                     // selection at the press; without an anchor, nothing
@@ -4002,17 +4087,17 @@ impl Surface {
                 let target = self.drag_target_at(cell, true);
                 let steps = self.drag.as_ref().map(|d| self.drag_steps(d, x, y));
                 let in_target = self.target_steps(&target, x, y);
-                if let (Some(d), Some(steps)) = (&mut self.drag, steps) {
+                if let (Some(mut d), Some(steps)) = (self.drag.take(), steps) {
                     if let Some(p) = &mut d.path {
                         p.point(steps);
                     }
                     // An event for each element crossed, and while there is
                     // none, for each cell; and for each step (§9.1).
-                    if target != d.target
+                    let told = target != d.target
                         || (target.is_empty() && cell != d.cell)
                         || steps != d.steps
-                        || in_target != d.in_target
-                    {
+                        || in_target != d.in_target;
+                    if told {
                         let t = target.clone();
                         let finger = d.finger;
                         let mut e = drag_event("drag", t, cell, mods, steps, in_target, finger);
@@ -4021,8 +4106,10 @@ impl Surface {
                         }
                         lead.push(e);
                     }
+                    lead.extend(self.drag_moved(&mut d, (x, y), told));
                     (d.target, d.cell, d.keys) = (target, cell, mods);
                     (d.steps, d.in_target) = (steps, in_target);
+                    self.drag = Some(d);
                 }
             }
             PointerKind::Up => {
@@ -4046,11 +4133,13 @@ impl Surface {
                         }
                         p.take(&mut e);
                     }
+                    self.drag_ended(&mut d, (x, y), &mut e);
                     lead.push(e);
                 }
+                self.pointer_released();
                 self.click_steps(&mut events, x, y);
             }
-            PointerKind::Leave => {}
+            PointerKind::Leave => self.pointer_released(),
         }
         (lead, events)
     }
@@ -4079,6 +4168,7 @@ impl Surface {
         if let Some(Detail::Drag { cut, .. }) = &mut e.detail {
             *cut = true;
         }
+        self.drag_cut(&d, &mut e);
         Some(e)
     }
 
@@ -4135,6 +4225,7 @@ impl Surface {
     /// already.
     pub fn drop_slot(&mut self, key: u64) {
         self.parked.retain(|(k, _)| *k != key);
+        self.release_press(key);
     }
 
     /// The counts of the `data-steps` of the element with id `id`, (0, 0)
@@ -4166,12 +4257,8 @@ impl Surface {
 
     /// The step of the pointer at CSS pixel (`x`, `y`) in the element with
     /// id `id`, for a pointer's press, click, auxclick or contextmenu on it
-    /// (SPEC §9, *Steps*): none where it has no `data-steps`, and in a 0.10
-    /// session.
+    /// (SPEC §9, *Steps*): none where it has no `data-steps`.
     fn step_of(&self, id: &str, x: f32, y: f32) -> Option<Steps> {
-        if !self.v011 {
-            return None;
-        }
         self.step_in(id, x, y)
     }
 
@@ -4214,9 +4301,9 @@ impl Surface {
 
     /// The path of a drag of the element with id `id`, whose steps have
     /// `counts`, pressed at step `at`: where it has `path` in its `data-on`
-    /// and steps, in a 0.11 session (SPEC §9.1).
+    /// and steps (SPEC §9.1).
     fn path_of(&self, id: &str, counts: (u64, u64), at: Steps) -> Option<Box<Path>> {
-        (self.v011 && counts != (0, 0) && self.listens_id(id, "path"))
+        (counts != (0, 0) && self.listens_id(id, "path"))
             .then(|| Box::new(Path::new(input::stamp(), at)))
     }
 
@@ -4401,9 +4488,9 @@ impl Surface {
     /// `data-on` (SPEC §9.4): the `move` to send when it differs from what
     /// the program last heard, an `out` first for the one it left. None
     /// over a part the pointer passes through (`passthrough`, the feature,
-    /// §9.3), in a 0.10 session, or detached.
+    /// §9.3), or detached.
     pub fn moved(&mut self, cell: (i32, i32), mods: Mods, passthrough: bool) -> Vec<Event> {
-        if !self.v011 || self.detached || !self.placed {
+        if self.detached || !self.placed {
             return self.move_out().into_iter().collect();
         }
         let now = match self.pointer_at {
@@ -4729,6 +4816,8 @@ impl Surface {
             self.resolve();
         }
         let mut events = std::mem::take(&mut self.focus_events);
+        // A key stops a coast.
+        events.extend(self.cut_coasts());
         if self.prefix {
             return (false, events);
         }

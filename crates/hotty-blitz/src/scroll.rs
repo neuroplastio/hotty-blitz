@@ -689,16 +689,26 @@ fn rendered(doc: &BaseDocument, id: NodeId) -> bool {
 /// clips along that axis, at its padding box. The root's overflow is the
 /// viewport's, the surface's, which holds the window; so is a body's that
 /// the viewport takes.
-pub fn shown(doc: &BaseDocument, id: NodeId, window: kurbo::Rect, slack: f64) -> bool {
+pub fn shown(
+    doc: &BaseDocument,
+    id: NodeId,
+    window: kurbo::Rect,
+    slack: f64,
+    margin: Margin,
+) -> bool {
     if !rendered(doc, id) {
         return false;
     }
-    let Some(r) = doc.get_client_bounding_rect(id) else {
+    let Some(r) = drawn_rect(doc, id) else {
         return false;
     };
+    // A margin grows the nearest box that clips the element, and that is
+    // all that clips it then; without such a box, the window (SPEC §9.5).
+    let margined = margin != Margin::default();
     let root = root(doc);
     let body = viewport_source(doc).and_then(|(_, body)| body);
     let mut clip = window;
+    let mut rooted = false;
     // Each box up the chain, and where there is none (a node not laid out
     // as a box of its own), the parent.
     let up = |n: &blitz_dom::Node| n.containing_block().or(n.parent);
@@ -719,22 +729,108 @@ pub fn shown(doc: &BaseDocument, id: NodeId, window: kurbo::Rect, slack: f64) ->
         if !(cx || cy) {
             continue;
         }
-        let Some(b) = doc.get_client_bounding_rect(c) else {
+        let Some(b) = drawn_rect(doc, c) else {
             continue;
         };
         let l = node.final_layout();
+        let mut inner = kurbo::Rect::new(
+            b.x0 + l.border.left as f64,
+            b.y0 + l.border.top as f64,
+            b.x1 - l.border.right as f64,
+            b.y1 - l.border.bottom as f64,
+        );
+        if margined {
+            inner = margin.grow(inner);
+            clip = kurbo::Rect::new(-f64::MAX, -f64::MAX, f64::MAX, f64::MAX);
+            rooted = true;
+        }
         if cx {
-            clip.x0 = clip.x0.max(b.x + l.border.left as f64);
-            clip.x1 = clip.x1.min(b.x + b.width - l.border.right as f64);
+            clip.x0 = clip.x0.max(inner.x0);
+            clip.x1 = clip.x1.min(inner.x1);
         }
         if cy {
-            clip.y0 = clip.y0.max(b.y + l.border.top as f64);
-            clip.y1 = clip.y1.min(b.y + b.height - l.border.bottom as f64);
+            clip.y0 = clip.y0.max(inner.y0);
+            clip.y1 = clip.y1.min(inner.y1);
+        }
+        if rooted {
+            break;
         }
     }
-    let across = (r.x + r.width).min(clip.x1) - r.x.max(clip.x0);
-    let down = (r.y + r.height).min(clip.y1) - r.y.max(clip.y0);
+    if margined && !rooted {
+        clip = margin.grow(window);
+    }
+    let across = r.x1.min(clip.x1) - r.x0.max(clip.x0);
+    let down = r.y1.min(clip.y1) - r.y0.max(clip.y0);
     across > slack && down > slack
+}
+
+/// The box around an element's border box as drawn, in the client's CSS
+/// pixels: `getBoundingClientRect`, with the transforms of it and of the
+/// elements around it, which Blitz's rectangle leaves out.
+fn drawn_rect(doc: &BaseDocument, id: NodeId) -> Option<kurbo::Rect> {
+    let laid = |n: NodeId| {
+        let r = doc.get_client_bounding_rect(n)?;
+        Some(kurbo::Rect::new(r.x, r.y, r.x + r.width, r.y + r.height))
+    };
+    let mut rect = laid(id)?;
+    let scale = doc.viewport().scale_f64();
+    let mut cur = Some(id);
+    while let Some(node) = cur.and_then(|n| doc.get_node(n)) {
+        // Blitz's transform is in device pixels, from the box's top left.
+        if let Some(t) = node.transform().as_deref()
+            && let Some(at) = laid(node.id)
+        {
+            let [a, b, c, d, e, f] = t.as_coeffs();
+            let at = at.origin().to_vec2();
+            rect = (kurbo::Affine::translate(at)
+                * kurbo::Affine::new([a, b, c, d, e / scale, f / scale])
+                * kurbo::Affine::translate(-at))
+            .transform_rect_bbox(rect);
+        }
+        cur = node.parent;
+    }
+    Some(rect)
+}
+
+/// `data-view-margin` (SPEC §9.5): how far past the box an element is in
+/// view of it still counts, as `IntersectionObserver`'s `rootMargin`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Margin([(f64, bool); 4]);
+
+impl Margin {
+    /// One to four values in `px` or `%`, in CSS `margin`'s order.
+    pub fn parse(value: &str) -> Option<Margin> {
+        let one = |v: &str| match (v.strip_suffix("px"), v.strip_suffix('%')) {
+            (Some(n), _) => Some((n.parse().ok()?, false)),
+            (_, Some(n)) => Some((n.parse().ok()?, true)),
+            _ => (v == "0").then_some((0.0, false)),
+        };
+        let v: Vec<(f64, bool)> = value
+            .split_ascii_whitespace()
+            .map(one)
+            .collect::<Option<_>>()?;
+        let [top, right, bottom, left] = match v[..] {
+            [a] => [a, a, a, a],
+            [a, b] => [a, b, a, b],
+            [a, b, c] => [a, b, c, b],
+            [a, b, c, d] => [a, b, c, d],
+            _ => return None,
+        };
+        Some(Margin([top, right, bottom, left]))
+    }
+
+    /// `r` grown by it: a percentage of its height up and down, of its
+    /// width left and right.
+    fn grow(&self, r: kurbo::Rect) -> kurbo::Rect {
+        let by = |(n, percent): (f64, bool), of: f64| if percent { n * of / 100.0 } else { n };
+        let [top, right, bottom, left] = self.0;
+        kurbo::Rect::new(
+            r.x0 - by(left, r.width()),
+            r.y0 - by(top, r.height()),
+            r.x1 + by(right, r.width()),
+            r.y1 + by(bottom, r.height()),
+        )
+    }
 }
 
 /// Whether the document's root is scrolled as far down as it goes (SPEC
@@ -766,14 +862,24 @@ pub fn at_end(doc: &BaseDocument, axes: u8) -> bool {
 /// cell's is on it, as layout places boxes at fractions of a pixel.
 pub fn area(doc: &BaseDocument, id: NodeId, cell: (f64, f64), slack: f64) -> Option<Area> {
     let r = doc.get_client_bounding_rect(id)?;
+    let r = kurbo::Rect::new(r.x, r.y, r.x + r.width, r.y + r.height);
+    cells_of(r, cell, slack)
+}
+
+/// [`area`] where the element is drawn, transforms and all: `view`'s.
+pub fn drawn_area(doc: &BaseDocument, id: NodeId, cell: (f64, f64), slack: f64) -> Option<Area> {
+    cells_of(drawn_rect(doc, id)?, cell, slack)
+}
+
+fn cells_of(r: kurbo::Rect, cell: (f64, f64), slack: f64) -> Option<Area> {
     let (cw, ch) = cell;
     if cw <= 0.0 || ch <= 0.0 {
         return None;
     }
-    let c = ((r.x + slack) / cw).floor();
-    let row = ((r.y + slack) / ch).floor();
-    let right = ((r.x + r.width - slack) / cw).ceil();
-    let bottom = ((r.y + r.height - slack) / ch).ceil();
+    let c = ((r.x0 + slack) / cw).floor();
+    let row = ((r.y0 + slack) / ch).floor();
+    let right = ((r.x1 - slack) / cw).ceil();
+    let bottom = ((r.y1 - slack) / ch).ceil();
     // An int a body carries (SPEC §3.3), however far away the box is.
     let int = |v: f64| (v as i64).clamp(-MAX_INT, MAX_INT);
     Some(Area {

@@ -1,0 +1,273 @@
+//! What the document shows of the hold (SPEC §9.11): the properties,
+//! `data-hotty-moving` and `aria-busy`, set as the host's on the element
+//! (blitz-dom's `set_host_property`, `set_host_attribute`), and `:active`
+//! held from the press to the release.
+
+use std::collections::BTreeMap;
+
+use blitz_dom::{BaseDocument, LocalName, NodeId, QualName, ns};
+
+use super::hold::{Feedback, Part, What};
+use super::moves::{Composed, WheelOp};
+use crate::paint::Tracker;
+
+const TRANSLATE: [&str; 2] = ["--hotty-translate-x", "--hotty-translate-y"];
+const ORIGIN: [&str; 2] = ["--hotty-origin-x", "--hotty-origin-y"];
+
+/// What is set on one element.
+#[derive(Default, PartialEq)]
+pub(crate) struct Shown {
+    node: Option<NodeId>,
+    properties: BTreeMap<String, String>,
+    attributes: BTreeMap<&'static str, &'static str>,
+}
+
+/// An element's parts taken together.
+#[derive(Default)]
+struct Sum {
+    moved: Composed,
+    gesture: bool,
+    shown: Shown,
+}
+
+impl Part {
+    /// Moves `moved` as this part does, after those that began before it.
+    fn moves(&self, moved: &mut Composed) {
+        match self.what {
+            What::Drag => moved.pan([0, 1].map(|i| self.translate[i] - self.committed[i])),
+            What::Gesture => {
+                if let Some(c) = &self.centre {
+                    moved.pan(c.carried);
+                    moved.turn((c.pivot[0], c.pivot[1]).into(), self.scale, self.rotation);
+                    moved.pan(self.translate);
+                }
+                if let Some((at, by)) = self.settled {
+                    moved.settle(at, by);
+                }
+            }
+            What::Wheel => {
+                // A policy that settles the rest holds the moves as a drag
+                // does; otherwise they stand one by one until answered.
+                let stays = self.release.stays();
+                for w in &self.wheels {
+                    match w.op {
+                        WheelOp::Pan(by) if stays => moved.pan(by),
+                        WheelOp::Pan(_) => {}
+                        WheelOp::Zoom { at, by } => moved.turn(at, by, 0.0),
+                    }
+                }
+                if !stays {
+                    moved.pan(if self.released {
+                        self.translate
+                    } else {
+                        self.release.dragged(self.total)
+                    });
+                }
+                if let Some((at, by)) = self.settled {
+                    moved.settle(at, by);
+                }
+            }
+            What::Bounce => {
+                if let Some((at, by)) = self.settled {
+                    moved.settle(at, by);
+                }
+            }
+        }
+    }
+}
+
+/// A number as `calc()` takes it, to a thousandth.
+fn css_number(v: f64) -> String {
+    let v = (v * 1000.0).round() / 1000.0;
+    format!("{}", if v == 0.0 { 0.0 } else { v })
+}
+
+fn attribute(name: &str) -> QualName {
+    QualName::new(None, ns!(), LocalName::from(name))
+}
+
+impl Feedback {
+    /// What each element should show: its parts' transforms composed.
+    fn wanted(&self) -> BTreeMap<String, Shown> {
+        let mut elements: BTreeMap<&str, Sum> = BTreeMap::new();
+        for part in &self.parts {
+            let Sum {
+                moved,
+                gesture,
+                shown,
+            } = elements.entry(&part.element).or_default();
+            part.moves(moved);
+            *gesture |= part.what == What::Gesture;
+            if let Some((name, value)) = &part.snap {
+                shown.properties.insert(name.clone(), value.clone());
+            }
+            if part.released {
+                shown.attributes.insert("aria-busy", "true");
+            }
+            let moving = part.coast.is_some()
+                || match part.what {
+                    What::Drag | What::Gesture => !part.released && part.cut.is_none(),
+                    What::Wheel => !part.released,
+                    What::Bounce => false,
+                };
+            if moving {
+                shown.attributes.insert("data-hotty-moving", "");
+            }
+        }
+        elements
+            .into_iter()
+            .map(|(id, sum)| {
+                let Sum {
+                    moved,
+                    gesture,
+                    mut shown,
+                } = sum;
+                let mut set = |name: &str, value: String| {
+                    shown.properties.insert(name.into(), value);
+                };
+                for (name, v) in TRANSLATE.into_iter().zip(moved.translate()) {
+                    set(name, css_number(v));
+                }
+                if let Some(origin) = moved.origin {
+                    for (name, v) in ORIGIN.into_iter().zip([origin.x, origin.y]) {
+                        set(name, css_number(v));
+                    }
+                    set("--hotty-scale", css_number(moved.scale));
+                }
+                if gesture {
+                    set("--hotty-rotate", css_number(moved.rotation));
+                }
+                (id.to_string(), shown)
+            })
+            .collect()
+    }
+
+    /// The parts of the element with id `id` composed, but for what shows
+    /// past a zoom limit.
+    pub fn composed(&self, id: &str) -> Composed {
+        let mut moved = Composed::default();
+        for part in self
+            .parts
+            .iter()
+            .filter(|p| p.element == id && p.what != What::Bounce)
+        {
+            part.moves(&mut moved);
+        }
+        moved
+    }
+
+    /// Brings the document up to what the parts say, after they changed or
+    /// the document did: an element is found again by its id. Returns
+    /// whether it changed anything.
+    pub fn show(&mut self, doc: &mut BaseDocument, damage: &mut Tracker, scale: f64) -> bool {
+        if self.parts.is_empty() && self.shown.is_empty() {
+            return false;
+        }
+        let mut wanted = self.wanted();
+        for (id, shown) in &mut wanted {
+            shown.node = doc.get_element_by_id(id);
+        }
+        let mut changed = false;
+        // What was set on an element that no longer wants it, or that is
+        // no longer the one with its id.
+        for (id, old) in std::mem::take(&mut self.shown) {
+            let new = wanted.get(&id);
+            let Some(node) = old.node.filter(|&n| doc.get_node(n).is_some()) else {
+                continue;
+            };
+            let same = new.is_some_and(|n| n.node == Some(node));
+            let gone: Vec<&String> = old
+                .properties
+                .keys()
+                .filter(|k| !same || !new.is_some_and(|n| n.properties.contains_key(*k)))
+                .collect();
+            let unset: Vec<&str> = old
+                .attributes
+                .keys()
+                .copied()
+                .filter(|k| !same || !new.is_some_and(|n| n.attributes.contains_key(k)))
+                .collect();
+            if gone.is_empty() && unset.is_empty() {
+                if same {
+                    self.shown.insert(id, old);
+                }
+                continue;
+            }
+            changed = true;
+            damage.touch(doc, node, scale);
+            let mut doc = doc.mutate();
+            for name in gone {
+                doc.set_host_property(node, name, None);
+            }
+            for name in unset {
+                doc.set_host_attribute(node, attribute(name), None);
+            }
+        }
+        for (id, new) in wanted {
+            let Some(node) = new.node else {
+                continue;
+            };
+            let old = self.shown.get(&id).filter(|o| o.node == Some(node));
+            let set: Vec<(&String, &String)> = new
+                .properties
+                .iter()
+                .filter(|(k, v)| old.and_then(|o| o.properties.get(*k)) != Some(*v))
+                .collect();
+            let add: Vec<(&str, &str)> = new
+                .attributes
+                .iter()
+                .filter(|(k, _)| !old.is_some_and(|o| o.attributes.contains_key(*k)))
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            if !set.is_empty() || !add.is_empty() {
+                changed = true;
+                damage.touch(doc, node, scale);
+                let mut doc = doc.mutate();
+                for (name, value) in set {
+                    doc.set_host_property(node, name, Some(value));
+                }
+                for (name, value) in add {
+                    doc.set_host_attribute(node, attribute(name), Some(value));
+                }
+            }
+            self.shown.insert(id, new);
+        }
+        changed
+    }
+
+    /// Pointer `slot` pressed what it drags: `:active` until it releases.
+    pub fn press(
+        &mut self,
+        doc: &mut BaseDocument,
+        damage: &mut Tracker,
+        scale: f64,
+        slot: u64,
+        node: NodeId,
+    ) {
+        self.release_press(doc, damage, scale, slot);
+        damage.touch(doc, node, scale);
+        let chain = doc.hold_active(node);
+        self.active.push((slot, chain));
+    }
+
+    /// Pointer `slot` was released, or lost. Returns whether it held.
+    pub fn release_press(
+        &mut self,
+        doc: &mut BaseDocument,
+        damage: &mut Tracker,
+        scale: f64,
+        slot: u64,
+    ) -> bool {
+        let Some(i) = self.active.iter().position(|a| a.0 == slot) else {
+            return false;
+        };
+        let (_, chain) = self.active.remove(i);
+        if let Some(&node) = chain.last()
+            && doc.get_node(node).is_some()
+        {
+            damage.touch(doc, node, scale);
+        }
+        doc.release_active(&chain);
+        true
+    }
+}
