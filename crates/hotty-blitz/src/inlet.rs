@@ -118,9 +118,10 @@ impl Inlet {
         self.held.front().is_some_and(|c| c.action() == "delta")
     }
 
-    /// Queues `cmd` if it is a delta for a surface rendering away.
+    /// Queues `cmd` if it is a delta or a ready for a surface rendering
+    /// away.
     pub fn queue(&mut self, cmd: &Message) -> bool {
-        if cmd.action() != "delta" {
+        if !matches!(cmd.action(), "delta" | "ready") {
             return false;
         }
         let Some(q) = cmd.get("s").and_then(|s| self.away.get_mut(s)) else {
@@ -137,7 +138,7 @@ impl Inlet {
         self.pacer.take_replies()
     }
 
-    /// Surface `name` went away: deltas for it queue from now.
+    /// Surface `name` went away: deltas and readies for it queue from now.
     pub fn went(&mut self, name: &str) {
         self.away.entry(name.to_string()).or_default();
     }

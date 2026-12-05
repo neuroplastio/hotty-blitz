@@ -2094,8 +2094,8 @@ impl Host {
         );
     }
 
-    /// A command for a surface rendering away: a delta waits for it, and
-    /// anything else waits until it is back. False when it is not away.
+    /// A command for a surface rendering away: a delta or a ready waits
+    /// for it, and anything else waits until it is back. False when it is not away.
     pub(crate) fn queue_if_away(&mut self, cmd: &Message) -> bool {
         let Some(name) = cmd.get("s") else {
             return false;
@@ -4437,6 +4437,34 @@ mod away_tests {
             wheel,
             "the owed wheel went missing while the surface was away"
         );
+    }
+
+    #[test]
+    fn a_ready_for_a_surface_painting_away_waits_for_it() {
+        let mut h = host();
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<body style='margin:0;background:#123'><p id=p>a</p></body>",
+        );
+        send(
+            &mut h,
+            &[("a", "place"), ("s", "x"), ("c", "10"), ("r", "5")],
+            b"",
+        );
+        assert_eq!(sizes(&mut h), vec![("x".to_string(), 100, 100)]);
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        let ops = rmp_serde::to_vec_named(&serde_json::json!({
+            "ops": [{"op": "text", "t": "p", "v": "b"}]
+        }))
+        .unwrap();
+        send(&mut h, &[("a", "delta"), ("s", "x")], &ops);
+        assert_eq!(sizes(&mut h), vec![]);
+        assert!(h.away.contains_key("x"));
+        // The program's answer queues behind the paint, as a delta does.
+        send(&mut h, &[("a", "ready"), ("s", "x"), ("ack", "0")], b"");
+        assert!(h.away.contains_key("x"));
+        assert_eq!(h.inlet.lock().queued("x"), Some(1));
     }
 
     #[test]
