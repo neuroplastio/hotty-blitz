@@ -149,8 +149,9 @@ moves, whatever its CSS, and nothing shows a scrollbar.
   is a row. Its pointer is always a mouse: the terminal under it reports
   no touch, pen or pinch, so a program there hears no fingers and no
   gestures, and an element's `wheel` comes in notches (`precise` false).
-- hotty-blitz neither bounces at an edge nor coasts after a fling, which
-  SPEC §5.3 leaves to the host: a scroll stops where it can go no further.
+- A document's scroll neither bounces at an edge nor coasts after a fling
+  in hotty-blitz, which SPEC §5.3 leaves to the host: it stops where it can
+  go no further.
   A trackpad's momentum on macOS scrolls on as AppKit sends it
   (`HOTTY_SCROLL_MOMENTUM`).
 - `reveal` (SPEC §6.1) scrolls an element into view for the program: its
@@ -163,13 +164,15 @@ moves, whatever its CSS, and nothing shows a scrollbar.
   the root shows its end, from the frame that draws them: shown in the
   window and clipped by no box on the element's chain of containing
   blocks, as CSS clips. A wheel's gesture or a dragged thumb holds it back
-  until the scroll comes to rest: a gesture rests at its end phase
-  (`HOTTY_SCROLL_END`) or 150 ms after its last wheel, which
-  `hotty_host_next_frame` counts as a deadline.
+  until the scroll comes to rest in a 0.11 session: a gesture rests at its
+  end phase (`HOTTY_SCROLL_END`) or 150 ms after its last wheel, which
+  `hotty_host_next_frame` counts as a deadline. A 0.12 session also hears
+  it while things move, and `data-view-margin` has it sent ahead of what
+  comes into sight.
 
 ## Input
 
-The 0.10 C ABI has one call for each kind of input from a pointing device,
+The C ABI has one call for each kind of input from a pointing device,
 and replaces every input call before it (`hotty_host_pointer`,
 `hotty_host_button`, `hotty_host_wheel`, `hotty_host_end_gesture`,
 `hotty_host_touch`, `hotty_host_cells_touch`):
@@ -221,13 +224,21 @@ rounds a surface keeps out is HOST.md §6's estimate; `HOTTY_TRACE` stamps
 
 ### Local feedback
 
-On a paced surface of a 0.12 session the host shows a drag, a gesture and
-the wheel's moves itself until the program's answer (SPEC §9.11, the
-feature `feedback`): the `--hotty-*` properties, `data-hotty-moving` and
-`aria-busy`, ink, `data-release` policies and coasts, and `data-zoom`.
-A coast, a bounce's ease and the wheel's rest need frames: call
-`hotty_host_animate` by the deadline `hotty_host_next_frame` gives, as for
-an animation.
+On a paced surface of a 0.12 session the host moves some things itself
+until the program's answer, the feature `feedback`
+([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md)):
+
+| in the document | the host itself |
+| --- | --- |
+| `data-on="drag"`, `gesture`, `data-wheel="move"` | moves the element as it is dragged, pinched or scrolled |
+| `data-release` | settles or coasts it when it is let go |
+| `data-zoom` | bounds and snaps its scale |
+| `data-ink` | draws the stroke under the pointer |
+
+CSS styles what moves with the `--hotty-*` properties the host writes, and
+with `data-hotty-moving` and `aria-busy`. A coast, a bounce's ease, a held
+pointer's `aim` and the wheel's rest need frames: render by the deadline
+`hotty_host_next_frame` gives, as for an animation.
 
 ### Pointer buttons
 
@@ -317,7 +328,9 @@ touchpad's scroll over it (SPEC §9.9): nothing scrolls,
 `hotty_host_scroll` returns true, and the program hears `wheel` at most
 once a frame with the CSS pixels summed, the pointer's cell and step,
 `precise`, and the kind `"mouse"`. A gesture that began over it stays its
-own to its end.
+own to its end. With `data-wheel="move"` on a paced surface the host also
+moves the element, and sends `wheelend` once the wheel rests (Local
+feedback, above).
 
 ## Text fields
 
