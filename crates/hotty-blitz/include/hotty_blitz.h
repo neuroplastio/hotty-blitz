@@ -427,7 +427,8 @@ typedef struct {
  * pointer leaving ends one, and so does HOTTY_SCROLL_END. Shift turns a
  * wheel's vertical delta horizontal but for an element's wheel. Its events
  * (hover) come through fx; the view it changes (SPEC 9.5) waits for it to
- * come to rest (hotty_host_next_frame). */
+ * come to rest (hotty_host_next_frame). A step of a gesture over a surface
+ * rendering away waits for it, and the call returns without waiting. */
 bool hotty_host_scroll(hotty_host *h, const char *surface, const hotty_scroll *scroll,
                        const hotty_effects *fx);
 

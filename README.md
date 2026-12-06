@@ -24,7 +24,7 @@ a scroll rests, and no `data-view-margin`. The media features of §8 follow
 the device in either.
 
 0.12.x speaks hotty 0.12 and 0.11; the patch number is this repository's own.
-The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.12.0"`.
+The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.12.1"`.
 
 A program can scroll with a `scroll` delta op, by the steps a bound key
 would take from its target, or from the root without one. `a=hit` asks
@@ -191,7 +191,9 @@ and replaces every input call before it (`hotty_host_pointer`,
   events happen once, for the last.
 - `hotty_host_scroll` (`Host::scroll`): a wheel, a touchpad's scroll or a
   finger's pan, in CSS pixels, lines or pages, with whether the device is
-  precise and the platform's phase (begin, update, end, momentum).
+  precise and the platform's phase (begin, update, end, momentum). A step
+  of a gesture over a surface painting away waits for it there, with the
+  pointer's moves, rather than the caller waiting for the paint.
 - `hotty_host_pinch` (`Host::pinch`): a touchpad's pinch and rotation,
   scale and angle since its begin, and how its centre moved where the
   platform says (GTK), not where it doesn't (AppKit).
@@ -236,6 +238,7 @@ until the program's answer, the feature `feedback`
 | in the document | the host itself |
 | --- | --- |
 | `data-on="drag"`, `gesture`, `data-wheel="move"` | moves the element as it is dragged, pinched or scrolled |
+| `data-wheel="move hold"` | holds the wheel's moves as a drag's, until `wheelend`'s answer |
 | `data-release` | settles or coasts it when it is let go |
 | `data-zoom` | bounds and snaps its scale |
 | `data-ink` | draws the stroke under the pointer |
