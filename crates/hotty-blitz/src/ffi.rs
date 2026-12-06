@@ -165,7 +165,7 @@ pub struct HottyHost {
     /// The one before, turned off: it hears what it played taken off at
     /// the next render.
     loops_off: Option<HottyLoopsFn>,
-    feedback: Option<feedback::Callback>,
+    feedback: Option<(u32, feedback::Callback)>,
 }
 
 /// Runs `f` on a live host, catching panics at the C boundary. A panic
@@ -624,8 +624,8 @@ pub unsafe extern "C" fn hotty_host_redeliver(h: *mut HottyHost, surface: *const
     guard_at(h, (), Home::Named(surface), |h| h.host.redeliver(surface))
 }
 
-/// Register the optional intra-surface presenter. Version 1 accepts one
-/// translating group. A NULL callback returns to full-frame delivery.
+/// Register the optional intra-surface presenter. Version 2 additionally
+/// accepts damage for any of the runs. A NULL callback returns to flat frames.
 ///
 /// # Safety
 /// `h` must be valid. The callback has the lifetime and borrowing rules
@@ -636,12 +636,14 @@ pub unsafe extern "C" fn hotty_host_set_feedback_layers(
     version: u32,
     callback: Option<feedback::Callback>,
 ) -> bool {
-    if version != 1 {
+    if !matches!(version, 1 | 2) {
         return false;
     }
     guard(h, false, |h| {
         let changed = match (h.feedback, callback) {
-            (Some(old), Some(new)) => !std::ptr::fn_addr_eq(old, new),
+            (Some((old_version, old)), Some(new)) => {
+                old_version != version || !std::ptr::fn_addr_eq(old, new)
+            }
             (Some(_), None) => true,
             _ => false,
         };
@@ -650,7 +652,7 @@ pub unsafe extern "C" fn hotty_host_set_feedback_layers(
                 surface.materialize_layer();
             }
         }
-        h.feedback = callback;
+        h.feedback = callback.map(|f| (version, f));
         trace::instant(
             "blitz.feedback.capability",
             &[("on", trace::Arg::U(callback.is_some() as u64))],
@@ -706,7 +708,7 @@ pub unsafe extern "C" fn hotty_host_render(h: *mut HottyHost, ctx: *mut c_void, 
         };
         let callback = h.feedback;
         let mut present = |name: &str, update: crate::surface::feedback_layers::LayerUpdate<'_>| {
-            callback.is_some_and(|f| feedback::send(f, ctx, name, update))
+            callback.is_some_and(|(version, f)| feedback::send(version, f, ctx, name, update))
         };
         h.host.render_dirty_feedback(
             &mut |name, frame, damage| {
@@ -1117,7 +1119,15 @@ pub unsafe extern "C" fn hotty_host_scroll(
         let t0 = trace::now();
         let out = h.host.scroll(surface, &input);
         run_paced(h, out.effects, fx);
-        trace::span("blitz.wheel", t0, &[("taken", Arg::U(out.taken as u64))]);
+        trace::span(
+            "blitz.wheel",
+            t0,
+            &[
+                ("taken", Arg::U(out.taken as u64)),
+                ("phase", Arg::U(u64::from(w.phase))),
+                ("unit", Arg::U(u64::from(w.unit))),
+            ],
+        );
         out.taken
     })
 }
@@ -2431,9 +2441,10 @@ mod tests {
         let h = surfaces(&["a"]);
         unsafe {
             assert!((*h).feedback.is_none());
-            assert!(!hotty_host_set_feedback_layers(h, 2, Some(decline)));
+            assert!(!hotty_host_set_feedback_layers(h, 3, Some(decline)));
             assert!((*h).feedback.is_none());
             assert!(hotty_host_set_feedback_layers(h, 1, Some(decline)));
+            assert!(hotty_host_set_feedback_layers(h, 2, Some(decline)));
             assert!(!hotty_host_set_feedback_layers(h, 0, None));
             assert!((*h).feedback.is_some());
             assert!(hotty_host_set_feedback_layers(h, 1, None));

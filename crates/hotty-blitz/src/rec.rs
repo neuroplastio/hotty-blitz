@@ -16,6 +16,7 @@ use anyrender::{
 use blitz_dom::NodeId;
 use kurbo::{Affine, BezPath, PathEl, Shape, Stroke, Vec2};
 use peniko::{BlendMode, Color, Fill, FontData, Style, StyleRef};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -149,7 +150,7 @@ struct GlyphPaint {
     glyph_transform: Option<Affine>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Run {
     Below,
     Moving,
@@ -162,6 +163,8 @@ pub(crate) struct Partition {
     moving: Range<usize>,
     fixed_clips: Vec<usize>,
     pub(crate) clip: kurbo::Rect,
+    owners: HashMap<NodeId, u8>,
+    inert: HashSet<NodeId>,
 }
 
 /// What a frame draws in one rectangle, to be drawn again elsewhere.
@@ -209,9 +212,9 @@ fn owned(p: PaintRef<'_>) -> Paint {
 }
 
 impl Recording {
-    pub(crate) fn for_partition(trace_paint: bool) -> Self {
+    pub(crate) fn for_partition() -> Self {
         Self {
-            command_owners: trace_paint.then(Vec::new),
+            command_owners: Some(Vec::new()),
             ..Self::default()
         }
     }
@@ -260,9 +263,10 @@ impl Recording {
     }
 
     pub(crate) fn into_partition(
-        mut self,
+        self,
         moving: Range<usize>,
         viewport: kurbo::Rect,
+        inert_node: impl Fn(NodeId) -> bool,
     ) -> Option<Partition> {
         if !self.open.is_empty() || moving.end > self.cmds.len() {
             return self.decline_partition("unbalanced", self.open.first().copied(), viewport);
@@ -338,12 +342,32 @@ impl Recording {
         if clip.is_zero_area() {
             return self.decline_partition("empty-clip", fixed_clips.last().copied(), clip);
         }
-        self.command_owners = None;
+        let mut owners = HashMap::new();
+        let mut inert = HashSet::new();
+        const ABOVE: u8 = 4;
+        for (i, owner) in self.command_owners.iter().flatten().enumerate() {
+            if let Some(node) = owner {
+                let bit = if i < moving.start {
+                    1
+                } else if i < moving.end {
+                    2
+                } else {
+                    ABOVE
+                };
+                let runs = owners.entry(*node).or_insert(0);
+                if bit == ABOVE && *runs & ABOVE == 0 && inert_node(*node) {
+                    inert.insert(*node);
+                }
+                *runs |= bit;
+            }
+        }
         Some(Partition {
             recording: self,
             moving,
             fixed_clips,
             clip,
+            owners,
+            inert,
         })
     }
 
@@ -647,27 +671,41 @@ impl Partition {
         })
     }
 
-    pub(crate) fn same_stationary(&self, other: &Self) -> bool {
+    pub(crate) fn same_fixed_clip(&self, other: &Self) -> bool {
         self.clip == other.clip
-            && [Run::Below, Run::Above].into_iter().all(|run| {
-                let a = self.range(run);
-                let b = other.range(run);
-                a.len() == b.len()
-                    && a.zip(b)
-                        .all(|(a, b)| self.recording.command_eq(a, &other.recording, b))
-            })
+            && self.fixed_clips.len() == other.fixed_clips.len()
+            && self
+                .fixed_clips
+                .iter()
+                .zip(&other.fixed_clips)
+                .all(|(&a, &b)| self.recording.command_eq(a, &other.recording, b))
     }
 
-    pub(crate) fn moving_changes(&self, other: &Self) -> (Range<usize>, Range<usize>) {
+    pub(crate) fn has_crossing(&self, other: &Self) -> bool {
+        self.owners
+            .iter()
+            .any(|(node, bits)| other.owners.get(node).is_some_and(|new| bits != new))
+    }
+
+    pub(crate) fn same_run(&self, other: &Self, run: Run) -> bool {
+        let a = self.range(run);
+        let b = other.range(run);
+        a.len() == b.len()
+            && a.zip(b)
+                .all(|(a, b)| self.recording.command_eq(a, &other.recording, b))
+    }
+
+    pub(crate) fn changes(&self, other: &Self, run: Run) -> (Range<usize>, Range<usize>) {
         let same = |a, b| self.recording.command_eq(a, &other.recording, b);
-        let prefix = self
-            .moving
+        let a = self.range(run);
+        let b = other.range(run);
+        let prefix = a
             .clone()
-            .zip(other.moving.clone())
+            .zip(b.clone())
             .take_while(|&(a, b)| same(a, b))
             .count();
-        let a = self.moving.start + prefix..self.moving.end;
-        let b = other.moving.start + prefix..other.moving.end;
+        let a = a.start + prefix..a.end;
+        let b = b.start + prefix..b.end;
         let suffix = a
             .clone()
             .rev()
@@ -675,6 +713,43 @@ impl Partition {
             .take_while(|&(a, b)| same(a, b))
             .count();
         (a.start..a.end - suffix, b.start..b.end - suffix)
+    }
+
+    pub(crate) fn inert_changes(
+        &self,
+        other: &Self,
+        changes: &(Range<usize>, Range<usize>),
+    ) -> bool {
+        let inert = |part: &Self, mut run: Range<usize>| {
+            let owners = part.recording.command_owners.as_ref().unwrap();
+            run.all(|i| owners[i].is_some_and(|node| part.inert.contains(&node)))
+        };
+        inert(self, changes.0.clone()) && inert(other, changes.1.clone())
+    }
+
+    pub(crate) fn stationary_change_bounds(&self, changes: Range<usize>) -> Vec<kurbo::Rect> {
+        let rec = &self.recording;
+        let mut bounds = Vec::new();
+        // A mask or destructive blend can change an isolated destination
+        // outside the individual command's bounds. Include the enclosing
+        // private group for any change there. A fixed enclosing clip does
+        // not extend the ink of any command in the changed run.
+        let mut private = Vec::new();
+        for i in self.moving.end..changes.end {
+            if private.last().is_some_and(|&(end, _)| end == i) {
+                private.pop();
+            }
+            if matches!(&rec.cmds[i], Cmd::Layer { blend, .. } if *blend == BlendMode::default()) {
+                private.push((rec.ends[i], rec.bounds[i]));
+            }
+            if changes.contains(&i) {
+                bounds.push(rec.bounds[i]);
+                if let Some(&(_, group)) = private.last() {
+                    bounds.push(group);
+                }
+            }
+        }
+        bounds
     }
 
     pub(crate) fn tile_changed(

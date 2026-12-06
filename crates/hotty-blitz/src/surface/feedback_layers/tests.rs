@@ -148,15 +148,27 @@ fn compose(
 }
 
 fn assert_pixels(got: &[u8], expected: &Frame, tolerance: u8, context: impl std::fmt::Debug) {
+    assert_pixel_tolerance(got, expected, |_, _| tolerance, context);
+}
+
+fn assert_pixel_tolerance(
+    got: &[u8],
+    expected: &Frame,
+    tolerance: impl Fn(u32, u32) -> u8,
+    context: impl std::fmt::Debug,
+) {
     assert_eq!(got.len(), expected.rgba.len(), "{context:?}");
+    let w = expected.width as usize;
     let mismatches = got
         .chunks_exact(4)
         .zip(expected.rgba.chunks_exact(4))
         .enumerate()
-        .filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > tolerance));
+        .filter(|(i, (a, b))| {
+            let tolerance = tolerance((i % w) as u32, (i / w) as u32);
+            a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > tolerance)
+        });
     let mut mismatches = mismatches.peekable();
     if let Some((i, (a, b))) = mismatches.peek().copied() {
-        let w = expected.width as usize;
         panic!(
             "{context:?}: {} pixels differ, first at ({},{}) {a:?} vs {b:?}",
             mismatches.count(),
@@ -401,7 +413,12 @@ fn visible_sentinel_and_inserted_tiles_keep_the_current_moving_pose() {
         .expect("local tile damage");
     assert_eq!(stationary(&scene), still);
     assert_eq!(scene.offset, offset);
-    assert_moving_damage(&old_moving, &scene.backing.moving, &changed);
+    assert!(changed[0].is_none() && changed[2].is_none());
+    assert_moving_damage(
+        &old_moving,
+        &scene.backing.moving,
+        changed[1].as_deref().unwrap(),
+    );
 
     for offset in [offset, (-37, 0)] {
         assert!(scene.translate(layered.surfaces.get_mut(SURFACE).unwrap(), offset));

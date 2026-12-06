@@ -1398,6 +1398,7 @@ impl Host {
                 s.placed
                     && (s.dirty
                         || s.pipe_done()
+                        || s.feedback_done()
                         || !s.unseen && s.next_frame().is_some_and(|t| t <= now)
                         || view_rest(&self.gesture, name, s, now).is_some_and(|t| t <= now)
                         || wheel_rest_at(&self.gesture, name, s, now).is_some_and(|t| t <= now))
@@ -1420,7 +1421,10 @@ impl Host {
             || self.owed_input()
             || !self.ready.is_empty()
             || self.away.values().any(|a| a.done())
-            || self.surfaces.values().any(|s| s.placed && s.pipe_done())
+            || self
+                .surfaces
+                .values()
+                .any(|s| s.placed && (s.pipe_done() || s.feedback_done()))
         {
             return Some(now);
         }
@@ -1745,7 +1749,7 @@ impl Host {
                     s.not_only_animation();
                     s.set_dirty();
                 }
-                if !((s.dirty || s.pipe_done()) && s.placed) {
+                if !((s.dirty || s.pipe_done() || s.feedback_done()) && s.placed) {
                     return;
                 }
                 // Loops the embedder plays come off first: the frame this

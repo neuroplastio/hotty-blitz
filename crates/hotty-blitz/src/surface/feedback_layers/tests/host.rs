@@ -1,7 +1,7 @@
 use super::super::{LayerContent, LayerUpdate};
 use super::{
-    CAMERA, SURFACE, TILE_INSERTION, WHEEL, assert_hit, assert_moving_damage, assert_pixels,
-    canvas, cmd, compose, oracle, placed,
+    CAMERA, SURFACE, TILE_INSERTION, WHEEL, assert_hit, assert_moving_damage,
+    assert_pixel_tolerance, assert_pixels, canvas, cmd, compose, oracle, placed, promote,
 };
 use crate::{
     Device, Effect, Frame, Host, Mods, PointerKind, Rect, ScrollInput, ScrollPhase, ScrollUnit,
@@ -19,6 +19,7 @@ enum Change {
     Promote,
     Pose,
     Tiles(Vec<Rect>),
+    PatchRuns([Option<Vec<Rect>>; 3]),
 }
 
 #[derive(Default)]
@@ -45,6 +46,24 @@ fn copy_frame(frame: &Frame) -> Frame {
     }
 }
 
+fn patch_frame(retained: &mut Frame, next: &Frame, damage: &[Rect]) {
+    if damage.is_empty() {
+        *retained = copy_frame(next);
+        return;
+    }
+    assert_eq!((retained.width, retained.height), (next.width, next.height));
+    assert_moving_damage(&retained.rgba, next, damage);
+    let stride = retained.width as usize * 4;
+    for r in damage {
+        for y in r.y..r.y + r.h {
+            let start = y as usize * stride + r.x as usize * 4;
+            let end = start + r.w as usize * 4;
+            retained.rgba[start..end].copy_from_slice(&next.rgba[start..end]);
+        }
+    }
+    retained.generation = next.generation;
+}
+
 impl Presenter {
     fn layers(&mut self, update: LayerUpdate<'_>) -> bool {
         assert!(self.change.is_none(), "one publication per render");
@@ -60,20 +79,17 @@ impl Presenter {
             LayerContent::Pose => Change::Pose,
             LayerContent::Tiles { moving, damage } => {
                 let [_, retained, _] = self.images.as_mut().unwrap();
-                assert_eq!(
-                    (retained.width, retained.height),
-                    (moving.width, moving.height)
-                );
-                assert_moving_damage(&retained.rgba, moving, damage);
-                let stride = retained.width as usize * 4;
-                for r in damage {
-                    for y in r.y..r.y + r.h {
-                        let start = y as usize * stride + r.x as usize * 4;
-                        let end = start + r.w as usize * 4;
-                        retained.rgba[start..end].copy_from_slice(&moving.rgba[start..end]);
+                patch_frame(retained, moving, damage);
+                Change::Tiles(damage.to_vec())
+            }
+            LayerContent::PatchRuns(patches) => {
+                let retained = self.images.as_mut().unwrap();
+                for (retained, patch) in retained.iter_mut().zip(patches) {
+                    if let Some((frame, damage)) = patch {
+                        patch_frame(retained, frame, damage);
                     }
                 }
-                Change::Tiles(damage.to_vec())
+                Change::PatchRuns(patches.map(|patch| patch.map(|(_, damage)| damage.to_vec())))
             }
         };
         if change != Change::Promote {
@@ -155,17 +171,53 @@ impl Presenter {
             assert_pixels(&self.flat, expected, 0, context);
         }
     }
+
+    fn matches_diagnostic(&self, mut full: Host, context: &str) {
+        let fresh = promote(&mut full).expect("freshly rasterized split");
+        let images = self.images.as_ref().unwrap();
+        assert_pixels(&images[2].rgba, &fresh.backing.above, 0, context);
+        let surface = &full.surfaces[SURFACE];
+        let label = surface.doc.get_element_by_id("count").unwrap();
+        let label = surface.doc.get_client_bounding_rect(label).unwrap();
+        let actual = compose(
+            images.each_ref(),
+            self.clip.unwrap(),
+            self.origin,
+            self.offset,
+            SIZE,
+        );
+        assert_pixel_tolerance(
+            &actual,
+            full.frame(SURFACE).unwrap(),
+            |x, y| {
+                // Premultiplying the glyphs over the translucent panel first
+                // can accumulate a second rounding unit at their edges.
+                let in_label = (label.x..label.x + label.width).contains(&(x as f64))
+                    && (label.y..label.y + label.height).contains(&(y as f64));
+                let alpha = super::pixel(&images[2], x as i32, y as i32)[3];
+                if in_label && (209..255).contains(&alpha) {
+                    2
+                } else {
+                    1
+                }
+            },
+            context,
+        );
+    }
+}
+
+fn keep_wheel_live(host: &mut Host, at: Instant) {
+    // Keep an explicit test gesture live even if a slow debug paint took
+    // longer than the wheel-idle interval on a loaded test machine.
+    for part in &mut host.surfaces.get_mut(SURFACE).unwrap().feedback.parts {
+        if part.wheeled_at.is_some() {
+            part.wheeled_at = Some(at);
+        }
+    }
 }
 
 fn wheel(host: &mut Host, phase: ScrollPhase, dx: f64) -> Vec<Effect> {
-    // Keep an explicit test gesture live even if a slow debug paint took
-    // longer than the wheel-idle interval on a loaded test machine.
-    let now = Instant::now();
-    for part in &mut host.surfaces.get_mut(SURFACE).unwrap().feedback.parts {
-        if part.wheeled_at.is_some() {
-            part.wheeled_at = Some(now);
-        }
-    }
+    keep_wheel_live(host, Instant::now());
     let output = host.scroll(
         SURFACE,
         &ScrollInput {
@@ -415,4 +467,208 @@ fn the_drag_keeps_new_tiles_visible_when_the_coasts_rest_is_answered() {
     presenter.matches(&full, "coast at the committed rest");
     assert_hit(&host, &full, (88.0, 85.0), Some("overlap"));
     assert_hit(&host, &full, (244.25, 158.75), Some("exposed"));
+}
+
+const DIAGNOSTIC_CSS: &str = "#traffic{position:absolute;right:9px;bottom:15px;z-index:8;\
+    width:88px;height:53px;color:#234;background:#cbe9ded0;pointer-events:none;\
+    font:12px sans-serif;padding:4px} #traffic svg{display:block}";
+
+type Diagnostic<'a> = (&'a str, &'a str, &'a str);
+const FIRST: Diagnostic<'_> = ("20 fps", "0,12 16,10 25,8 42,6", "collecting");
+const SECOND: Diagnostic<'_> = ("85 fps", "0,12 16,3 25,12 42,1", "working");
+const THIRD: Diagnostic<'_> = ("144 fps", "0,8 16,4 25,8 42,12", "held");
+
+fn diagnostic(travel: f64, tiles: &str, (text, points, legend): Diagnostic<'_>) -> Host {
+    let mut html = canvas(
+        [CAMERA[0] + travel, CAMERA[1]],
+        WHEEL,
+        tiles,
+        DIAGNOSTIC_CSS,
+    );
+    html.push_str(&format!(
+        "<aside id=traffic><span id=count>{text}</span>\
+            <svg width=45 height=15><polyline id=plot points='{points}' fill='none' stroke='green' stroke-width='2' /></svg>\
+            <div id=legend><span>{legend}</span></div></aside>"
+    ));
+    placed(1.0, &html)
+}
+
+fn diagnostic_ops((text, points, legend): Diagnostic<'_>) -> Value {
+    json!([
+        {"op":"text", "t":"count", "v":text},
+        {"op":"attr", "t":"plot", "k":"points", "v":points},
+        {"op":"inner", "t":"legend", "v":format!("<span>{legend}</span>")}
+    ])
+}
+
+fn hold_raster(
+    host: &mut Host,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let (start_tx, started) = std::sync::mpsc::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    let (done_tx, finished) = std::sync::mpsc::channel();
+    host.surfaces
+        .get_mut(SURFACE)
+        .unwrap()
+        .layers
+        .scene
+        .as_mut()
+        .unwrap()
+        .raster_gate = Some(super::super::paint::RasterGate {
+        started: start_tx,
+        resume: resume_rx,
+        finished: done_tx,
+    });
+    (started, resume, finished)
+}
+
+fn wait_for_raster(host: &Host) {
+    let until = Instant::now() + Duration::from_secs(3);
+    while !host.surfaces[SURFACE].feedback_done() {
+        assert!(Instant::now() < until, "stationary raster should return");
+        std::thread::yield_now();
+    }
+    assert!(host.has_dirty());
+    assert!(host.next_frame().is_some_and(|t| t <= Instant::now()));
+}
+
+#[test]
+fn diagnostic_raster_leaves_pose_live_and_cannot_outlive_the_answer() {
+    let mut host = diagnostic(0.0, "", FIRST);
+    let mut presenter = Presenter::default();
+    // The test controls worker completion and the camera answer. Do not let
+    // the real-time wheel idle interval release the fixture while they wait.
+    let keep_held =
+        |host: &mut Host| keep_wheel_live(host, Instant::now() + Duration::from_secs(30));
+    presenter.render(&mut host, Vec::new());
+    let begin = wheel(&mut host, ScrollPhase::Begin, 8.0);
+    keep_held(&mut host);
+    presenter.render(&mut host, begin);
+    assert_eq!(presenter.change, Some(Change::Promote));
+    let generation = presenter.generation;
+    let above = presenter.images.as_ref().unwrap()[2].rgba.clone();
+
+    let (started, resume, finished) = hold_raster(&mut host);
+    let effects = answer_delta(&mut host, diagnostic_ops(SECOND));
+    presenter.render(&mut host, effects);
+    assert_eq!(presenter.change, None);
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stationary raster should run away");
+    let moved = wheel(&mut host, ScrollPhase::Update, 18.0);
+    keep_held(&mut host);
+    presenter.render(&mut host, moved);
+    assert_eq!(presenter.change, Some(Change::Pose));
+    assert_eq!(presenter.generation, generation);
+    assert_eq!(presenter.images.as_ref().unwrap()[2].rgba, above);
+    presenter.matches(
+        &diagnostic(-26.0, "", FIRST),
+        "pose while the old overlay remains visible",
+    );
+    let pose = presenter.offset;
+    let effects = answer_delta(&mut host, diagnostic_ops(THIRD));
+    presenter.render(&mut host, effects);
+    assert_eq!(presenter.change, None);
+
+    resume.send(()).unwrap();
+    finished.recv_timeout(Duration::from_secs(3)).unwrap();
+    wait_for_raster(&host);
+    presenter.render(&mut host, Vec::new());
+    assert_eq!(presenter.change, None, "the older raster was superseded");
+    wait_for_raster(&host);
+    presenter.render(&mut host, Vec::new());
+    assert!(matches!(
+        presenter.change,
+        Some(Change::PatchRuns([None, None, Some(_)]))
+    ));
+    assert_eq!(presenter.offset, pose);
+    assert_eq!(presenter.generation, generation);
+    let updated_above = &presenter.images.as_ref().unwrap()[2].rgba;
+    assert!(
+        updated_above
+            .chunks_exact(4)
+            .zip(above.chunks_exact(4))
+            .any(|(after, before)| after == [0, 128, 0, 255] && after != before),
+        "the updated polyline paints pixels the old one did not"
+    );
+    presenter.matches_diagnostic(
+        diagnostic(-26.0, "", THIRD),
+        "stationary damage at latest pose",
+    );
+
+    let (started, resume, finished) = hold_raster(&mut host);
+    let effects = answer_delta(&mut host, diagnostic_ops(FIRST));
+    presenter.render(&mut host, effects);
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(host.surfaces[SURFACE].has_feedback_scene());
+    let answer = answer_delta(
+        &mut host,
+        json!([
+            {"op":"var", "t":SURFACE, "k":"--canvas-x", "v":"10"}
+        ]),
+    );
+    presenter.render(&mut host, answer);
+    assert_eq!(presenter.change, Some(Change::Flat));
+    presenter.matches(
+        &diagnostic(-31.0, "", FIRST),
+        "flat answer includes the pending diagnostic update",
+    );
+    resume.send(()).unwrap();
+    finished.recv_timeout(Duration::from_secs(3)).unwrap();
+    presenter.render(&mut host, Vec::new());
+    assert_eq!(
+        presenter.change, None,
+        "no late work belongs to the answered generation"
+    );
+    assert!(!host.surfaces[SURFACE].has_feedback_scene());
+}
+
+#[test]
+fn moving_and_stationary_damage_share_one_publication() {
+    let mut host = diagnostic(0.0, "", FIRST);
+    let mut presenter = Presenter::default();
+    presenter.render(&mut host, Vec::new());
+    let begin = wheel(&mut host, ScrollPhase::Begin, 8.0);
+    presenter.render(&mut host, begin);
+    assert_eq!(presenter.change, Some(Change::Promote));
+    let generation = presenter.generation;
+    let mut ops = diagnostic_ops(SECOND);
+    ops.as_array_mut()
+        .unwrap()
+        .push(json!({"op":"append", "t":"tiles", "v":TILE_INSERTION}));
+    let mut effects = answer_delta(&mut host, ops);
+    effects.extend(wheel(&mut host, ScrollPhase::Update, 18.0));
+    presenter.render(&mut host, effects);
+    assert!(matches!(
+        presenter.change,
+        Some(Change::PatchRuns([None, Some(_), Some(_)]))
+    ));
+    assert_eq!(presenter.generation, generation);
+    presenter.matches_diagnostic(
+        diagnostic(-26.0, TILE_INSERTION, SECOND),
+        "mixed damage at latest pose",
+    );
+}
+
+#[test]
+fn a_reflected_ancestor_retires_device_axis_motion() {
+    let mut host = diagnostic(0.0, "", FIRST);
+    let mut presenter = Presenter::default();
+    presenter.render(&mut host, Vec::new());
+    let begin = wheel(&mut host, ScrollPhase::Begin, 8.0);
+    presenter.render(&mut host, begin);
+    assert_eq!(presenter.change, Some(Change::Promote));
+    let change = answer_delta(
+        &mut host,
+        json!([
+            {"op":"attr", "t":"shell", "k":"style", "v":"transform:scaleX(-1)"}
+        ]),
+    );
+    presenter.render(&mut host, change);
+    assert_eq!(presenter.change, Some(Change::Flat));
+    assert!(!host.surfaces[SURFACE].has_feedback_scene());
 }

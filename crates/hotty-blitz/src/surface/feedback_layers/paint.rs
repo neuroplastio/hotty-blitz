@@ -1,8 +1,14 @@
 //! Back a translating stacking context with three independent rasters.
 
 use anyrender::ImageRenderer;
-use blitz_dom::{BaseDocument, NodeId};
+use blitz_dom::{BaseDocument, CopyStyleGetters as _, NodeId};
 use kurbo::{Affine, Rect as KRect};
+use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc,
+};
 
 use crate::Rect;
 use crate::paint::Inked;
@@ -13,6 +19,9 @@ use crate::trace;
 const TILE: u32 = 64;
 /// Bound the extra RGBA backing held for one promoted surface.
 const MAX_BACKING_BYTES: u64 = 128 << 20;
+/// Bound the workers that can outlive a scene during rapid replacement.
+const MAX_WORKERS: usize = 4;
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) struct Backing {
     pub(super) below: Frame,
@@ -40,8 +49,7 @@ fn record(
     size: (u32, u32),
     margin: u32,
 ) -> Option<Partition> {
-    let trace_paint = trace::on();
-    let mut recording = Recording::for_partition(trace_paint);
+    let mut recording = Recording::for_partition();
     let mut scene = Inked::new(&mut recording, renderers.ink());
     let moving = blitz_paint::paint_scene_partition(
         &mut scene,
@@ -52,17 +60,19 @@ fn record(
         margin,
         blitz_paint::PaintPartitionHooks {
             command_count: |s| s.inner.command_count(),
-            paint_node: if trace_paint {
-                Some(|s, node| s.inner.set_paint_node(node))
-            } else {
-                None
-            },
+            paint_node: Some(|s, node| s.inner.set_paint_node(node)),
         },
     );
     let Some(moving) = moving else {
         return paint_decline("traversal", mover, size);
     };
-    recording.into_partition(moving, viewport(size))
+    recording.into_partition(moving, viewport(size), |id| {
+        doc.get_node(id)
+            .and_then(|n| n.primary_styles())
+            .is_some_and(|s| {
+                s.clone_pointer_events() == style::computed_values::pointer_events::T::None
+            })
+    })
 }
 
 fn paint_decline<T>(reason: &str, mover: NodeId, (w, h): (u32, u32)) -> Option<T> {
@@ -177,19 +187,111 @@ pub(super) fn raster(
     })
 }
 
+/// Damage is local to each texture. An empty list marks a whole run
+/// replacement, and an absent list leaves that run intact.
+pub(super) type RunDamage = [Option<Vec<Rect>>; 3];
+
+const RUNS: [Run; 3] = [Run::Below, Run::Moving, Run::Above];
+
+enum Work {
+    Whole,
+    Tiles(Vec<Rect>),
+}
+
+pub(super) struct Plan {
+    commands: Partition,
+    views: [KRect; 3],
+    work: [Option<Work>; 3],
+    pub(super) inert_above: bool,
+    #[cfg(test)]
+    pub(super) gate: Option<RasterGate>,
+}
+
+#[cfg(test)]
+pub(super) struct RasterGate {
+    pub(super) started: mpsc::Sender<()>,
+    pub(super) resume: mpsc::Receiver<()>,
+    pub(super) finished: mpsc::Sender<()>,
+}
+
+enum Pixels {
+    Whole(Frame),
+    Tiles(Vec<(Rect, Frame)>),
+}
+
+pub(super) struct Rendered {
+    commands: Partition,
+    pixels: [Option<Pixels>; 3],
+}
+
+fn tile_view(tile: Rect, view: KRect) -> KRect {
+    KRect::from_origin_size(
+        (view.x0 + f64::from(tile.x), view.y0 + f64::from(tile.y)),
+        (f64::from(tile.w), f64::from(tile.h)),
+    )
+}
+
+fn tiles(view: KRect, changed: impl Fn(KRect) -> bool) -> Vec<Rect> {
+    let (w, h) = dimensions(view);
+    let mut damage = Vec::new();
+    for y in (0..h).step_by(TILE as usize) {
+        for x in (0..w).step_by(TILE as usize) {
+            let tile = Rect {
+                x,
+                y,
+                w: TILE.min(w - x),
+                h: TILE.min(h - y),
+            };
+            if changed(tile_view(tile, view)) {
+                damage.push(tile);
+            }
+        }
+    }
+    damage
+}
+
+/// Merge adjacent tiles into horizontal spans, then extend spans whose
+/// columns match on consecutive rows. The covered pixels stay identical.
+fn join_tiles(tiles: Vec<Rect>) -> Vec<Rect> {
+    let mut spans: Vec<Rect> = Vec::new();
+    for tile in tiles {
+        if let Some(row) = spans.last_mut()
+            && row.y == tile.y
+            && row.x + row.w == tile.x
+        {
+            row.w += tile.w;
+        } else {
+            spans.push(tile);
+        }
+    }
+    let mut last = HashMap::new();
+    let mut joined: Vec<Rect> = Vec::new();
+    for span in spans {
+        let index = last.entry((span.x, span.w)).or_insert(joined.len());
+        if let Some(rect) = joined.get_mut(*index)
+            && rect.y + rect.h == span.y
+        {
+            rect.h += span.h;
+        } else {
+            *index = joined.len();
+            joined.push(span);
+        }
+    }
+    joined
+}
+
 impl Backing {
-    /// Record the resolved document at the backing's original pose. If the
-    /// fixed runs still match, update only tiles whose paint commands changed.
-    /// Returned damage is in moving texture coordinates, including overscan.
-    pub(super) fn repaint(
-        &mut self,
+    /// Record the resolved document at the original pose and identify the
+    /// old and new ink of runs eligible for an in-place update.
+    pub(super) fn plan(
+        &self,
         doc: &BaseDocument,
         renderers: &mut Renderers,
         mover: NodeId,
         scale: f64,
         size: (u32, u32),
         margin: u32,
-    ) -> Option<Vec<Rect>> {
+    ) -> Option<Plan> {
         if self.viewport_size != size {
             return None;
         }
@@ -197,82 +299,256 @@ impl Backing {
         let moving_view = next.clip.inflate(f64::from(margin), f64::from(margin));
         if origin(moving_view) != self.origin
             || dimensions(moving_view) != self.moving_size
-            || !self.commands.same_stationary(&next)
+            || !self.commands.same_fixed_clip(&next)
+            || self.commands.has_crossing(&next)
+            || !self.commands.same_run(&next, Run::Below)
         {
             return None;
         }
 
-        let changes = self.commands.moving_changes(&next);
-        if changes.0.is_empty() && changes.1.is_empty() {
-            return Some(Vec::new());
+        let views = [viewport(size), moving_view, viewport(size)];
+        let old_frames = [&self.below, &self.moving, &self.above];
+        let mut work = [None, None, None];
+        let mut inert_above = false;
+        for i in [1, 2] {
+            let run = RUNS[i];
+            let changes = self.commands.changes(&next, run);
+            if changes.0.is_empty() && changes.1.is_empty() {
+                continue;
+            }
+            // Filters can sample across tile boundaries.
+            if self.commands.filtered(run) || next.filtered(run) {
+                return None;
+            }
+            if run == Run::Above {
+                inert_above = self.commands.inert_changes(&next, &changes);
+            }
+            let has_ink = next.has_ink(run, views[i]);
+            if has_ink == old_frames[i].rgba.is_empty() {
+                work[i] = Some(Work::Whole);
+                continue;
+            }
+            if !has_ink {
+                continue;
+            }
+            let damage = if run == Run::Moving {
+                tiles(views[i], |view| {
+                    self.commands.tile_changed(&next, &changes, view)
+                })
+            } else {
+                let a = self.commands.stationary_change_bounds(changes.0);
+                let b = next.stationary_change_bounds(changes.1);
+                tiles(views[i], |view| {
+                    a.iter().chain(&b).any(|ink| ink.overlaps(view))
+                })
+            };
+            if !damage.is_empty() {
+                work[i] = Some(Work::Tiles(damage));
+            }
         }
-        // Filters can sample across tile boundaries.
-        if self.commands.filtered(Run::Moving) || next.filtered(Run::Moving) {
+        Some(Plan {
+            commands: next,
+            views,
+            inert_above: inert_above && work[1].is_none() && work[2].is_some(),
+            work,
+            #[cfg(test)]
+            gate: None,
+        })
+    }
+
+    pub(super) fn apply(&mut self, rendered: Rendered) -> RunDamage {
+        let mut damage: RunDamage = Default::default();
+        for (i, (frame, patch)) in [&mut self.below, &mut self.moving, &mut self.above]
+            .into_iter()
+            .zip(rendered.pixels)
+            .enumerate()
+        {
+            let Some(patch) = patch else { continue };
+            let generation = frame.generation + 1;
+            damage[i] = Some(match patch {
+                Pixels::Whole(next) => {
+                    *frame = next;
+                    Vec::new()
+                }
+                Pixels::Tiles(tiles) => tiles
+                    .into_iter()
+                    .map(|(tile, pixels)| {
+                        copy_rect(
+                            &pixels.rgba,
+                            pixels.width,
+                            pixels.full(),
+                            &mut frame.rgba,
+                            frame.width,
+                            (tile.x, tile.y),
+                        );
+                        tile
+                    })
+                    .collect(),
+            });
+            frame.generation = generation;
+        }
+        self.commands = rendered.commands;
+        damage
+    }
+}
+
+impl Plan {
+    pub(super) fn raster(self, renderers: &mut Renderers) -> Rendered {
+        #[cfg(test)]
+        let finished = self.gate.map(|gate| {
+            let _ = gate.started.send(());
+            let _ = gate.resume.recv();
+            gate.finished
+        });
+        let mut pixels = [None, None, None];
+        for (i, work) in self.work.into_iter().enumerate() {
+            let Some(work) = work else { continue };
+            let (run, view) = (RUNS[i], self.views[i]);
+            pixels[i] = Some(match work {
+                Work::Whole => Pixels::Whole(backing_frame(renderers, &self.commands, run, view)),
+                Work::Tiles(tiles) => {
+                    // Above replays every isolated stationary group for each
+                    // window. Merge adjacent damage before that work.
+                    let tiles = if run == Run::Above {
+                        join_tiles(tiles)
+                    } else {
+                        tiles
+                    };
+                    let rendered = tiles
+                        .into_iter()
+                        .map(|tile| {
+                            let mut pixels = empty_frame((tile.w, tile.h));
+                            raster_run(
+                                renderers,
+                                &self.commands,
+                                run,
+                                tile_view(tile, view),
+                                false,
+                                &mut pixels,
+                            );
+                            (tile, pixels)
+                        })
+                        .collect();
+                    Pixels::Tiles(rendered)
+                }
+            });
+        }
+        #[cfg(test)]
+        if let Some(finished) = finished {
+            let _ = finished.send(());
+        }
+        Rendered {
+            commands: self.commands,
+            pixels,
+        }
+    }
+}
+
+struct Job {
+    revision: u64,
+    plan: Plan,
+}
+
+pub(super) struct Done {
+    pub(super) revision: u64,
+    pub(super) result: Option<Rendered>,
+}
+
+// SAFETY: As with the ordinary raster pipe in rec.rs, the recording and
+// its pixels have one owner. Commands hold owned shapes and shared font
+// and image bytes. Neither a DOM nor a renderer crosses the channel.
+unsafe impl Send for Job {}
+unsafe impl Send for Done {}
+
+pub(super) struct Worker {
+    jobs: mpsc::Sender<Job>,
+    results: mpsc::Receiver<Done>,
+    ready: Arc<AtomicBool>,
+    pub(super) pending: Option<u64>,
+}
+
+struct WorkerSlot;
+
+impl WorkerSlot {
+    fn acquire() -> Option<Self> {
+        WORKERS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_WORKERS).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self)
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        WORKERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Worker {
+    pub(super) fn new(store: Arc<crate::net::Store>) -> Option<Self> {
+        let slot = WorkerSlot::acquire()?;
+        let (jobs, input) = mpsc::channel::<Job>();
+        let (output, results) = mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(false));
+        let finished = ready.clone();
+        std::thread::Builder::new()
+            .name("hotty-feedback-raster".into())
+            .spawn(move || {
+                let _slot = slot;
+                let mut renderers = Renderers::default();
+                while let Ok(job) = input.recv() {
+                    let t0 = trace::now();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.plan.raster(&mut renderers)
+                    }))
+                    .ok();
+                    if result.is_none() {
+                        crate::unwound(&mut renderers);
+                    }
+                    trace::span("blitz.feedback.run_raster", t0, &[]);
+                    if output
+                        .send(Done {
+                            revision: job.revision,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    finished.store(true, Ordering::Release);
+                    trace::flush();
+                    store.wake();
+                }
+            })
+            .ok()?;
+        Some(Self {
+            jobs,
+            results,
+            ready,
+            pending: None,
+        })
+    }
+
+    pub(super) fn submit(&mut self, revision: u64, plan: Plan) -> Result<(), Box<Plan>> {
+        debug_assert!(self.pending.is_none());
+        self.jobs
+            .send(Job { revision, plan })
+            .map_err(|e| Box::new(e.0.plan))?;
+        self.pending = Some(revision);
+        Ok(())
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take(&mut self) -> Option<Done> {
+        if !self.ready.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let has_ink = next.has_ink(Run::Moving, moving_view);
-        let (w, h) = self.moving_size;
-        let tile_view = |tile: Rect| {
-            KRect::from_origin_size(
-                (
-                    moving_view.x0 + f64::from(tile.x),
-                    moving_view.y0 + f64::from(tile.y),
-                ),
-                (f64::from(tile.w), f64::from(tile.h)),
-            )
-        };
-        let mut damage = Vec::new();
-        for y in (0..h).step_by(TILE as usize) {
-            for x in (0..w).step_by(TILE as usize) {
-                let tile = Rect {
-                    x,
-                    y,
-                    w: TILE.min(w - x),
-                    h: TILE.min(h - y),
-                };
-                if self.commands.tile_changed(&next, &changes, tile_view(tile)) {
-                    damage.push(tile);
-                }
-            }
-        }
-
-        if damage.is_empty() {
-            self.commands = next;
-            return Some(damage);
-        }
-        let generation = self.moving.generation + 1;
-        if !has_ink {
-            self.moving = empty_frame((0, 0));
-        } else {
-            if self.moving.rgba.is_empty() {
-                self.moving = empty_frame(self.moving_size);
-            }
-            let mut frame = empty_frame((0, 0));
-            for &tile in &damage {
-                frame.width = tile.w;
-                frame.height = tile.h;
-                frame.rgba.resize(tile.w as usize * tile.h as usize * 4, 0);
-                frame.rgba.fill(0);
-                raster_run(
-                    renderers,
-                    &next,
-                    Run::Moving,
-                    tile_view(tile),
-                    false,
-                    &mut frame,
-                );
-                copy_rect(
-                    &frame.rgba,
-                    frame.width,
-                    frame.full(),
-                    &mut self.moving.rgba,
-                    w,
-                    (tile.x, tile.y),
-                );
-            }
-        }
-        self.moving.generation = generation;
-        self.commands = next;
-        Some(damage)
+        self.pending = None;
+        self.results.try_recv().ok()
     }
 }

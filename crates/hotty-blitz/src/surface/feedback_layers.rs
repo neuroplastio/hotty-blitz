@@ -30,6 +30,7 @@ pub(crate) enum LayerContent<'a> {
         moving: &'a Frame,
         damage: &'a [Rect],
     },
+    PatchRuns([Option<(&'a Frame, &'a [Rect])>; 3]),
 }
 
 pub(crate) struct LayerUpdate<'a> {
@@ -78,6 +79,12 @@ pub(super) struct Scene {
     margin: u32,
     generation: u64,
     sequence: u64,
+    published: u64,
+    revision: u64,
+    worker: Option<paint::Worker>,
+    queued: Option<(u64, paint::Plan)>,
+    #[cfg(test)]
+    raster_gate: Option<paint::RasterGate>,
     /// The resolved transform at raster time, including the program's camera.
     base: Option<Affine>,
     /// Translation relative to that raster, in surface device pixels.
@@ -90,6 +97,27 @@ fn declined<T>(reason: &'static str) -> Option<T> {
         &[("reason", crate::trace::Arg::S(reason))],
     );
     None
+}
+
+fn has_identity_ancestors(doc: &blitz_dom::BaseDocument, mover: NodeId) -> bool {
+    let Some(node) = doc.get_node(mover) else {
+        return false;
+    };
+    let mut ancestor = node.parent;
+    while let Some(id) = ancestor {
+        let Some(node) = doc.get_node(id) else {
+            return false;
+        };
+        if node
+            .transform()
+            .as_deref()
+            .is_some_and(|t| *t != Affine::IDENTITY)
+        {
+            return false;
+        }
+        ancestor = node.parent;
+    }
+    true
 }
 
 impl Scene {
@@ -113,17 +141,8 @@ impl Scene {
         let base = mover.transform().as_deref().copied();
         // Pose offsets are in the surface's axes. A transformed ancestor
         // could turn, scale or reflect them before they reach the screen.
-        let mut ancestor = mover.parent;
-        while let Some(id) = ancestor {
-            let node = doc.get_node(id)?;
-            if node
-                .transform()
-                .as_deref()
-                .is_some_and(|t| *t != Affine::IDENTITY)
-            {
-                return None;
-            }
-            ancestor = node.parent;
+        if !has_identity_ancestors(doc, binding.mover) {
+            return declined("ancestor-transform");
         }
         let size = (surface.frame.width, surface.frame.height);
         let backing = paint::raster(
@@ -142,6 +161,12 @@ impl Scene {
             margin,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             sequence: 1,
+            published: 1,
+            revision: 0,
+            worker: None,
+            queued: None,
+            #[cfg(test)]
+            raster_gate: None,
             base,
             offset: (0, 0),
         })
@@ -203,21 +228,29 @@ impl Scene {
         self.offset = (0, 0);
     }
 
+    fn resolve_change(&self, surface: &mut Surface) -> bool {
+        self.set_transform(surface, (0, 0));
+        surface.resolve();
+        binding::Binding::resolve(&surface.doc, self.viewport).as_ref() == Some(&self.binding)
+            && has_identity_ancestors(&surface.doc, self.binding.mover)
+            && self.set_transform(surface, self.offset)
+    }
+
     /// The caller has applied a document change and resolved it with the
     /// host properties at their raster-time values. Recheck the binding and
     /// paint order before reusing the stationary runs. The current pose is
     /// held across the entire update, including an unchanged moving texture.
-    pub(super) fn repaint(
-        &mut self,
-        surface: &mut Surface,
-        renderers: &mut Renderers,
-    ) -> Option<Vec<Rect>> {
+    fn plan(&self, surface: &mut Surface, renderers: &mut Renderers) -> Option<paint::Plan> {
         let binding = binding::Binding::resolve(&surface.doc, self.viewport)?;
-        if binding != self.binding {
+        if binding != self.binding
+            || !has_identity_ancestors(&surface.doc, binding.mover)
+            || surface.inking()
+            || scroll::state(&surface.doc, Scroller::Viewport, surface.scroll_axes).1 != (0.0, 0.0)
+        {
             return None;
         }
         self.set_transform(surface, (0, 0)).then_some(())?;
-        let dirty = self.backing.repaint(
+        let plan = self.backing.plan(
             &surface.doc,
             renderers,
             self.binding.mover,
@@ -226,10 +259,93 @@ impl Scene {
             self.margin,
         );
         self.set_transform(surface, self.offset).then_some(())?;
-        if dirty.as_ref().is_some_and(|rects| !rects.is_empty()) {
+        plan
+    }
+
+    fn apply(&mut self, rendered: paint::Rendered) -> paint::RunDamage {
+        let damage = self.backing.apply(rendered);
+        if damage.iter().any(Option::is_some) {
             self.sequence += 1;
         }
-        dirty
+        damage
+    }
+
+    /// The document is resolved at the raster basis and its live transform
+    /// restored before the worker gets the immutable commands. Input and
+    /// pose-only presentations keep using the scene while raster is away.
+    fn changed_runs(
+        &mut self,
+        surface: &mut Surface,
+        renderers: &mut Renderers,
+    ) -> Result<Option<paint::RunDamage>, ()> {
+        if let Some(done) = self.worker.as_mut().and_then(paint::Worker::take)
+            && done.revision == self.revision
+        {
+            return Ok(Some(self.apply(done.result.ok_or(())?)));
+        }
+        let running = self.worker.as_ref().and_then(|w| w.pending);
+        if running == Some(self.revision)
+            || running.is_some()
+                && self
+                    .queued
+                    .as_ref()
+                    .is_some_and(|(r, _)| *r == self.revision)
+        {
+            return Ok(None);
+        }
+        let mut plan = match self.queued.take() {
+            Some((revision, plan)) if revision == self.revision => plan,
+            _ => self.plan(surface, renderers).ok_or(())?,
+        };
+        if plan.inert_above {
+            #[cfg(test)]
+            if plan.gate.is_none() {
+                plan.gate = self.raster_gate.take();
+            }
+            if running.is_some() {
+                self.queued = Some((self.revision, plan));
+                return Ok(None);
+            }
+            if self.worker.is_none() {
+                self.worker = paint::Worker::new(surface.store.clone());
+            }
+            if let Some(worker) = &mut self.worker {
+                match worker.submit(self.revision, plan) {
+                    Ok(()) => return Ok(None),
+                    Err(retry) => plan = *retry,
+                }
+            }
+        } else if running.is_some() {
+            // This revision must publish now. Disconnect the obsolete result.
+            self.worker = None;
+        }
+        Ok(Some(self.apply(plan.raster(renderers))))
+    }
+
+    fn patched<'a>(&'a self, damage: &'a paint::RunDamage) -> LayerUpdate<'a> {
+        let [below, moving, above] = damage.each_ref().map(Option::as_deref);
+        match (below, moving, above) {
+            (None, None, None) => self.update(LayerContent::Pose),
+            (None, Some(damage), None) if !damage.is_empty() => self.update(LayerContent::Tiles {
+                moving: &self.backing.moving,
+                damage,
+            }),
+            _ => self.update(LayerContent::PatchRuns([
+                below.map(|rects| (&self.backing.below, rects)),
+                moving.map(|rects| (&self.backing.moving, rects)),
+                above.map(|rects| (&self.backing.above, rects)),
+            ])),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn repaint(
+        &mut self,
+        surface: &mut Surface,
+        renderers: &mut Renderers,
+    ) -> Option<paint::RunDamage> {
+        let plan = self.plan(surface, renderers)?;
+        Some(self.apply(plan.raster(renderers)))
     }
 
     fn update<'a>(&'a self, content: LayerContent<'a>) -> LayerUpdate<'a> {
@@ -266,11 +382,7 @@ impl Surface {
                 // Resolve new hits at the raster basis and reapply the live
                 // pose. The pending texture damage stays with the next frame.
                 let scene = self.layers.scene.take().unwrap();
-                scene.set_transform(self, (0, 0));
-                self.resolve();
-                let valid = binding::Binding::resolve(&self.doc, scene.viewport).as_ref()
-                    == Some(&scene.binding)
-                    && scene.set_transform(self, scene.offset);
+                let valid = scene.resolve_change(self);
                 self.layers.scene = Some(scene);
                 if valid {
                     self.layers.change = Change::TilesResolved;
@@ -326,37 +438,37 @@ impl Surface {
         applied
     }
 
-    /// While applying a tile insertion the document must retain the
-    /// original raster basis. Any other delta can replace the mover or
-    /// change its camera, so materialize before it touches the DOM.
+    /// Apply targeted DOM deltas at the original raster basis. Revalidate
+    /// their binding, clips and paint runs before using the retained scene.
     pub(super) fn begin_layer_delta(&mut self, ops: &[hotty::Op]) -> Option<Scene> {
-        let scene = self.layers.scene.as_ref()?;
+        self.layers.scene.as_ref()?;
         if self.layers.change == Change::Document
             || self.redeliver
             || !ops.iter().all(|op| {
-                if !matches!(op.op.as_str(), "append" | "prepend" | "before" | "after") {
-                    return false;
-                }
-                let target = self.doc.get_element_by_id(&op.target);
-                let mut inside = if matches!(op.op.as_str(), "before" | "after") {
-                    target.and_then(|id| self.doc.get_node(id)?.parent)
-                } else {
-                    target
-                };
-                while let Some(id) = inside {
-                    if id == scene.binding.mover {
-                        return true;
-                    }
-                    inside = self.doc.get_node(id).and_then(|n| n.parent);
-                }
-                false
+                !op.target.is_empty()
+                    && matches!(
+                        op.op.as_str(),
+                        "" | "morph"
+                            | "inner"
+                            | "replace"
+                            | "append"
+                            | "prepend"
+                            | "before"
+                            | "after"
+                            | "remove"
+                            | "attr"
+                            | "unattr"
+                            | "text"
+                            | "var"
+                    )
             })
         {
             self.layers.retry_after_flat = true;
             self.materialize_layer();
             return None;
         }
-        let scene = self.layers.scene.take()?;
+        let mut scene = self.layers.scene.take()?;
+        scene.revision += 1;
         scene.set_transform(self, (0, 0));
         Some(scene)
     }
@@ -372,6 +484,14 @@ impl Surface {
 
     pub(crate) fn has_feedback_scene(&self) -> bool {
         self.layers.scene.is_some()
+    }
+
+    pub(crate) fn feedback_done(&self) -> bool {
+        self.layers
+            .scene
+            .as_ref()
+            .and_then(|s| s.worker.as_ref())
+            .is_some_and(paint::Worker::done)
     }
 
     pub(crate) fn feedback_flat_published(&mut self) {
@@ -419,36 +539,39 @@ impl Surface {
         let damage = if matches!(self.layers.change, Change::Tiles | Change::TilesResolved) {
             // Scene is detached during resolve. Its raster-time properties
             // are still in the document, while the live pose stays visible.
-            if self.layers.change == Change::Tiles {
-                scene.set_transform(self, (0, 0));
-                self.resolve();
-            }
-            scene.repaint(self, renderers)
-        } else if self.damage.is_empty() {
-            Some(Vec::new())
-        } else {
-            None
-        };
-        let accepted = damage.is_some_and(|rects| {
-            let content = if rects.is_empty() {
-                LayerContent::Pose
+            if self.layers.change != Change::Tiles || scene.resolve_change(self) {
+                self.layers.change = Change::TilesResolved;
+                scene.changed_runs(self, renderers)
             } else {
-                LayerContent::Tiles {
-                    moving: &scene.backing.moving,
-                    damage: &rects,
-                }
-            };
-            present(scene.update(content))
-        });
+                Err(())
+            }
+        } else if self.damage.is_empty() {
+            Ok(Some(Default::default()))
+        } else {
+            Err(())
+        };
+        let accepted = match &damage {
+            Ok(Some(runs)) if scene.published != scene.sequence => present(scene.patched(runs)),
+            Ok(None) if scene.published != scene.sequence => {
+                present(scene.update(LayerContent::Pose))
+            }
+            Ok(_) => true,
+            Err(()) => false,
+        };
+        if accepted {
+            scene.published = scene.sequence;
+        }
         self.layers.scene = Some(scene);
         if !accepted {
             self.materialize_layer();
             return false;
         }
         self.find_view(scrolling);
-        self.damage.clear();
         self.dirty = false;
-        self.layers.change = Change::Pose;
+        if damage.is_ok_and(|runs| runs.is_some()) {
+            self.damage.clear();
+            self.layers.change = Change::Pose;
+        }
         true
     }
 

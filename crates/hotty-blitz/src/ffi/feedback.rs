@@ -22,12 +22,21 @@ impl Pixels {
     };
 
     fn of(frame: &Frame) -> Self {
+        if frame.rgba.is_empty() {
+            return Self::EMPTY;
+        }
         Self {
             width: frame.width,
             height: frame.height,
             rgba: frame.rgba.as_ptr(),
         }
     }
+}
+
+#[repr(C)]
+struct RunDamage {
+    damage: *const HottyRect,
+    nrects: usize,
 }
 
 #[repr(C)]
@@ -44,16 +53,26 @@ pub struct Update {
     runs: [Pixels; 3],
     damage: *const HottyRect,
     nrects: usize,
+    changed_runs: u32,
+    run_damage: [RunDamage; 3],
 }
 
 pub type Callback = extern "C" fn(*mut c_void, *const c_char, *const Update) -> bool;
 
-pub(super) fn send(f: Callback, ctx: *mut c_void, name: &str, update: LayerUpdate<'_>) -> bool {
+pub(super) fn send(
+    version: u32,
+    f: Callback,
+    ctx: *mut c_void,
+    name: &str,
+    update: LayerUpdate<'_>,
+) -> bool {
     let Ok(name) = CString::new(name) else {
         return false;
     };
     let mut runs = [Pixels::EMPTY; 3];
     let mut damage = Vec::new();
+    let mut changed_runs = 0;
+    let mut run_damage: [Vec<HottyRect>; 3] = Default::default();
     let kind = match update.content {
         LayerContent::Promote {
             below,
@@ -72,12 +91,29 @@ pub(super) fn send(f: Callback, ctx: *mut c_void, name: &str, update: LayerUpdat
             damage.extend(rects.iter().map(|&r| rect(r)));
             3
         }
+        LayerContent::PatchRuns(patches) => {
+            if version == 1 {
+                return false;
+            }
+            for (i, patch) in patches.into_iter().enumerate() {
+                if let Some((frame, rects)) = patch {
+                    changed_runs |= 1 << i;
+                    runs[i] = Pixels::of(frame);
+                    run_damage[i].extend(rects.iter().map(|&r| rect(r)));
+                }
+            }
+            4
+        }
     };
     f(
         ctx,
         name.as_ptr(),
         &Update {
-            size: std::mem::size_of::<Update>(),
+            size: if version == 1 {
+                std::mem::offset_of!(Update, changed_runs)
+            } else {
+                std::mem::size_of::<Update>()
+            },
             generation: update.generation,
             sequence: update.sequence,
             kind,
@@ -87,8 +123,21 @@ pub(super) fn send(f: Callback, ctx: *mut c_void, name: &str, update: LayerUpdat
             dx: update.offset.0,
             dy: update.offset.1,
             runs,
-            damage: damage.as_ptr(),
+            damage: if damage.is_empty() {
+                std::ptr::null()
+            } else {
+                damage.as_ptr()
+            },
             nrects: damage.len(),
+            changed_runs,
+            run_damage: run_damage.each_ref().map(|rects| RunDamage {
+                damage: if rects.is_empty() {
+                    std::ptr::null()
+                } else {
+                    rects.as_ptr()
+                },
+                nrects: rects.len(),
+            }),
         },
     )
 }

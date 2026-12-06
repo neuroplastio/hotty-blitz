@@ -185,15 +185,21 @@ void hotty_host_set_loops(hotty_host *h, hotty_loops_fn fn);
 /* Optional feedback layers within one placed surface. A host that never
  * registers this capability continues to receive ordinary flat frames.
  * Register once for the lifetime of the presenter, or unregister with NULL.
- * An unsupported version returns false and leaves the presenter unchanged. */
-#define HOTTY_FEEDBACK_VERSION 1u
+ * Versions 1 and 2 are supported. An unsupported version returns false
+ * and leaves the presenter unchanged. */
+#define HOTTY_FEEDBACK_VERSION 2u
 #define HOTTY_FEEDBACK_PROMOTE 1u
 #define HOTTY_FEEDBACK_POSE 2u
 #define HOTTY_FEEDBACK_TILES 3u
+#define HOTTY_FEEDBACK_PATCH_RUNS 4u
 typedef struct {
   uint32_t width, height;
   const uint8_t *rgba; /* premultiplied RGBA8, tightly packed */
 } hotty_feedback_pixels;
+typedef struct {
+  const hotty_rect *damage;
+  size_t nrects;
+} hotty_feedback_damage;
 typedef struct {
   size_t size;
   uint64_t generation, sequence;
@@ -204,14 +210,21 @@ typedef struct {
   hotty_feedback_pixels runs[3]; /* below, moving, above */
   const hotty_rect *damage;
   size_t nrects;
+  /* Available with registration version 2. */
+  uint32_t changed_runs; /* bit by run index, for PATCH_RUNS */
+  hotty_feedback_damage run_damage[3];
 } hotty_feedback_update;
 /* Called during render with its ctx. All pointers are borrowed for this
  * call only. PROMOTE installs a new generation and all its nonempty runs.
  * POSE references the accepted generation and carries no pixels. TILES
  * updates only the damage in runs[1], in that texture's coordinates,
- * at the given pose. Take each update atomically. Returning false declines
- * it and requests a complete flat frame, which replaces the old group
- * when presented. This applies to margin misses and answers as well. */
+ * at the given pose. PATCH_RUNS applies all marked runs at that same pose.
+ * Each marked run supplies its full backing and a damage list in its
+ * own texture coordinates. An empty list means the entire run, and zero
+ * dimensions with a NULL pointer remove it. Take each update atomically.
+ * Returning false declines the update and requests a complete flat frame,
+ * which replaces the old group when presented. This applies to margin
+ * misses and answers as well. */
 typedef bool (*hotty_feedback_fn)(void *ctx, const char *surface, const hotty_feedback_update *);
 bool hotty_host_set_feedback_layers(hotty_host *h, uint32_t version, hotty_feedback_fn fn);
 /* What rendering and the terminal's settings found for the program, through
