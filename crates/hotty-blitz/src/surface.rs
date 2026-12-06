@@ -412,7 +412,7 @@ pub(crate) struct Surface {
     /// any moment it names.
     tick: Instant,
     /// Where the last frame drawn (`render`) is on the display's grid
-    /// ([`on_grid`]), which the next frame of a CSS animation or
+    /// ([`drawn_at`]), which the next frame of a CSS animation or
     /// transition counts from. Not `tick`: a resolve between frames (a
     /// pointer's hit test, a scroll) moves that, and a pointer moving
     /// faster than frames come would otherwise push the next one out for
@@ -614,6 +614,22 @@ fn on_grid(last: Instant, now: Instant, interval: std::time::Duration) -> Instan
         next
     } else {
         now
+    }
+}
+
+/// Where a frame that resolved the document at `now` puts the grid its
+/// CSS animations and transitions count their next frame from: on it, as
+/// [`on_grid`] has it, when it comes at or past the next point (the frame
+/// they asked for, drawn late or not); and `now` when it comes before (a
+/// frame for input, which moved them to `now` too). A frame for input then
+/// is the frame they show in, and the next is an interval on from it: a
+/// pointer moving once a frame draws one frame each, not its own and theirs
+/// a few milliseconds apart.
+fn drawn_at(last: Instant, now: Instant, interval: std::time::Duration) -> Instant {
+    if now < last + interval {
+        now.max(last)
+    } else {
+        on_grid(last, now, interval)
     }
 }
 
@@ -1843,7 +1859,7 @@ impl Surface {
             panic!("a fault while styling");
         }
         self.resolve();
-        self.framed = on_grid(self.framed, self.tick, self.frame_interval);
+        self.framed = drawn_at(self.framed, self.tick, self.frame_interval);
         if self.damage.full {
             // A whole frame: the nodes whose animation started in it are
             // not among those its resolve moved (their style is new, not

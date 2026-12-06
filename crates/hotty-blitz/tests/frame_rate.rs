@@ -308,12 +308,13 @@ fn a_scrollbar_fading_late_keeps_the_display_rate() {
     }
 }
 
-/// CSS frames drawn late, as `fired` draws them, each with a frame for
-/// input 3 ms after it: the CSS frames keep the display's rate, and no two
-/// come less than half an interval apart, since a frame between two points
-/// leaves the grid where it was.
+/// A pointer moving once a frame on the host's own clock, a few
+/// milliseconds off the CSS frames' phase and a little early or late each
+/// time: each frame its input draws is the frame the animation shows in,
+/// so none of the animation's own is asked for between two, and once the
+/// pointer stops the animation keeps the display's rate from the last.
 #[test]
-fn input_frames_between_points_leave_the_grid() {
+fn input_once_a_frame_is_the_animations_frame() {
     for hz in [60u64, 120, 144] {
         let mut h = host();
         h.set_refresh_rate(hz as u32 * 1000);
@@ -322,27 +323,44 @@ fn input_frames_between_points_leave_the_grid() {
         let future = h.next_frame().expect("the animation wants frames") + Duration::from_secs(30);
         h.animate(future);
         render(&mut h);
-        let mut asked = future;
-        let mut seed = 3;
-        let mut css = Vec::new();
+        let mut seed = 5;
+        let mut at = future + Duration::from_millis(3);
+        for _ in 0..200 {
+            h.animate(at);
+            h.repaint();
+            assert_eq!(render(&mut h), 1, "input draws");
+            let due = h.next_frame().expect("the animation wants frames");
+            assert!(
+                due >= at + interval,
+                "{hz} Hz: a frame of its own {:?} after input's",
+                due - at
+            );
+            // The next input up to a tenth of a frame early or late.
+            at += interval - interval / 10 + interval.mul_f64(jitter(&mut seed) / 5.0);
+            if at >= due {
+                // Late: the animation's frame came first, on time.
+                h.animate(due);
+                assert_eq!(render(&mut h), 1, "the frame asked for draws");
+            }
+        }
+        // The pointer stops: frames as asked, at the display's rate.
+        let last = at - interval;
+        let first = h.next_frame().expect("the animation wants frames");
+        assert!(
+            first >= last,
+            "{hz} Hz: the animation's frame before the last input's"
+        );
+        let mut css = vec![first];
+        let mut asked = first;
         while css.len() < 2 || *css.last().unwrap() < css[0] + Duration::from_secs(2) {
             let due = h.next_frame().expect("the animation wants frames");
             let at = fired(asked, due, jitter(&mut seed));
             h.animate(at);
             assert_eq!(render(&mut h), 1, "each frame asked for draws");
             css.push(at);
-            // Input 3 ms on, before the next point.
-            let input = at + Duration::from_millis(3);
-            if input < h.next_frame().expect("the animation wants frames") {
-                h.animate(input);
-                h.repaint();
-                assert_eq!(render(&mut h), 1, "input draws");
-            }
-            asked = input.max(at);
+            asked = at;
         }
-        let mean = (*css.last().unwrap() - css[0]) / (css.len() as u32 - 1);
-        within_a_percent(mean, interval, &format!("{hz} Hz with input"));
-        let min = css.windows(2).map(|w| w[1] - w[0]).min().unwrap();
-        assert!(min > interval / 2, "{hz} Hz: two CSS frames {min:?} apart");
+        let mean = (*css.last().unwrap() - css[1]) / (css.len() as u32 - 2);
+        within_a_percent(mean, interval, &format!("{hz} Hz after input"));
     }
 }
