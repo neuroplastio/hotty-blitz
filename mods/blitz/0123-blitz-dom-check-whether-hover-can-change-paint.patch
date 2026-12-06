@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 6 Dec 2026 17:32:01 +0100
+Subject: [PATCH] blitz-dom: check whether hover can change paint
+
+---
+ packages/blitz-dom/src/document.rs | 69 ++++++++++++++++++++++++++++++
+ 1 file changed, 69 insertions(+)
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index a3447ef21..d81f23c72 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -2524,6 +2524,75 @@ impl BaseDocument {
+         (hit, scrollbar.filter(|s| self.scrolls_along(s.axis)))
+     }
+ 
++    /// Whether pending hover snapshots can change selector matching. Call
++    /// after updating hover and before the next style traversal consumes them.
++    pub fn hover_may_change_paint(&self) -> bool {
++        use selectors::matching::{
++            MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
++            SelectorCaches, VisitedHandlingMode,
++        };
++        use style::dom::{TElement, TNode};
++        use style::invalidation::element::element_wrapper::{ElementWrapper, Snapshots};
++        use style::invalidation::element::invalidation_map::DependencyInvalidationKind;
++        use style::invalidation::element::state_and_attributes::check_dependency;
++
++        if self.devtools().highlight_hover || self.relative_selector_invalidation_pending() {
++            return true;
++        }
++        if self.snapshots.is_empty() {
++            return false;
++        }
++        let snapshots = Snapshots::new(&self.snapshots);
++        let quirks = self.stylist.quirks_mode();
++        let mut caches = SelectorCaches::default();
++        let mut context = MatchingContext::new_for_visited(
++            MatchingMode::Normal,
++            None,
++            &mut caches,
++            VisitedHandlingMode::AllLinksVisitedAndUnvisited,
++            quirks,
++            NeedsSelectorFlags::No,
++            MatchingForInvalidation::Yes,
++        );
++        self.snapshots.iter().any(|(key, snapshot)| {
++            let Some(node) = self.nodes.get(NodeId::from_u64(key.id() as u64)) else {
++                return true;
++            };
++            let Some(el) = TNode::as_element(&BlitzNode(node)) else {
++                return true;
++            };
++            let Some(old) = snapshot.state else {
++                return true;
++            };
++            let delta = old ^ el.state();
++            if snapshot.attrs.is_some() || !(delta - ElementState::HOVER).is_empty() {
++                return true;
++            }
++            if delta.is_empty() {
++                return false;
++            }
++            let wrapper = ElementWrapper::new(el, &snapshots);
++            self.stylist.iter_origins().any(|(data, _)| {
++                if data.has_nth_of_state_dependency(delta) {
++                    return true;
++                }
++                // Stop the lookup at the first dependency whose match changed.
++                let selectors = &data.invalidation_map().state_affecting_selectors;
++                !selectors.lookup_with_additional(el, quirks, None, &[], delta, |dep| {
++                    if !dep.state.intersects(delta) {
++                        return true;
++                    }
++                    match dep.dep.invalidation_kind() {
++                        DependencyInvalidationKind::Normal(_) => {
++                            !check_dependency(&dep.dep, el, wrapper, &mut context, None)
++                        }
++                        _ => false,
++                    }
++                })
++            })
++        })
++    }
++
+     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
+         // Record the pointer position in client (unscrolled) coordinates so
+         // that `refresh_hover` can re-resolve hover state after layout or

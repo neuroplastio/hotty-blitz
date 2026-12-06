@@ -6031,7 +6031,9 @@ impl Surface {
             );
             if before.0 != after.0 {
                 self.note_hover();
-                self.touch_hover_chains(before.0, after.0);
+                if self.doc.hover_may_change_paint() {
+                    self.touch_hover_chains(before.0, after.0);
+                }
             }
             self.touch_chains(before.1, after.1);
             let scale = self.viewport.2 as f64;

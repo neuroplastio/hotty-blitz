@@ -1299,6 +1299,56 @@ fn doc_at(h: &mut Host, s: &str, extra: &[(&str, &str)], html: &str, rows: &str)
     render(h);
 }
 
+fn hover_row(rule: &str) -> Host {
+    let mut h = host();
+    let html = format!(
+        "<style>body{{margin:0}}.row{{display:flex;width:120px;height:40px;background:#224466}}.icon,.label{{width:40px;height:40px}}.icon{{background:#113355;cursor:pointer}}.label{{cursor:crosshair}}{rule}</style><div class=row><span class=icon></span><span class=label>label</span></div>"
+    );
+    doc_at(&mut h, "x", &[], &html, "6");
+    h
+}
+
+#[test]
+fn hover_damage_crossing_from_icon_to_label_paints_nothing() {
+    // The row stays hovered. Neither child's hover state changes its style.
+    for rule in ["", ".row:hover{background:#6688aa}"] {
+        let mut h = hover_row(rule);
+        h.pointer("x", PointerKind::Move, 10.0, 10.0, Mods::default());
+        render(&mut h);
+        assert_eq!(h.cursor("x"), Some("pointer"));
+        let generation = h.frame("x").unwrap().generation;
+        h.pointer("x", PointerKind::Move, 60.0, 10.0, Mods::default());
+        assert!(render(&mut h).is_empty());
+        assert_eq!(h.frame("x").unwrap().generation, generation);
+        assert_eq!(h.cursor("x"), Some("crosshair"));
+    }
+}
+
+fn check_hover_pixels(rule: &str, x: u32, resting: [u8; 3]) {
+    let mut h = hover_row(rule);
+    assert_eq!(pixel(&h, "x", x, 20), resting);
+    // Hover the label. The sampled pixel belongs to the row or its other child.
+    for (y, expected) in [(10.0, [0x66, 0x88, 0xaa]), (80.0, resting)] {
+        h.pointer("x", PointerKind::Move, 60.0, y, Mods::default());
+        assert!(!render(&mut h).is_empty());
+        assert_eq!(pixel(&h, "x", x, 20), expected);
+    }
+}
+
+#[test]
+fn hover_damage_entering_and_leaving_a_styled_row() {
+    check_hover_pixels(".row:hover{background:#6688aa}", 100, [0x22, 0x44, 0x66]);
+}
+
+#[test]
+fn hover_damage_row_selector_repaints_its_descendant() {
+    check_hover_pixels(
+        ".row:hover .icon{background:#6688aa}",
+        20,
+        [0x11, 0x33, 0x55],
+    );
+}
+
 #[test]
 fn clicking_the_text_of_an_inert_document_takes_nothing() {
     // The bug: Blitz calls the root element focused when nothing is, so a
