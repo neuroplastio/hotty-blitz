@@ -8,6 +8,7 @@ use crate::Rect;
 use crate::paint::Inked;
 use crate::rec::{Partition, Recording, Run, copy_rect};
 use crate::surface::{Frame, Renderers};
+use crate::trace;
 
 const TILE: u32 = 64;
 /// Bound the extra RGBA backing held for one promoted surface.
@@ -39,13 +40,44 @@ fn record(
     size: (u32, u32),
     margin: u32,
 ) -> Option<Partition> {
-    let mut recording = Recording::default();
+    let trace_paint = trace::on();
+    let mut recording = Recording::for_partition(trace_paint);
     let mut scene = Inked::new(&mut recording, renderers.ink());
-    let moving =
-        blitz_paint::paint_scene_partition(&mut scene, doc, scale, size, mover, margin, |s| {
-            s.inner.command_count()
-        })?;
+    let moving = blitz_paint::paint_scene_partition(
+        &mut scene,
+        doc,
+        scale,
+        size,
+        mover,
+        margin,
+        blitz_paint::PaintPartitionHooks {
+            command_count: |s| s.inner.command_count(),
+            paint_node: if trace_paint {
+                Some(|s, node| s.inner.set_paint_node(node))
+            } else {
+                None
+            },
+        },
+    );
+    let Some(moving) = moving else {
+        return paint_decline("traversal", mover, size);
+    };
     recording.into_partition(moving, viewport(size))
+}
+
+fn paint_decline<T>(reason: &str, mover: NodeId, (w, h): (u32, u32)) -> Option<T> {
+    if trace::on() {
+        trace::instant(
+            "blitz.feedback.paint_decline",
+            &[
+                ("reason", trace::Arg::S(reason)),
+                ("node", trace::Arg::S(&mover.to_string())),
+                ("w", trace::Arg::U(w.into())),
+                ("h", trace::Arg::U(h.into())),
+            ],
+        );
+    }
+    None
 }
 
 fn dimensions(view: KRect) -> (u32, u32) {
@@ -111,20 +143,20 @@ pub(super) fn raster(
     let h = size.1.checked_add(margin.checked_mul(2)?)?;
     // Vello's raster dimensions are u16.
     if w > u16::MAX.into() || h > u16::MAX.into() {
-        return None;
+        return paint_decline("raster-size", mover, size);
     }
     let commands = record(doc, renderers, mover, scale, size, margin)?;
     let view = viewport(size);
     let moving_view = commands.clip.inflate(f64::from(margin), f64::from(margin));
     let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
     if (2 * pixels(size) + pixels(dimensions(moving_view))) * 4 > MAX_BACKING_BYTES {
-        return None;
+        return paint_decline("backing-budget", mover, size);
     }
     // The paint at the edge of a filtered moving backing can depend on
     // source samples past that edge, including when those samples are
     // outside the presenter sampling footprint.
     if commands.filtered(Run::Moving) {
-        return None;
+        return paint_decline("moving-filter", mover, size);
     }
     let fixed = commands.clip;
     let clip = Rect {

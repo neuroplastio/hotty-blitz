@@ -32,6 +32,7 @@ fn canvas(camera: [f64; 2], wheel: &str, inserted: &str, extra_css: &str) -> Str
           #toolbar{{position:absolute;left:45px;top:30px;width:90px;height:30px;z-index:2;
                     background:#101923;opacity:.8;border-radius:4px;padding-left:9px}}
           #toolbar::before{{content:'▶ ';color:#d39c5e}}
+          #toolbar svg{{position:absolute;right:4px;top:7px}}
           {extra_css}</style>
           <div id=shell><div id=canvas data-hotty-canvas data-on='wheel wheelend'
              data-wheel='{wheel}' data-release=stay style='--canvas-x:{x};--canvas-y:{y};--canvas-zoom:1.25'>
@@ -44,7 +45,13 @@ fn canvas(camera: [f64; 2], wheel: &str, inserted: &str, extra_css: &str) -> Str
               <i id=sentinel class=canvas-sentinel data-on=view data-view-margin='0px 5px'></i>
               {inserted}
             </div></div>
-          </div><div id=toolbar data-on=click>Tools</div></div>"
+          </div><div id=toolbar data-on=click>Tools
+            <svg width=16 height=16 viewBox='0 0 16 16'>
+              <mask id=tool-mask maskUnits=userSpaceOnUse x=0 y=0 width=16 height=16
+                    style='mask-type:alpha'><rect width=8 height=16 fill=white /></mask>
+              <rect width=16 height=16 fill='#457bd0' mask='url(#tool-mask)' />
+            </svg>
+          </div></div>"
     )
 }
 
@@ -225,7 +232,10 @@ fn three_paint_runs_match_a_full_paint_under_a_fixed_clip() {
                 .chunks_exact(4)
                 .any(|p| (1..255).contains(&p[3]))
         );
-        assert!((1..255).contains(&pixel(&backing.above, dev(125.0), dev(52.0))[3]));
+        let toolbar = |x| pixel(&backing.above, dev(x), dev(52.0));
+        assert!((1..255).contains(&toolbar(125.0)[3]));
+        assert_ne!(toolbar(137.0), toolbar(125.0));
+        assert_eq!(toolbar(145.0), toolbar(125.0));
         let world_point = (85.0, 92.5); // Through the pointer-events:none glass.
         let toolbar_point = (118.0, 52.0);
         for requested in [[0.0, 0.0], [-21.4, -10.6], [14.2, 17.7], [-35.8, 8.9]] {

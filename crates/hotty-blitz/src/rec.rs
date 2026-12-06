@@ -8,10 +8,12 @@
 
 use crate::Rect;
 use crate::surface::Renderers;
+use crate::trace;
 use anyrender::{
     BoxShadowKind, Filter, Glyph, ImageRenderer, MaskMode, NonUniformRoundedRect, NormalizedCoord,
     Paint, PaintRef, PaintScene, RenderContext,
 };
+use blitz_dom::NodeId;
 use kurbo::{Affine, BezPath, PathEl, Shape, Stroke, Vec2};
 use peniko::{BlendMode, Color, Fill, FontData, Style, StyleRef};
 use std::ops::Range;
@@ -178,6 +180,9 @@ pub(crate) struct Recording {
     open: Vec<usize>,
     glyphs: Vec<Glyph>,
     coords: Vec<NormalizedCoord>,
+    /// Optional attribution when tracing a promotion decision.
+    command_owners: Option<Vec<Option<NodeId>>>,
+    owner: Option<NodeId>,
 }
 
 /// Whether two rectangles share any area.
@@ -204,24 +209,70 @@ fn owned(p: PaintRef<'_>) -> Paint {
 }
 
 impl Recording {
+    pub(crate) fn for_partition(trace_paint: bool) -> Self {
+        Self {
+            command_owners: trace_paint.then(Vec::new),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn set_paint_node(&mut self, node: Option<NodeId>) {
+        self.owner = node;
+    }
+
+    fn decline_partition(
+        &self,
+        reason: &str,
+        at: Option<usize>,
+        clip: kurbo::Rect,
+    ) -> Option<Partition> {
+        if trace::on() {
+            let node = at
+                .and_then(|i| self.command_owners.as_ref()?.get(i).copied().flatten())
+                .map_or_else(|| "-".to_owned(), |id| id.to_string());
+            let command = match at.and_then(|i| self.cmds.get(i)) {
+                Some(Cmd::Layer { .. }) => "layer",
+                Some(Cmd::Clip { .. }) => "clip",
+                Some(Cmd::Mask { .. }) => "mask",
+                Some(Cmd::Pop) => "pop",
+                Some(Cmd::Stroke { .. }) => "stroke",
+                Some(Cmd::Fill { .. }) => "fill",
+                Some(Cmd::Glyphs(..)) => "glyphs",
+                Some(Cmd::Shadow { .. }) => "shadow",
+                None => "-",
+            };
+            trace::instant(
+                "blitz.feedback.partition_decline",
+                &[
+                    ("reason", trace::Arg::S(reason)),
+                    ("node", trace::Arg::S(&node)),
+                    ("command", trace::Arg::S(command)),
+                    ("clip", trace::Arg::S(&format!("{clip:?}"))),
+                    ("index", trace::Arg::U(at.unwrap_or(0) as u64)),
+                ],
+            );
+        }
+        None
+    }
+
     pub(crate) fn command_count(&self) -> usize {
         self.cmds.len()
     }
 
     pub(crate) fn into_partition(
-        self,
+        mut self,
         moving: Range<usize>,
         viewport: kurbo::Rect,
     ) -> Option<Partition> {
         if !self.open.is_empty() || moving.end > self.cmds.len() {
-            return None;
+            return self.decline_partition("unbalanced", self.open.first().copied(), viewport);
         }
         let mut clip = viewport;
         let mut fixed_clips = Vec::new();
         let mut isolated_until = 0;
         for (i, cmd) in self.cmds.iter().enumerate() {
             if !self.bounds[i].is_finite() {
-                return None;
+                return self.decline_partition("nonfinite-bounds", Some(i), self.bounds[i]);
             }
             let end = self.ends[i];
             if i < moving.start && end > moving.start {
@@ -234,51 +285,60 @@ impl Recording {
                     ..
                 } = cmd
                 else {
-                    return None;
+                    return self.decline_partition("shared-effect", Some(i), clip);
                 };
                 let [_, b, c, _, _, _] = transform.as_coeffs();
                 if end <= moving.end || b != 0.0 || c != 0.0 {
-                    return None;
+                    return self.decline_partition("transformed-clip", Some(i), clip);
                 }
-                let fixed = transform.transform_rect_bbox(shape.rect()?);
+                let Some(rect) = shape.rect() else {
+                    return self.decline_partition(
+                        "nonrectangular-clip",
+                        Some(i),
+                        transform.transform_rect_bbox(shape.bbox()),
+                    );
+                };
+                let fixed = transform.transform_rect_bbox(rect);
                 if !fixed.is_finite() {
-                    return None;
+                    return self.decline_partition("nonfinite-clip", Some(i), fixed);
                 }
                 clip = clip.intersect(fixed);
                 fixed_clips.push(i);
             }
             if let Cmd::Layer {
-                blend,
-                alpha,
-                filter,
-                backdrop,
-                ..
+                blend, backdrop, ..
             } = cmd
             {
-                if backdrop.is_some()
-                    || blend.is_destructive()
-                    || (*blend != BlendMode::default() && i >= isolated_until)
-                {
-                    return None;
+                if backdrop.is_some() {
+                    return self.decline_partition("backdrop-filter", Some(i), self.bounds[i]);
                 }
-                if *blend == BlendMode::default() && (*alpha != 1.0 || filter.is_some()) {
+                if blend.is_destructive() && (i >= isolated_until || moving.contains(&i)) {
+                    return self.decline_partition("destructive-blend", Some(i), self.bounds[i]);
+                }
+                if *blend != BlendMode::default() && i >= isolated_until {
+                    return self.decline_partition("backdrop-blend", Some(i), self.bounds[i]);
+                }
+                // An explicit normal layer has a private destination, even
+                // at full opacity. SVG emits one around every masked group.
+                // An ancestor layer crossing the fence has already declined.
+                if *blend == BlendMode::default() {
                     isolated_until = isolated_until.max(end);
                 }
             }
-            if matches!(cmd, Cmd::Mask { .. }) {
-                return None;
+            if matches!(cmd, Cmd::Mask { .. }) && (i >= isolated_until || moving.contains(&i)) {
+                return self.decline_partition("mask", Some(i), self.bounds[i]);
             }
         }
-        let aligned = |v: f64| ((v - v.round()).abs() < 1e-5).then_some(v.round());
-        let clip = kurbo::Rect::new(
-            aligned(clip.x0)?,
-            aligned(clip.y0)?,
-            aligned(clip.x1)?,
-            aligned(clip.y1)?,
-        );
-        if clip.is_zero_area() {
-            return None;
+        let edges = [clip.x0, clip.y0, clip.x1, clip.y1];
+        if edges.iter().any(|v| (v - v.round()).abs() >= 1e-5) {
+            return self.decline_partition("fractional-clip", fixed_clips.last().copied(), clip);
         }
+        let [x0, y0, x1, y1] = edges.map(f64::round);
+        let clip = kurbo::Rect::new(x0, y0, x1, y1);
+        if clip.is_zero_area() {
+            return self.decline_partition("empty-clip", fixed_clips.last().copied(), clip);
+        }
+        self.command_owners = None;
         Some(Partition {
             recording: self,
             moving,
@@ -294,6 +354,9 @@ impl Recording {
         self.open.clear();
         self.glyphs.clear();
         self.coords.clear();
+        if let Some(owners) = &mut self.command_owners {
+            owners.clear();
+        }
     }
 
     fn push(&mut self, cmd: Cmd, bound: kurbo::Rect) {
@@ -301,6 +364,9 @@ impl Recording {
         let pop = matches!(cmd, Cmd::Pop);
         let at = self.cmds.len();
         self.cmds.push(cmd);
+        if let Some(owners) = &mut self.command_owners {
+            owners.push(self.owner);
+        }
         self.bounds.push(bound);
         self.ends.push(0);
         if layer {
@@ -535,8 +601,16 @@ impl Partition {
                 rec.emit(&rec.cmds[i], scene, shift);
             }
         }
-        for i in rec.visible_commands(self.range(run), |b| overlaps(b, view)) {
-            rec.emit(&rec.cmds[i], scene, shift);
+        if matches!(run, Run::Moving) {
+            for i in rec.visible_commands(self.range(run), |b| overlaps(b, view)) {
+                rec.emit(&rec.cmds[i], scene, shift);
+            }
+        } else {
+            // A stationary mask or destructive blend can erase local paint
+            // outside its own bounds. Replay its whole isolated group.
+            for i in self.range(run) {
+                rec.emit(&rec.cmds[i], scene, shift);
+            }
         }
         if matches!(run, Run::Below) {
             for _ in &self.fixed_clips {

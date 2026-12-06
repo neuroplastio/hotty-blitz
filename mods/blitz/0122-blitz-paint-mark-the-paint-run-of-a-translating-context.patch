@@ -9,7 +9,7 @@ backend validate and preserve the clips that enclose the marked commands.
 
 ---
 diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
-index 8f0366c8d963b90dd59fe79256343dfa7c279af7..194d098b2c36965ce31dca45d883be06376c31b9 100644
+index 8f0366c8d963b90dd59fe79256343dfa7c279af7..7d535a3bf9fa26d891dd7ed81f78fb0f960c437d 100644
 --- a/packages/blitz-paint/src/lib.rs
 +++ b/packages/blitz-paint/src/lib.rs
 @@ -15,7 +15,7 @@ mod sizing;
@@ -21,10 +21,18 @@ index 8f0366c8d963b90dd59fe79256343dfa7c279af7..194d098b2c36965ce31dca45d883be06
  
  use anyrender::{PaintScene, Scene};
  use blitz_dom::{BaseDocument, NodeId, util::Color};
-@@ -79,6 +79,35 @@ pub fn paint_scene(
+@@ -79,6 +79,43 @@ pub fn paint_scene(
      // );
  }
  
++/// Callbacks supplied by the painter's recording backend.
++pub struct PaintPartitionHooks<S> {
++    /// The current position in the recording.
++    pub command_count: fn(&S) -> usize,
++    /// Optional attribution of commands to the element being painted.
++    pub paint_node: Option<fn(&mut S, Option<NodeId>)>,
++}
++
 +/// Paint and locate the commands emitted for a single stacking context.
 +///
 +/// The returned range identifies the mover inside the caller's recording.
@@ -42,7 +50,7 @@ index 8f0366c8d963b90dd59fe79256343dfa7c279af7..194d098b2c36965ce31dca45d883be06
 +    size: (u32, u32),
 +    mover: NodeId,
 +    margin: u32,
-+    command_count: fn(&S) -> usize,
++    hooks: PaintPartitionHooks<S>,
 +) -> Option<Range<usize>> {
 +    // Widget scenes need to be recorded against a live resource context.
 +    #[cfg(feature = "custom-widget")]
@@ -51,14 +59,14 @@ index 8f0366c8d963b90dd59fe79256343dfa7c279af7..194d098b2c36965ce31dca45d883be06
 +    }
 +
 +    BlitzDomPainter::new(doc, scale, size.0, size.1, 0.0, 0.0, &HashMap::new())
-+        .paint_scene_partition(scene, mover, margin, command_count)
++        .paint_scene_partition(scene, mover, margin, hooks)
 +}
 +
  #[cfg(feature = "custom-widget")]
  fn build_custom_widget_scenes(
      custom_widget_scenes: &mut CustomWidgetSceneMap,
 diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
-index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f953d772be 100644
+index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..e43fc8ecc07b2da16861abc5f9c2a532b9b42822 100644
 --- a/packages/blitz-paint/src/render.rs
 +++ b/packages/blitz-paint/src/render.rs
 @@ -6,8 +6,9 @@ mod form_controls;
@@ -72,14 +80,24 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
  use std::sync::Arc;
  
  use super::kurbo_css::CssBox;
-@@ -55,6 +56,14 @@ use taffy::Layout;
+@@ -19,7 +20,7 @@ use crate::kurbo_css::NonUniformRoundedRectRadii;
+ use crate::layers::LayerManager;
+ use crate::sizing::compute_object_fit;
+ use crate::text::{DrawTextContext, TextOverflowCuts, TextPaintOptions};
+-use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
++use crate::{CustomWidgetSceneMap, PaintPartitionHooks, SELECTION_COLOR};
+ use anyrender::{PaintScene, Scene};
+ use blitz_dom::node::{
+     ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
+@@ -55,6 +56,15 @@ use taffy::Layout;
  /// element's own content.
  pub(super) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
  
 +struct PaintPartition<S> {
 +    mover: NodeId,
 +    margin: f64,
-+    command_count: fn(&S) -> usize,
++    hooks: PaintPartitionHooks<S>,
++    owner: Cell<Option<NodeId>>,
 +    range: Cell<Option<Range<usize>>>,
 +    invalid: Cell<bool>,
 +}
@@ -87,7 +105,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
  /// A short-lived struct which holds a bunch of parameters for rendering a scene so
  /// that we don't have to pass them down as parameters
  pub struct BlitzDomPainter<'dom, 'a> {
-@@ -79,6 +88,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
+@@ -79,6 +89,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
      pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
      editing_selection: HashMap<NodeId, Vec<std::ops::Range<usize>>>,
      editing_caret: Option<(NodeId, usize)>,
@@ -95,7 +113,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
  
      // Pre-computed `Scene`s for each CustomWidget
      pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
-@@ -127,6 +137,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -127,6 +138,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
              selection_ranges,
              editing_selection,
              editing_caret: editing.caret,
@@ -103,7 +121,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
              custom_widget_scenes,
          }
      }
-@@ -137,6 +148,40 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -137,6 +149,41 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
      /// This assumes styles are resolved and layout is complete.
      /// Make sure you do those before trying to render
      pub fn paint_scene(&self, scene: &mut impl PaintScene) {
@@ -115,7 +133,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
 +        scene: &mut S,
 +        mover: NodeId,
 +        margin: u32,
-+        command_count: fn(&S) -> usize,
++        hooks: PaintPartitionHooks<S>,
 +    ) -> Option<Range<usize>> {
 +        let node = self.dom.get_node(mover)?;
 +        node.stacking_context.as_ref()?;
@@ -125,7 +143,8 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
 +        let partition = PaintPartition {
 +            mover,
 +            margin: f64::from(margin),
-+            command_count,
++            hooks,
++            owner: Cell::new(None),
 +            range: Cell::new(None),
 +            invalid: Cell::new(false),
 +        };
@@ -144,7 +163,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
          if self.dom.has_pending_critical_resources() {
              return;
          }
-@@ -206,6 +251,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -206,6 +253,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                  y: self.initial_y - (viewport_scroll.y * self.scale),
              }),
              viewport_clip_rect,
@@ -152,7 +171,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
          );
  
          // Render debug overlay
-@@ -396,12 +442,41 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -396,12 +444,67 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
      ///
      /// Approaching rendering this way guarantees we have all the styles we need when rendering text with not having
      /// to traverse back to the parent for its styles, or needing to pass down styles
@@ -166,18 +185,44 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
          clip_rect: Rect,
 +        partition: Option<&PaintPartition<S>>,
 +    ) {
++        let attribution = partition.and_then(|part| part.hooks.paint_node.map(|hook| (part, hook)));
++        let owner = attribution.and_then(|(part, hook)| {
++            hook(scene, Some(node_id));
++            part.owner.replace(Some(node_id))
++        });
++        self.render_element_at(scene, node_id, parent_style_transform, clip_rect, partition);
++        if let Some((part, hook)) = attribution {
++            hook(scene, owner);
++            part.owner.set(owner);
++        }
++    }
++
++    fn render_element_at<S: PaintScene>(
++        &self,
++        scene: &mut S,
++        node_id: NodeId,
++        parent_style_transform: Affine,
++        clip_rect: Rect,
++        partition: Option<&PaintPartition<S>>,
++    ) {
 +        if let Some(partition) = partition.filter(|part| part.mover == node_id) {
 +            let [a, b, c, d, _, _] = parent_style_transform.as_coeffs();
 +            if [a, b, c, d] != [1.0, 0.0, 0.0, 1.0] {
 +                partition.invalid.set(true);
 +                return;
 +            }
-+            let start = (partition.command_count)(scene);
++            let start = (partition.hooks.command_count)(scene);
 +            let moving_view = clip_rect.inflate(partition.margin, partition.margin);
 +            self.moving_view.set(Some(moving_view));
-+            self.render_element_impl(scene, node_id, parent_style_transform, moving_view, None);
++            self.render_element_impl(
++                scene,
++                node_id,
++                parent_style_transform,
++                moving_view,
++                Some(partition),
++            );
 +            self.moving_view.set(None);
-+            let end = (partition.command_count)(scene);
++            let end = (partition.hooks.command_count)(scene);
 +            if partition.range.replace(Some(start..end)).is_some() {
 +                partition.invalid.set(true);
 +            }
@@ -196,7 +241,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
      ) {
          let node = &self.dom.as_ref().tree()[node_id];
  
-@@ -572,12 +647,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -572,12 +675,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
              blend,
              if isolate { 1.0 - f32::EPSILON } else { 1.0 },
              Affine::IDENTITY,
@@ -211,7 +256,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
              None,
              None,
          );
-@@ -700,7 +775,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -700,7 +803,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                  let cuts = cx.push_text_overflow(scene, content_position);
                                  cx.draw_inline_layout(scene, content_position);
                                  cx.draw_marker(scene, content_position);
@@ -220,7 +265,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
                                  cx.pop_text_overflow(scene, content_position, cuts);
                              },
                          );
-@@ -732,18 +807,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -732,18 +835,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
              .maybe_pop_layer(scene, css_clip_layer_pushed);
      }
  
@@ -243,7 +288,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
              }
              NodeData::Text(TextNodeData { .. }) => {
                  // Text nodes should never be rendered directly
-@@ -1402,11 +1478,12 @@ impl ElementCx<'_, '_> {
+@@ -1402,11 +1506,12 @@ impl ElementCx<'_, '_> {
          }
      }
  
@@ -258,7 +303,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
      ) {
          // Negative z_index hoisted nodes
  
-@@ -1422,6 +1499,7 @@ impl ElementCx<'_, '_> {
+@@ -1422,6 +1527,7 @@ impl ElementCx<'_, '_> {
                      hoisted_child.node_id,
                      parent_style_transform.pre_translate(pos),
                      clip_rect,
@@ -266,7 +311,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
                  );
              }
          }
-@@ -1450,7 +1528,7 @@ impl ElementCx<'_, '_> {
+@@ -1450,7 +1556,7 @@ impl ElementCx<'_, '_> {
                  } else {
                      parent_style_transform
                  };
@@ -275,7 +320,7 @@ index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f9
              }
          }
  
-@@ -1467,6 +1545,7 @@ impl ElementCx<'_, '_> {
+@@ -1467,6 +1573,7 @@ impl ElementCx<'_, '_> {
                      hoisted_child.node_id,
                      parent_style_transform.pre_translate(pos),
                      clip_rect,
