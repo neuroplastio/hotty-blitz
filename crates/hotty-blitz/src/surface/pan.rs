@@ -3,10 +3,18 @@
 //! last frame is the host's translation of one element, and it carries one
 //! box by whole device pixels over a backdrop of one colour, the pixels
 //! inside that box's clip move with it, and only what the move uncovered
-//! and what paints over the box are painted again. Anything else paints as
-//! before.
+//! and what paints over the box are painted again.
+//!
+//! A frame with more in it, such as the program's delta that moves its
+//! camera by what the answer took out of the host's translation and adds
+//! tiles, moves pixels too where what it changed besides is known box by
+//! box: the boxes it changed, added and removed are painted where they
+//! were and are, and the box that moved, if one did, moves. Anything else
+//! paints as before.
 
-use blitz_dom::{BaseDocument, CopyStyleGetters as _, Node, NodeData, NodeId, local_name};
+use std::collections::{HashMap, HashSet};
+
+use blitz_dom::{BaseDocument, CopyStyleGetters as _, Node, NodeData, NodeId, local_name, ns};
 use kurbo::{Affine, Rect as KRect, Vec2};
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
@@ -14,7 +22,19 @@ use style::values::computed::Overflow;
 use style::values::generics::image::GenericImage;
 
 use super::Surface;
+use crate::paint::DevRect;
 use crate::{Rect, paint};
+
+/// A box of the panned element's subtree as the last frame painted it.
+struct Was {
+    id: NodeId,
+    parent: Option<NodeId>,
+    styles: ServoArc<ComputedValues>,
+    transform: Option<Affine>,
+    /// Where layout put it, its size, border and padding (`boxed`).
+    boxed: [f32; 12],
+    scroll: (f64, f64),
+}
 
 /// The styles and transforms of the panned element's subtree as the last
 /// frame painted them, taken before the change is resolved.
@@ -24,11 +44,45 @@ pub(super) struct PanStart {
     /// Hover changes recorded before it was taken: their styles may be
     /// resolved already.
     hovers: usize,
-    styles: Vec<(NodeId, ServoArc<ComputedValues>, Option<Affine>)>,
+    styles: Vec<Was>,
+    ids: HashSet<NodeId>,
+    /// The touches the damage held when it was taken: they must be the
+    /// host's of the element itself, which the subtree's styles show.
+    before: usize,
+    /// The surface's resolves when it was taken.
+    resolves: u64,
+    /// Where the children of the subtree's nodes a delta changed painted
+    /// before it changed them: what it removes was there.
+    kids: HashMap<NodeId, Option<DevRect>>,
+    /// The nodes deltas dropped since: Blitz may give their ids to others.
+    gone: HashSet<NodeId>,
+}
+
+impl PanStart {
+    /// A delta is about to change node `id` of `doc`: where its children
+    /// paint now, for those it may remove.
+    pub(super) fn before_change(&mut self, doc: &BaseDocument, id: NodeId, scale: f64) {
+        if !self.ids.contains(&id) {
+            return;
+        }
+        let Some(n) = doc.get_node(id) else {
+            return;
+        };
+        for &c in &n.children {
+            self.kids
+                .entry(c)
+                .or_insert_with(|| paint::extent(doc, c, scale));
+        }
+    }
+
+    /// The nodes a delta dropped.
+    pub(super) fn dropped(&mut self, gone: &[NodeId]) {
+        self.gone.extend(gone.iter().copied());
+    }
 }
 
 /// How a frame moves its pixels for a pan.
-pub(super) struct PanPlan {
+struct Moved {
     /// The move, in device pixels.
     by: (i64, i64),
     /// The whole pixels inside the moved box's clip: these move.
@@ -39,10 +93,30 @@ pub(super) struct PanPlan {
     over: Vec<Rect>,
 }
 
+/// How a frame paints a pan: the pixels it moves, if any, and the boxes it
+/// paints where they were and are, in device pixels.
+pub(super) struct PanPlan {
+    moved: Option<Moved>,
+    extra: Vec<DevRect>,
+    /// More than the host's translation changed (`caught_up`).
+    pub caught: bool,
+}
+
 impl PanPlan {
-    /// What the frame changed: the clip's pixels.
-    pub(super) fn changed(&self) -> Rect {
-        self.outer
+    /// What the moved pixels changed: the clip's.
+    pub(super) fn changed(&self) -> Option<Rect> {
+        self.moved.as_ref().map(|m| m.outer)
+    }
+
+    /// The boxes painted where they were and are.
+    pub(super) fn extra(&self) -> &[DevRect] {
+        &self.extra
+    }
+
+    /// Whether it moves pixels.
+    #[cfg(test)]
+    pub(super) fn moves(&self) -> bool {
+        self.moved.is_some()
     }
 }
 
@@ -55,31 +129,90 @@ enum Under {
     Ink(KRect),
 }
 
+/// Where layout put a box, its size, its border and its padding.
+fn boxed(n: &Node) -> [f32; 12] {
+    let l = n.final_layout();
+    [
+        l.location.x,
+        l.location.y,
+        l.size.width,
+        l.size.height,
+        l.border.left,
+        l.border.right,
+        l.border.top,
+        l.border.bottom,
+        l.padding.left,
+        l.padding.right,
+        l.padding.top,
+        l.padding.bottom,
+    ]
+}
+
+fn scroll_of(n: &Node) -> (f64, f64) {
+    let s = n.scroll_offset();
+    (s.x, s.y)
+}
+
+/// The move from transform `a` to `b`, in whole device pixels, when it is
+/// a translation alone.
+fn whole_move(a: Affine, b: Affine) -> Option<(i64, i64)> {
+    let [a0, a1, a2, a3, ax, ay] = a.as_coeffs();
+    let [b0, b1, b2, b3, bx, by] = b.as_coeffs();
+    if [a0, a1, a2, a3] != [b0, b1, b2, b3] {
+        return None;
+    }
+    // Whole device pixels, to within what the style's arithmetic leaves: a
+    // move by a fraction would draw edges anew.
+    let whole = |v: f64| ((v - v.round()).abs() < 0.01).then_some(v.round() as i64);
+    Some((whole(bx - ax)?, whole(by - ay)?))
+}
+
+/// Whether `n` is an element of SVG's.
+fn in_svg(n: &Node) -> bool {
+    n.element_data().is_some_and(|e| e.name.ns == ns!(svg))
+}
+
 impl Surface {
     /// After the feedback changed: when what changed since the last frame
     /// is one element's translation alone, its subtree's styles as they
-    /// were, unless they were taken already.
+    /// were, unless they were taken already. Styles taken earlier in the
+    /// frame, before a delta, stay.
     pub(super) fn note_pan(&mut self) {
-        let Some(node) = self.damage.pan() else {
-            self.pan_start = None;
-            return;
-        };
-        self.take_start(node);
+        match self.damage.pan() {
+            Some(node) => self.take_start(node),
+            None => {
+                let epoch = self.damage.epoch();
+                if !self.pan_start.as_ref().is_some_and(|s| s.epoch == epoch) {
+                    self.pan_start = None;
+                }
+            }
+        }
     }
 
     /// Before the pointer's hover moves: the styles of the element the
     /// host moves, as `note_pan` takes them, while they are as painted.
     pub(super) fn note_hover(&mut self) {
-        let mut held = self.feedback.parts.iter().map(|p| p.element.as_str());
-        let Some(first) = held.next() else {
-            return;
-        };
-        if held.any(|e| e != first) {
-            return;
-        }
-        if let Some(node) = self.doc.get_element_by_id(first) {
+        if let Some(node) = self.held_node() {
             self.take_start(node);
         }
+    }
+
+    /// Before a delta: the same, so that a frame whose delta only catches
+    /// up with what the host shows may still move pixels (`caught_up`).
+    pub(super) fn note_delta(&mut self) {
+        if let Some(node) = self.held_node() {
+            self.take_start(node);
+        }
+    }
+
+    /// The element the host holds, when it holds one alone.
+    fn held_node(&self) -> Option<NodeId> {
+        let mut held = self.feedback.parts.iter().map(|p| p.element.as_str());
+        let first = held.next()?;
+        if held.any(|e| e != first) {
+            return None;
+        }
+        self.doc.get_element_by_id(first)
     }
 
     /// The styles of `node`'s subtree, unless they were taken since the
@@ -95,22 +228,39 @@ impl Surface {
         }
         let doc: &BaseDocument = &self.doc;
         let mut styles = Vec::new();
-        let mut stack = vec![node];
-        while let Some(id) = stack.pop() {
+        let mut stack = vec![(node, None)];
+        while let Some((id, parent)) = stack.pop() {
             let Some(n) = doc.get_node(id) else {
                 continue;
             };
             if let Some(s) = n.primary_styles() {
-                styles.push((id, (*s).clone(), n.transform().as_deref().copied()));
+                styles.push(Was {
+                    id,
+                    parent,
+                    styles: (*s).clone(),
+                    transform: n.transform().as_deref().copied(),
+                    boxed: boxed(n),
+                    scroll: scroll_of(n),
+                });
             }
-            stack.extend(n.children.iter().copied());
-            stack.extend([n.before(), n.after()].into_iter().flatten());
+            stack.extend(n.children.iter().map(|&c| (c, Some(id))));
+            stack.extend(
+                [n.before(), n.after()]
+                    .into_iter()
+                    .flatten()
+                    .map(|c| (c, Some(id))),
+            );
         }
         self.pan_start = Some(PanStart {
             node,
             epoch,
             hovers: self.damage.hovered().len(),
+            ids: styles.iter().map(|w| w.id).collect(),
             styles,
+            before: self.damage.touched().len(),
+            resolves: self.resolves,
+            kids: HashMap::new(),
+            gone: HashSet::new(),
         });
     }
 
@@ -118,51 +268,302 @@ impl Surface {
     /// moves its pixels for a pan, or none when it is painted as usual.
     pub(super) fn pan_plan(&mut self, (w, h): (u32, u32), scale: f64) -> Option<PanPlan> {
         let start = self.pan_start.take()?;
-        if self.damage.pan() != Some(start.node)
-            || self.damage.epoch() != start.epoch
+        if self.damage.epoch() != start.epoch
             || self.inking()
             || self.frame.width != w
             || self.frame.height != h
         {
             return None;
         }
-        let doc: &BaseDocument = &self.doc;
         // What the pointer moved onto or off is in the subtree, whose
         // styles are compared below.
         if start.hovers > 0 {
             return None;
         }
-        let ids: std::collections::HashSet<NodeId> = start.styles.iter().map(|s| s.0).collect();
-        if !self.damage.hovered().iter().all(|n| ids.contains(n)) {
+        if !self.damage.hovered().iter().all(|n| start.ids.contains(n)) {
             return None;
         }
+        if self.damage.pan() != Some(start.node) {
+            return self.caught_up(&start, (w, h), scale);
+        }
+        let doc: &BaseDocument = &self.doc;
         // The one box whose translation changed, and nothing else.
         let mut moved = None;
-        for (id, old, old_transform) in &start.styles {
-            let node = doc.get_node(*id)?;
+        for was in &start.styles {
+            let node = doc.get_node(was.id)?;
             let new = node.primary_styles()?;
-            if ServoArc::ptr_eq(old, &new) {
+            if ServoArc::ptr_eq(&was.styles, &new) {
                 continue;
             }
-            if translated(old, &new)? {
+            if translated(&was.styles, &new)? {
                 if moved.is_some() {
                     return None;
                 }
-                moved = Some((*id, *old_transform, node.transform().as_deref().copied()));
+                moved = Some((was.id, was.transform, node.transform().as_deref().copied()));
             }
         }
         let (mover, Some(a), Some(b)) = moved? else {
             return None;
         };
-        let [a0, a1, a2, a3, ax, ay] = a.as_coeffs();
-        let [b0, b1, b2, b3, bx, by] = b.as_coeffs();
-        if [a0, a1, a2, a3] != [b0, b1, b2, b3] {
+        let by = whole_move(a, b)?;
+        Some(PanPlan {
+            moved: Some(self.moved_plan(mover, by, (w, h), scale)?),
+            extra: Vec::new(),
+            caught: false,
+        })
+    }
+
+    /// A frame in which more than the host's translation of the held
+    /// element changed: a delta, such as one that moves the program's
+    /// camera by what the answer took out of the host's translation and
+    /// adds tiles. In the held element's subtree, nothing may have changed
+    /// what it paints but boxes the frame knows (changed, added or removed,
+    /// each painted where it was and is) and the translation of one box by
+    /// whole device pixels, whose pixels move with it, as `pan_plan`
+    /// moves them; outside it, only boxes that stay where layout had them.
+    fn caught_up(&self, start: &PanStart, (w, h): (u32, u32), scale: f64) -> Option<PanPlan> {
+        let doc: &BaseDocument = &self.doc;
+        let damage = &self.damage;
+        if damage.full || damage.has_rects() || self.resolves > start.resolves + 1 {
             return None;
         }
-        // Whole device pixels, to within what the style's arithmetic
-        // leaves: a move by a fraction would draw edges anew.
-        let whole = |v: f64| ((v - v.round()).abs() < 0.01).then_some(v.round() as i64);
-        let by = (whole(bx - ax)?, whole(by - ay)?);
+        let touched = damage.touched();
+        if touched.len() < start.before || touched[..start.before].iter().any(|&t| t != start.node)
+        {
+            return None;
+        }
+        // The subtree as it is now, walked as `take_start` walks it.
+        let mut now = HashSet::new();
+        let mut stack = vec![start.node];
+        while let Some(id) = stack.pop() {
+            let Some(n) = doc.get_node(id) else {
+                continue;
+            };
+            if n.primary_styles().is_some() {
+                now.insert(id);
+            }
+            stack.extend(n.children.iter().copied());
+            stack.extend([n.before(), n.after()].into_iter().flatten());
+        }
+        let old: HashMap<NodeId, &Was> = start.styles.iter().map(|w| (w.id, w)).collect();
+        let kept = |id: NodeId| now.contains(&id) && !start.gone.contains(&id);
+        // Boxes painted where they were and are, and what was touched
+        // outside the subtree.
+        let mut changed: HashSet<NodeId> = HashSet::new();
+        let mut outside = Vec::new();
+        for &t in &touched[start.before..] {
+            if t == start.node {
+                continue;
+            }
+            let Some(n) = doc.get_node(t).filter(|_| !start.gone.contains(&t)) else {
+                // Removed since: found with the others below, if it was
+                // in the subtree.
+                if old.contains_key(&t) {
+                    continue;
+                }
+                return None;
+            };
+            let el = if n.is_element() { t } else { n.parent? };
+            if !now.contains(&el) && !old.contains_key(&el) {
+                outside.push(t);
+                continue;
+            }
+            // What paints it: the box itself where it draws content of its
+            // own, or the outermost replaced box, SVG drawing or inline
+            // formatting context above it.
+            let mut mark = (!n.is_element() || content(n)).then_some(el);
+            let mut up = doc.get_node(el)?.parent;
+            while let Some(a) = up.filter(|&a| a != start.node) {
+                let an = doc.get_node(a)?;
+                if special(an) || in_svg(an) || an.flags.is_inline_root() {
+                    mark = Some(a);
+                }
+                up = an.parent;
+            }
+            if let Some(m) = mark {
+                if m == start.node {
+                    return None;
+                }
+                changed.insert(m);
+            }
+        }
+        // The subtree now against what was painted: boxes added, changed
+        // in style or layout, and the one translated.
+        let mut mover = None;
+        let mut added = Vec::new();
+        let mut stack = vec![start.node];
+        while let Some(id) = stack.pop() {
+            if changed.contains(&id) {
+                continue;
+            }
+            let Some(n) = doc.get_node(id) else {
+                continue;
+            };
+            if let Some(new) = n.primary_styles() {
+                let Some(was) = old.get(&id).filter(|_| kept(id)) else {
+                    if id == start.node {
+                        return None;
+                    }
+                    added.push(id);
+                    continue;
+                };
+                let same_box = was.boxed == boxed(n) && was.scroll == scroll_of(n);
+                let paints = if ServoArc::ptr_eq(&was.styles, &new) {
+                    Some(false)
+                } else {
+                    translated(&was.styles, &new)
+                };
+                match (same_box, paints) {
+                    (true, Some(false)) => {}
+                    (true, Some(true)) => {
+                        if mover.is_some() {
+                            return None;
+                        }
+                        mover = Some((id, was.transform, n.transform().as_deref().copied()));
+                    }
+                    _ => {
+                        if id == start.node {
+                            return None;
+                        }
+                        changed.insert(id);
+                        continue;
+                    }
+                }
+            }
+            stack.extend(n.children.iter().copied());
+            stack.extend([n.before(), n.after()].into_iter().flatten());
+        }
+        // Where the boxes painted: as recorded before the change.
+        let was_at = |id: NodeId| start.kids.get(&id).copied().or_else(|| damage.recorded(id));
+        let mut removed = Vec::new();
+        for was in &start.styles {
+            if kept(was.id) {
+                continue;
+            }
+            // Under a box removed or changed too, it is painted with it.
+            let mut up = was.parent;
+            let mut covered = false;
+            while let Some(p) = up {
+                if !kept(p) || changed.contains(&p) {
+                    covered = true;
+                    break;
+                }
+                if p == start.node {
+                    break;
+                }
+                up = old.get(&p).and_then(|w| w.parent);
+            }
+            if !covered {
+                removed.push((was.id, was_at(was.id)?));
+            }
+        }
+        let mut changes = Vec::new();
+        for &c in &changed {
+            changes.push((c, was_at(c)?, paint::extent(doc, c, scale)));
+        }
+        let mut beside = Vec::new();
+        for t in outside {
+            let (a, b) = damage.own_damage(doc, t, scale)?;
+            beside.extend(a);
+            beside.extend(b);
+        }
+        let mut extra = Vec::new();
+        let moved = match mover {
+            None => None,
+            Some((m, Some(a), Some(b))) => {
+                let by = whole_move(a, b)?;
+                Some(self.moved_plan(m, by, (w, h), scale)?).filter(|_| by != (0, 0))
+            }
+            Some(_) => return None,
+        };
+        match &moved {
+            None => {
+                for (_, was, is) in changes {
+                    extra.extend(was);
+                    extra.extend(is);
+                }
+                extra.extend(added.iter().filter_map(|&a| paint::extent(doc, a, scale)));
+                extra.extend(removed.into_iter().filter_map(|r| r.1));
+                extra.extend(beside);
+            }
+            Some(plan) => {
+                let m = mover?.0;
+                // What changed moves with the box: it is in its subtree,
+                // and painted where it was moved to and where it is.
+                let under = |mut at: Option<NodeId>, parent: &dyn Fn(NodeId) -> Option<NodeId>| {
+                    while let Some(id) = at {
+                        if id == m {
+                            return true;
+                        }
+                        if id == start.node {
+                            return false;
+                        }
+                        at = parent(id);
+                    }
+                    false
+                };
+                let parent_now = |id: NodeId| doc.get_node(id).and_then(|n| n.parent);
+                let parent_was = |id: NodeId| old.get(&id).and_then(|w| w.parent);
+                let (dx, dy) = (plan.by.0 as f64, plan.by.1 as f64);
+                let carried = |r: DevRect| DevRect {
+                    x0: r.x0 + dx,
+                    y0: r.y0 + dy,
+                    x1: r.x1 + dx,
+                    y1: r.y1 + dy,
+                };
+                for (c, was, is) in changes {
+                    if !under(Some(c), &parent_now) {
+                        return None;
+                    }
+                    extra.extend(was.map(carried));
+                    extra.extend(is);
+                }
+                for a in added {
+                    if !under(Some(a), &parent_now) {
+                        return None;
+                    }
+                    extra.extend(paint::extent(doc, a, scale));
+                }
+                for (id, was) in removed {
+                    if !under(Some(id), &parent_was) {
+                        return None;
+                    }
+                    extra.extend(was.map(carried));
+                }
+                let o = plan.outer;
+                let outer = KRect::new(
+                    o.x as f64,
+                    o.y as f64,
+                    (o.x + o.w) as f64,
+                    (o.y + o.h) as f64,
+                );
+                for r in beside {
+                    if overlaps(KRect::new(r.x0, r.y0, r.x1, r.y1).inflate(1.0, 1.0), outer) {
+                        return None;
+                    }
+                    extra.push(r);
+                }
+            }
+        }
+        Some(PanPlan {
+            moved,
+            extra,
+            caught: true,
+        })
+    }
+
+    /// How `mover`, translated by `by` device pixels, moves its pixels: its
+    /// clip's, over a backdrop of one colour where it moves, with what
+    /// paints over it painted again. None where the walk can't tell, or
+    /// painting as usual costs less.
+    fn moved_plan(
+        &self,
+        mover: NodeId,
+        by: (i64, i64),
+        (w, h): (u32, u32),
+        scale: f64,
+    ) -> Option<Moved> {
+        let doc: &BaseDocument = &self.doc;
         let mut walk = Walk::new(doc, mover, scale);
         walk.run(w, h);
         if walk.stop {
@@ -243,7 +644,7 @@ impl Surface {
         if painted + kept / 8.0 >= usual {
             return None;
         }
-        Some(PanPlan {
+        Some(Moved {
             by,
             inner,
             outer,
@@ -252,9 +653,12 @@ impl Surface {
     }
 
     /// Moves the frame's pixels inside the clip as `plan` says. Returns
-    /// what is left to paint: what the move uncovered, the clip's edge
-    /// pixels and what paints over the moved box.
+    /// what is left to paint for the move: what it uncovered, the clip's
+    /// edge pixels and what paints over the moved box.
     pub(super) fn shift(&mut self, plan: &PanPlan) -> Vec<Rect> {
+        let Some(plan) = &plan.moved else {
+            return Vec::new();
+        };
         let (dx, dy) = plan.by;
         let s = plan.inner;
         let (x0, y0) = (s.x as i64, s.y as i64);
@@ -932,6 +1336,16 @@ mod tests {
     /// The pixels of `h`'s frame that differ, by more than 1 a channel,
     /// from a whole repaint of `full`, and their bounds.
     fn unlike(h: &Host, full: &mut Host) -> (usize, Option<(usize, usize, usize, usize)>) {
+        // The wheel has not rested since `h` drew, however slow the
+        // machine: at rest a pan is shown off whole pixels.
+        let now = std::time::Instant::now();
+        for s in full.surfaces.values_mut() {
+            for p in &mut s.feedback.parts {
+                if p.wheeled_at.is_some() {
+                    p.wheeled_at = Some(now);
+                }
+            }
+        }
         full.repaint();
         full.render_dirty(&mut |_, _, _| {});
         let (a, b) = (h.frame("x").unwrap(), full.frame("x").unwrap());
@@ -1062,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delta_in_the_same_frame_paints_as_usual() {
+    fn a_delta_in_the_same_frame_paints_the_box_it_changed() {
         let doc = canvas("");
         let (mut h, mut full) = (placed(1.0, &doc), placed(1.0, &doc));
         let ops = rmp_serde::to_vec_named(&serde_json::json!({
@@ -1077,15 +1491,152 @@ mod tests {
             host.pace(fx);
             host.handle(&cmd(&[("a", "delta"), ("s", "x")], &ops));
         }
-        let before = shifts(&h);
+        // The pixels move, and the tile whose text changed is painted
+        // where it was moved to and where it is.
+        let (before, caught_before) = (shifts(&h), caught(&h));
         h.render_dirty(&mut |_, _, _| {});
-        assert_eq!(shifts(&h), before);
+        assert_eq!((shifts(&h), caught(&h)), (before + 1, caught_before + 1));
         assert_eq!(unlike(&h, &mut full).0, 0);
         // The next move is a pan alone again.
         pointer(&mut h, PointerKind::Move, 370.0, 300.0);
         pointer(&mut full, PointerKind::Move, 370.0, 300.0);
-        assert_eq!(shifts(&h), before + 1);
+        assert_eq!(shifts(&h), before + 2);
         assert_eq!(unlike(&h, &mut full).0, 0);
+    }
+
+    /// The canvas, its world placed by the program's camera (`--cy` on
+    /// `#w`, as hotty-surf's canvas does) and moved by the host's
+    /// translation, with `extra` in its style.
+    fn camera(extra: &str) -> String {
+        canvas(&format!(
+            "#w{{translate:calc(var(--hotty-translate-x,0)*1px) \
+                calc((var(--hotty-translate-y,0) + var(--cy,0))*1px)}}{extra}"
+        ))
+    }
+
+    fn delta(h: &mut Host, ops: serde_json::Value) {
+        let ops = rmp_serde::to_vec_named(&serde_json::json!({ "ops": ops })).unwrap();
+        let fx = h.handle(&cmd(&[("a", "delta"), ("s", "x")], &ops));
+        h.pace(fx);
+    }
+
+    fn ready(h: &mut Host, ack: u64) {
+        let ack = ack.to_string();
+        let fx = h.handle(&cmd(&[("a", "ready"), ("s", "x"), ("ack", &ack)], b""));
+        h.pace(fx);
+    }
+
+    fn caught(h: &Host) -> u32 {
+        h.surfaces["x"].caught_ups
+    }
+
+    /// The program's answer to the wheel's first round, as hotty-surf's
+    /// canvas makes it: its camera moved by what the round moved (`cy`),
+    /// a tile added and one removed, and the round answered.
+    fn catch_up(h: &mut Host, cy: f64) {
+        delta(
+            h,
+            serde_json::json!([
+                {"op": "var", "t": "w", "k": "cy", "v": cy.to_string()},
+                {"op": "append", "t": "w",
+                 "v": "<div class=t id=n1 style='left:230px;top:200px'>new <svg width=30 height=30><circle cx=15 cy=15 r=12 fill=#46c /></svg></div>"},
+                {"op": "remove", "t": "t12"},
+            ]),
+        );
+        ready(h, 1);
+    }
+
+    #[test]
+    fn a_delta_that_catches_up_with_the_wheel_paints_only_what_it_changed() {
+        let doc = camera("");
+        let (mut h, mut full) = (placed(1.0, &doc), placed(1.0, &doc));
+        for host in [&mut h, &mut full] {
+            pointer(host, PointerKind::Move, 400.0, 200.0);
+            wheel(host, 30.0, false);
+            wheel(host, 24.0, false);
+        }
+        assert_eq!(unlike(&h, &mut full).0, 0);
+        // The answer takes 30 out of what the host shows and puts it in
+        // the camera: the world stays where it is, and only the tiles that
+        // came and went are painted.
+        let (shifted, before) = (shifts(&h), caught(&h));
+        for host in [&mut h, &mut full] {
+            catch_up(host, -30.0);
+            host.render_dirty(&mut |_, _, _| {});
+        }
+        assert_eq!((shifts(&h), caught(&h)), (shifted, before + 1));
+        assert!(painted(&h) < 800 * 480 / 4, "painted {}", painted(&h));
+        assert_eq!(unlike(&h, &mut full).0, 0);
+    }
+
+    #[test]
+    fn a_delta_that_catches_up_while_the_wheel_goes_on_moves_pixels() {
+        for scale in [1.0, 1.6] {
+            let doc = camera("");
+            let (mut h, mut full) = (placed(scale, &doc), placed(scale, &doc));
+            for host in [&mut h, &mut full] {
+                pointer(host, PointerKind::Move, 400.0, 200.0);
+                wheel(host, 30.0, false);
+                wheel(host, 24.0, false);
+            }
+            // The answer and the next step of the wheel in one frame: the
+            // world moves by the step alone.
+            let (shifted, before) = (shifts(&h), caught(&h));
+            for host in [&mut h, &mut full] {
+                catch_up(host, -30.0);
+                wheel(host, 10.0, false);
+            }
+            assert_eq!(
+                (shifts(&h), caught(&h)),
+                (shifted + 1, before + 1),
+                "scale {scale}"
+            );
+            let area = (800.0 * 480.0 * scale * scale) as u64;
+            assert!(
+                painted(&h) * 3 < area,
+                "scale {scale}: painted {}",
+                painted(&h)
+            );
+            let (n, bounds) = unlike(&h, &mut full);
+            assert_eq!(n, 0, "scale {scale}: within {bounds:?}");
+        }
+    }
+
+    /// Wheels the canvas of `doc` on two hosts, answers the first round
+    /// as `catch_up` does, and checks the frames are the same. Returns
+    /// whether the frame was painted box by box.
+    fn caught_with(doc: &str) -> bool {
+        let (mut h, mut full) = (placed(1.0, doc), placed(1.0, doc));
+        for host in [&mut h, &mut full] {
+            pointer(host, PointerKind::Move, 400.0, 200.0);
+            wheel(host, 30.0, false);
+            wheel(host, 24.0, false);
+        }
+        let before = caught(&h);
+        for host in [&mut h, &mut full] {
+            catch_up(host, -30.0);
+            host.render_dirty(&mut |_, _, _| {});
+        }
+        assert_eq!(unlike(&h, &mut full).0, 0);
+        caught(&h) > before
+    }
+
+    #[test]
+    fn a_delta_that_restyles_the_tiles_paints_each_where_it_was_and_is() {
+        // The camera's property colours every tile, each a child of what
+        // the delta changed.
+        assert!(caught_with(&camera(
+            ".t{background:hsl(calc(var(--cy,0)*3deg) 40% 80%)}"
+        )));
+    }
+
+    #[test]
+    fn a_delta_that_restyles_what_it_did_not_reach_paints_as_usual() {
+        // The camera's property shows through each tile's drawing: where
+        // that painted is not known.
+        assert!(!caught_with(&camera(
+            ".t svg{opacity:calc(0.5 + var(--cy,0) / -100)}"
+        )));
     }
 
     #[test]

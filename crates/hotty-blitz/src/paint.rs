@@ -929,6 +929,54 @@ impl Tracker {
         self.record(doc, id, scale);
     }
 
+    /// The nodes touched since the last `take`, in order, each as often
+    /// as it was.
+    pub fn touched(&self) -> &[blitz_dom::NodeId] {
+        &self.touched
+    }
+
+    /// Whether rectangles were damaged whatever the layout.
+    pub fn has_rects(&self) -> bool {
+        !self.rects.is_empty()
+    }
+
+    /// Where a touched node, or an ancestor of one, painted when it was
+    /// first touched: none if it was not recorded.
+    pub fn recorded(&self, id: blitz_dom::NodeId) -> Option<Option<DevRect>> {
+        self.old.get(&id).map(|r| r.0)
+    }
+
+    /// Where touched node `id` painted and paints, when that is all
+    /// `take` would damage for it: its box stayed where layout had it (or
+    /// is out of flow), it has a box, and a text input's line did not
+    /// change. None otherwise, or if it was not recorded.
+    pub fn own_damage(
+        &self,
+        doc: &blitz_dom::BaseDocument,
+        id: blitz_dom::NodeId,
+        scale: f64,
+    ) -> Option<(Option<DevRect>, Option<DevRect>)> {
+        let (old, old_layout, _) = self.old.get(&id).copied()?;
+        let new = extent(doc, id, scale);
+        let moved = match (old_layout, layout_extent(doc, id, scale)) {
+            (Some(a), Some(b)) => {
+                (a.x0 - b.x0).abs() > 0.5
+                    || (a.y0 - b.y0).abs() > 0.5
+                    || (a.x1 - b.x1).abs() > 0.5
+                    || (a.y1 - b.y1).abs() > 0.5
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        let boxless = new.is_some_and(|r| r.x1 - r.x0 < 0.5 || r.y1 - r.y0 < 0.5);
+        let relined = self
+            .lines
+            .get(&id)
+            .is_some_and(|line| line_metrics(doc, id) != Some(*line));
+        let out_of_flow = doc.get_node(id).is_some_and(|x| x.is_out_of_flow());
+        (!((moved && !out_of_flow) || boxless || relined)).then_some((old, new))
+    }
+
     /// Counts the times it was emptied: what was recorded since is told
     /// apart from what came before.
     pub fn epoch(&self) -> u64 {

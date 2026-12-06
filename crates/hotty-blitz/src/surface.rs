@@ -318,6 +318,9 @@ pub(crate) struct Surface {
     /// The styles a pan changes, as the last frame painted them
     /// (`pan.rs`): the next render may move its pixels.
     pan_start: Option<pan::PanStart>,
+    /// How many times the document was resolved: a pan's styles taken
+    /// before a resolve outside a render are not the painted ones.
+    resolves: u64,
     /// The root's scroll that `frame` shows, in whole device pixels: a
     /// render that finds it scrolled since moves those pixels rather than
     /// painting them again (`blit`). None: nothing painted to move.
@@ -334,6 +337,10 @@ pub(crate) struct Surface {
     /// Renders that moved a pan's pixels (`pan.rs`).
     #[cfg(test)]
     shifts: u32,
+    /// Renders that painted a pan with more than its translation changed
+    /// as the boxes it changed (`pan.rs`, `caught_up`).
+    #[cfg(test)]
+    caught_ups: u32,
     /// Renders whose rectangles were drawn from one shared recording, and
     /// of those, the ones drawn in one render of it, piped or not.
     #[cfg(test)]
@@ -1120,6 +1127,7 @@ impl Surface {
             paint_modes: Vec::new(),
             damage: paint::Tracker::full(),
             pan_start: None,
+            resolves: 0,
             shown_scroll: None,
             tracked_scroll: (0.0, 0.0),
             #[cfg(test)]
@@ -1128,6 +1136,8 @@ impl Surface {
             painted: 0,
             #[cfg(test)]
             shifts: 0,
+            #[cfg(test)]
+            caught_ups: 0,
             #[cfg(test)]
             shared_paints: 0,
             #[cfg(test)]
@@ -1631,6 +1641,7 @@ impl Surface {
     }
 
     fn resolve_with(&mut self, advance: bool) {
+        self.resolves += 1;
         // Relative selectors can restyle an ancestor or sibling outside the
         // touched node's damage. Keep the old and new appearance correct.
         if self.doc.relative_selector_invalidation_pending() {
@@ -2165,15 +2176,20 @@ impl Surface {
         let mut full = whole != 0;
         let mut moved = false;
         let mut uncovered = Vec::new();
-        // A pan moved the pixels inside a box's clip: what the frame
-        // changed there.
-        let mut shifted = None;
+        // A pan moved the pixels inside a box's clip, and painted boxes
+        // where they were and are: what the frame changed.
+        let mut shifted: Option<Vec<Rect>> = None;
+        let mut boxes = Vec::new();
+        let mut caught = false;
         if let Some(plan) = pan.filter(|_| !full) {
             uncovered = self.shift(&plan);
-            shifted = Some(plan.changed());
+            shifted = Some(plan.changed().into_iter().collect());
+            boxes = plan.extra().to_vec();
+            caught = plan.caught;
             #[cfg(test)]
             {
-                self.shifts += 1;
+                self.shifts += plan.moves() as u32;
+                self.caught_ups += plan.caught as u32;
             }
         }
         if !full && self.shown_scroll != Some(dev) {
@@ -2225,6 +2241,16 @@ impl Surface {
                         .to_rect(margin, w, h)
                     })
                     .collect();
+                // The boxes painted where they were and are, with the
+                // margin damage gets.
+                let boxes: Vec<Rect> = boxes
+                    .iter()
+                    .filter_map(|r| r.to_rect(margin, w, h))
+                    .collect();
+                if let Some(s) = shifted.as_mut() {
+                    s.extend(boxes.iter().copied());
+                }
+                uncovered.extend(boxes);
                 Vec::new()
             } else {
                 self.damage.take(&self.doc, scale, w, h, margin)
@@ -2342,6 +2368,7 @@ impl Surface {
                     ("h", trace::Arg::U(h as u64)),
                     ("moved", trace::Arg::U(moved as u64)),
                     ("shifted", trace::Arg::U(shifted.is_some() as u64)),
+                    ("caught", trace::Arg::U(caught as u64)),
                 ],
             );
         }
@@ -2356,8 +2383,9 @@ impl Surface {
         Some(if full || redeliver || moved {
             Damage::Full
         } else if let Some(changed) = shifted {
-            // What it painted again is inside the clip too.
-            Damage::Rects(vec![changed])
+            // What it painted again is inside the clip, or a box it
+            // painted where it was and is.
+            Damage::Rects(changed)
         } else {
             Damage::Rects(rects)
         })
@@ -2830,6 +2858,9 @@ impl Surface {
     }
 
     pub fn apply(&mut self, ops: &[Op], m: &Metrics) -> Result<(), (usize, delta::DeltaError)> {
+        // What the host holds, as painted: the frame may still move its
+        // pixels (`pan.rs`).
+        self.note_delta();
         let mut first = None;
         for (i, op) in ops.iter().enumerate() {
             let t = (!op.target.is_empty()).then_some(op.target.as_str());
@@ -2870,6 +2901,7 @@ impl Surface {
             doc,
             parse_doc,
             damage,
+            pan_start,
             ..
         } = self;
         let mut gone = Vec::new();
@@ -2897,10 +2929,16 @@ impl Surface {
                         }
                     }
                 }
+                if let Some(start) = pan_start.as_mut() {
+                    start.before_change(d, id, scale);
+                }
                 damage.touch(d, id, scale);
             },
             &mut gone,
         );
+        if let Some(start) = self.pan_start.as_mut() {
+            start.dropped(&gone);
+        }
         if res.is_ok() {
             // Targets may be inserted, removed or renamed, changing an ID's
             // binding even when there was no old target to walk above.
