@@ -470,10 +470,10 @@ impl Surface {
         let mut extra = Vec::new();
         let moved = match mover {
             None => None,
-            Some((m, Some(a), Some(b))) => {
-                let by = whole_move(a, b)?;
-                Some(self.moved_plan(m, by, (w, h), scale)?).filter(|_| by != (0, 0))
-            }
+            Some((m, Some(a), Some(b))) => match whole_move(a, b)? {
+                (0, 0) => None,
+                by => Some(self.moved_plan(m, by, (w, h), scale)?),
+            },
             Some(_) => return None,
         };
         match &moved {
