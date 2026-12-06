@@ -1640,6 +1640,28 @@ mod tests {
     }
 
     #[test]
+    fn under_move_hold_every_step_of_a_touchpad_pan_moves_pixels() {
+        let doc = canvas("").replace("data-wheel=move", "data-wheel='move hold'");
+        let (mut h, mut full) = (placed(1.6, &doc), placed(1.6, &doc));
+        for host in [&mut h, &mut full] {
+            pointer(host, PointerKind::Move, 400.0, 200.0);
+            wheel(host, 12.0, false);
+        }
+        // The program answers each round without moving anything: what
+        // the host holds only grows, and each frame moves pixels.
+        for (round, dy) in [7.5, 13.0, -9.0, 21.0, 4.0].into_iter().enumerate() {
+            let before = shifts(&h);
+            for host in [&mut h, &mut full] {
+                ready(host, round as u64 + 1);
+                wheel(host, dy, false);
+            }
+            assert_eq!(shifts(&h), before + 1, "step {round}");
+            let (n, bounds) = unlike(&h, &mut full);
+            assert_eq!(n, 0, "step {round}: within {bounds:?}");
+        }
+    }
+
+    #[test]
     fn the_wheel_pans_by_moving_pixels_and_a_zoom_paints_as_usual() {
         let doc = canvas("");
         let steps: [(f64, bool); 3] = [(30.0, false), (24.0, false), (-40.0, true)];
