@@ -202,6 +202,38 @@ impl Feedback {
         moved
     }
 
+    /// Translation can bypass writing style only while everything else the
+    /// document sees is identical to what was resolved at promotion.
+    pub(crate) fn layer_travel(
+        &self,
+        doc: &BaseDocument,
+        scale: f64,
+    ) -> Option<(NodeId, [f64; 2])> {
+        let [part] = self.parts.as_slice() else {
+            return None;
+        };
+        if part.ink.is_some() || !self.inked.is_empty() || self.shown.len() != 1 {
+            return None;
+        }
+        let old = self.shown.get(&part.element)?;
+        let node = old.node?;
+        if doc.get_element_by_id(&part.element) != Some(node) {
+            return None;
+        }
+        let wanted = self.wanted(scale);
+        let new = wanted.get(&part.element)?;
+        if !new.attributes.contains_key("data-hotty-moving")
+            || old.attributes != new.attributes
+            || !TRANSLATE.iter().all(|&k| old.properties.contains_key(k))
+            || old.properties.len() != 2
+            || new.properties.len() != 2
+            || !TRANSLATE.iter().all(|&k| new.properties.contains_key(k))
+        {
+            return None;
+        }
+        Some((node, self.composed(&part.element).translate()))
+    }
+
     /// Brings the document up to what the parts say, after they changed or
     /// the document did: an element is found again by its id. Returns
     /// whether it changed anything.

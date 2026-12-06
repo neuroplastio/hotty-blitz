@@ -1,0 +1,18 @@
+/* Host registrations from surfui/internal/host/host.css. */
+@property --hotty-translate-x{syntax:"*";inherits:false}
+@property --hotty-translate-y{syntax:"*";inherits:false}
+@property --hotty-scale{syntax:"*";inherits:false}
+@property --hotty-rotate{syntax:"*";inherits:false}
+@property --hotty-origin-x{syntax:"*";inherits:false}
+@property --hotty-origin-y{syntax:"*";inherits:false}
+
+/* Canvas declarations from surfui/canvas/canvas.css. */
+[data-hotty-canvas]{position:relative;display:block;width:100%;height:100%;overflow:hidden;touch-action:none;cursor:crosshair}
+[data-hotty-canvas][data-hand]{cursor:grab}
+[data-hotty-canvas]:focus{outline:none}
+[data-hotty-canvas] .canvas-tool{position:absolute;inset:0}
+[data-hotty-canvas][data-release]>.canvas-world{pointer-events:none}
+[data-hotty-canvas][data-release]>.canvas-world [data-on]{pointer-events:auto}
+.canvas-world{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0;--hotty-translate-x:inherit;--hotty-translate-y:inherit;--hotty-scale:inherit;--hotty-origin-x:inherit;--hotty-origin-y:inherit;translate:calc((var(--hotty-origin-x,0) + var(--hotty-translate-x,0) + var(--hotty-scale,1) * (var(--canvas-x) - var(--hotty-origin-x,0))) * 1px) calc((var(--hotty-origin-y,0) + var(--hotty-translate-y,0) + var(--hotty-scale,1) * (var(--canvas-y) - var(--hotty-origin-y,0))) * 1px);scale:calc(var(--canvas-zoom) * var(--hotty-scale,1))}
+.canvas-tiles{position:absolute;left:0;top:0;pointer-events:none}
+.canvas-tile,.canvas-sentinel{position:absolute;box-sizing:border-box;overflow:hidden}

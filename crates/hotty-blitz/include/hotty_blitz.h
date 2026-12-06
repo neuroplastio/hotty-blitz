@@ -181,6 +181,39 @@ typedef bool (*hotty_loops_fn)(void *ctx, const char *surface, const hotty_loop 
  * are handed over, the old fn hears n == 0 for each such surface at the
  * next hotty_host_render. */
 void hotty_host_set_loops(hotty_host *h, hotty_loops_fn fn);
+
+/* Optional feedback layers within one placed surface. A host that never
+ * registers this capability continues to receive ordinary flat frames.
+ * Register once for the lifetime of the presenter, or unregister with NULL.
+ * An unsupported version returns false and leaves the presenter unchanged. */
+#define HOTTY_FEEDBACK_VERSION 1u
+#define HOTTY_FEEDBACK_PROMOTE 1u
+#define HOTTY_FEEDBACK_POSE 2u
+#define HOTTY_FEEDBACK_TILES 3u
+typedef struct {
+  uint32_t width, height;
+  const uint8_t *rgba; /* premultiplied RGBA8, tightly packed */
+} hotty_feedback_pixels;
+typedef struct {
+  size_t size;
+  uint64_t generation, sequence;
+  uint32_t kind;
+  hotty_rect clip; /* fixed clip in surface device pixels */
+  int32_t origin_x, origin_y; /* moving texture's top left at promotion */
+  int32_t dx, dy; /* absolute translation from the raster-time position */
+  hotty_feedback_pixels runs[3]; /* below, moving, above */
+  const hotty_rect *damage;
+  size_t nrects;
+} hotty_feedback_update;
+/* Called during render with its ctx. All pointers are borrowed for this
+ * call only. PROMOTE installs a new generation and all its nonempty runs.
+ * POSE references the accepted generation and carries no pixels. TILES
+ * updates only the damage in runs[1], in that texture's coordinates,
+ * at the given pose. Take each update atomically. Returning false declines
+ * it and requests a complete flat frame, which replaces the old group
+ * when presented. This applies to margin misses and answers as well. */
+typedef bool (*hotty_feedback_fn)(void *ctx, const char *surface, const hotty_feedback_update *);
+bool hotty_host_set_feedback_layers(hotty_host *h, uint32_t version, hotty_feedback_fn fn);
 /* What rendering and the terminal's settings found for the program, through
  * fx->reply: caps events (SPEC 4, 9) after hotty_host_configure,
  * hotty_host_set_network, hotty_host_set_passthrough, hotty_host_set_counts or

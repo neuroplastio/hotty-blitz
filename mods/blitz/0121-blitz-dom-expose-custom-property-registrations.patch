@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 06 Dec 2026 00:58:35 +0100
+Subject: [PATCH] blitz-dom: expose effective custom property registrations
+
+An embedder that handles translation of a resolved scene needs to know
+whether a custom property cascades to other elements. Expose the
+registration Stylo uses after resolving the document.
+
+---
+diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/resolved_style.rs
+--- a/packages/blitz-dom/src/resolved_style.rs
++++ b/packages/blitz-dom/src/resolved_style.rs
+@@ -332,6 +332,15 @@
+                 .force_stylesheet_origins_dirty(OriginSet::all());
+         }
+         result
++    }
++
++    /// Returns the effective registration for a bare custom property name,
++    /// with the leading `--` removed. An unregistered property inherits.
++    pub fn custom_property_registration(
++        &self,
++        name: &style::custom_properties::Name,
++    ) -> &style::properties_and_values::rule::Descriptors {
++        self.stylist.get_custom_property_registration(name)
+     }
+ 
+     /// Compute the resolved value of a CSS property for the given node, as exposed

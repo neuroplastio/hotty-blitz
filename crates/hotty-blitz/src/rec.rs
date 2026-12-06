@@ -12,7 +12,7 @@ use anyrender::{
     BoxShadowKind, Filter, Glyph, ImageRenderer, MaskMode, NonUniformRoundedRect, NormalizedCoord,
     Paint, PaintRef, PaintScene, RenderContext,
 };
-use kurbo::{Affine, BezPath, Shape, Stroke, Vec2};
+use kurbo::{Affine, BezPath, PathEl, Shape, Stroke, Vec2};
 use peniko::{BlendMode, Color, Fill, FontData, Style, StyleRef};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,7 @@ use std::sync::{Arc, mpsc};
 /// vello_cpu's, for the shapes it flattens itself.
 const TOLERANCE: f64 = 0.1;
 
+#[derive(PartialEq)]
 enum Geom {
     Rect(kurbo::Rect),
     Rounded(kurbo::RoundedRect),
@@ -45,6 +46,32 @@ impl Geom {
             Geom::Path(shape.into_path(TOLERANCE))
         }
     }
+
+    fn rect(&self) -> Option<kurbo::Rect> {
+        match self {
+            Self::Rect(rect) => Some(*rect),
+            Self::Rounded(_) => None,
+            Self::Path(path) => {
+                let [
+                    PathEl::MoveTo(a),
+                    PathEl::LineTo(b),
+                    PathEl::LineTo(c),
+                    PathEl::LineTo(d),
+                    tail @ ..,
+                ] = path.elements()
+                else {
+                    return None;
+                };
+                // Blitz's overflow clip can be an implicitly closed polygon.
+                if !matches!(tail, [] | [PathEl::ClosePath]) {
+                    return None;
+                }
+                let horizontal = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
+                let vertical = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
+                (horizontal || vertical).then(|| kurbo::Rect::from_points(*a, *c))
+            }
+        }
+    }
 }
 
 /// Calls `$f` with the geometry as the shape it was given as.
@@ -58,6 +85,7 @@ macro_rules! with_geom {
     };
 }
 
+#[derive(PartialEq)]
 enum Cmd {
     Layer {
         fill: Fill,
@@ -94,19 +122,7 @@ enum Cmd {
         brush_transform: Option<Affine>,
         shape: Geom,
     },
-    Glyphs {
-        font: FontData,
-        size: f32,
-        hint: bool,
-        coords: Range<usize>,
-        embolden: Vec2,
-        style: Style,
-        brush: Paint,
-        alpha: f32,
-        transform: Affine,
-        glyph_transform: Option<Affine>,
-        glyphs: Range<usize>,
-    },
+    Glyphs(GlyphPaint, Range<usize>, Range<usize>),
     Shadow {
         transform: Affine,
         shape: NonUniformRoundedRect,
@@ -116,6 +132,34 @@ enum Cmd {
         color: Color,
         kind: BoxShadowKind,
     },
+}
+
+#[derive(PartialEq)]
+struct GlyphPaint {
+    font: FontData,
+    size: f32,
+    hint: bool,
+    embolden: Vec2,
+    style: Style,
+    brush: Paint,
+    alpha: f32,
+    transform: Affine,
+    glyph_transform: Option<Affine>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Run {
+    Below,
+    Moving,
+    Above,
+}
+
+/// One contiguous stacking context and the fixed clips that enclose it.
+pub(crate) struct Partition {
+    recording: Recording,
+    moving: Range<usize>,
+    fixed_clips: Vec<usize>,
+    pub(crate) clip: kurbo::Rect,
 }
 
 /// What a frame draws in one rectangle, to be drawn again elsewhere.
@@ -160,6 +204,89 @@ fn owned(p: PaintRef<'_>) -> Paint {
 }
 
 impl Recording {
+    pub(crate) fn command_count(&self) -> usize {
+        self.cmds.len()
+    }
+
+    pub(crate) fn into_partition(
+        self,
+        moving: Range<usize>,
+        viewport: kurbo::Rect,
+    ) -> Option<Partition> {
+        if !self.open.is_empty() || moving.end > self.cmds.len() {
+            return None;
+        }
+        let mut clip = viewport;
+        let mut fixed_clips = Vec::new();
+        let mut isolated_until = 0;
+        for (i, cmd) in self.cmds.iter().enumerate() {
+            if !self.bounds[i].is_finite() {
+                return None;
+            }
+            let end = self.ends[i];
+            if i < moving.start && end > moving.start {
+                // Only hard rectangular clips can cross the partition.
+                // Replaying an opacity/filter group or an antialiased clip
+                // independently in two runs would change the composite.
+                let Cmd::Clip {
+                    transform,
+                    clip: shape,
+                    ..
+                } = cmd
+                else {
+                    return None;
+                };
+                let [_, b, c, _, _, _] = transform.as_coeffs();
+                if end <= moving.end || b != 0.0 || c != 0.0 {
+                    return None;
+                }
+                let fixed = transform.transform_rect_bbox(shape.rect()?);
+                if !fixed.is_finite() {
+                    return None;
+                }
+                clip = clip.intersect(fixed);
+                fixed_clips.push(i);
+            }
+            if let Cmd::Layer {
+                blend,
+                alpha,
+                filter,
+                backdrop,
+                ..
+            } = cmd
+            {
+                if backdrop.is_some()
+                    || blend.is_destructive()
+                    || (*blend != BlendMode::default() && i >= isolated_until)
+                {
+                    return None;
+                }
+                if *blend == BlendMode::default() && (*alpha != 1.0 || filter.is_some()) {
+                    isolated_until = isolated_until.max(end);
+                }
+            }
+            if matches!(cmd, Cmd::Mask { .. }) {
+                return None;
+            }
+        }
+        let aligned = |v: f64| ((v - v.round()).abs() < 1e-5).then_some(v.round());
+        let clip = kurbo::Rect::new(
+            aligned(clip.x0)?,
+            aligned(clip.y0)?,
+            aligned(clip.x1)?,
+            aligned(clip.y1)?,
+        );
+        if clip.is_zero_area() {
+            return None;
+        }
+        Some(Partition {
+            recording: self,
+            moving,
+            fixed_clips,
+            clip,
+        })
+    }
+
     pub(crate) fn clear(&mut self) {
         self.cmds.clear();
         self.bounds.clear();
@@ -180,6 +307,7 @@ impl Recording {
             self.open.push(at);
         } else if pop && let Some(start) = self.open.pop() {
             self.ends[start] = at + 1;
+            self.bounds[at] = self.bounds[start];
         }
     }
 
@@ -223,43 +351,64 @@ impl Recording {
         shows_in: impl Fn(kurbo::Rect) -> bool,
         shift: Affine,
     ) {
+        for i in self.visible_commands(0..self.cmds.len(), shows_in) {
+            self.emit(&self.cmds[i], s, shift);
+        }
+    }
+
+    fn visible_commands(
+        &self,
+        range: Range<usize>,
+        shows_in: impl Fn(kurbo::Rect) -> bool,
+    ) -> impl Iterator<Item = usize> {
         // Per open layer: whether it holds a filter.
         let mut stack: Vec<bool> = Vec::new();
         let mut unculled = 0usize;
-        let mut i = 0;
-        while i < self.cmds.len() {
-            let c = &self.cmds[i];
-            let shows = unculled > 0 || shows_in(self.bounds[i]);
-            match c {
-                Cmd::Layer { .. } | Cmd::Clip { .. } | Cmd::Mask { .. } if !shows => {
-                    // An unbalanced layer runs to the end.
-                    i = match self.ends[i] {
-                        0 => self.cmds.len(),
-                        end => end,
-                    };
-                    continue;
-                }
-                Cmd::Layer {
-                    filter, backdrop, ..
-                } => {
-                    let f = filter.is_some() || backdrop.is_some();
-                    stack.push(f);
-                    unculled += f as usize;
-                }
-                Cmd::Clip { .. } | Cmd::Mask { .. } => stack.push(false),
-                Cmd::Pop => {
-                    if stack.pop() == Some(true) {
-                        unculled -= 1;
+        let mut i = range.start;
+        std::iter::from_fn(move || {
+            while i < range.end {
+                let at = i;
+                i += 1;
+                let shows = unculled > 0 || shows_in(self.bounds[at]);
+                match &self.cmds[at] {
+                    Cmd::Layer { .. } | Cmd::Clip { .. } | Cmd::Mask { .. } if !shows => {
+                        // An unbalanced layer runs to the end.
+                        i = match self.ends[at] {
+                            0 => range.end,
+                            end => end,
+                        };
+                        continue;
                     }
+                    Cmd::Layer {
+                        filter, backdrop, ..
+                    } => {
+                        let f = filter.is_some() || backdrop.is_some();
+                        stack.push(f);
+                        unculled += f as usize;
+                    }
+                    Cmd::Clip { .. } | Cmd::Mask { .. } => stack.push(false),
+                    Cmd::Pop => {
+                        if stack.pop() == Some(true) {
+                            unculled -= 1;
+                        }
+                    }
+                    _ if !shows => continue,
+                    _ => {}
                 }
-                _ if !shows => {
-                    i += 1;
-                    continue;
-                }
-                _ => {}
+                return Some(at);
             }
-            self.emit(c, s, shift);
-            i += 1;
+            None
+        })
+    }
+
+    fn command_eq(&self, a: usize, other: &Self, b: usize) -> bool {
+        match (&self.cmds[a], &other.cmds[b]) {
+            (Cmd::Glyphs(a, ag, ac), Cmd::Glyphs(b, bg, bc)) => {
+                a == b
+                    && self.glyphs[ag.clone()] == other.glyphs[bg.clone()]
+                    && self.coords[ac.clone()] == other.coords[bc.clone()]
+            }
+            (a, b) => a == b,
         }
     }
 
@@ -326,29 +475,17 @@ impl Recording {
                     *brush_transform,
                     g
                 )),
-                Cmd::Glyphs {
-                    font,
-                    size,
-                    hint,
-                    coords,
-                    embolden,
-                    style,
-                    brush,
-                    alpha,
-                    transform,
-                    glyph_transform,
-                    glyphs,
-                } => s.draw_glyphs(
-                    font,
-                    *size,
-                    *hint,
+                Cmd::Glyphs(paint, glyphs, coords) => s.draw_glyphs(
+                    &paint.font,
+                    paint.size,
+                    paint.hint,
                     &self.coords[coords.clone()],
-                    *embolden,
-                    style,
-                    brush.as_ref(),
-                    *alpha,
-                    shift * *transform,
-                    *glyph_transform,
+                    paint.embolden,
+                    &paint.style,
+                    paint.brush.as_ref(),
+                    paint.alpha,
+                    shift * paint.transform,
+                    paint.glyph_transform,
                     self.glyphs[glyphs.clone()].iter().copied(),
                 ),
                 Cmd::Shadow {
@@ -368,6 +505,128 @@ impl Recording {
                     *color,
                     *kind,
                 ),
+            }
+        }
+    }
+}
+
+impl Partition {
+    fn range(&self, run: Run) -> Range<usize> {
+        match run {
+            Run::Below => 0..self.moving.start,
+            Run::Moving => self.moving.clone(),
+            Run::Above => self.moving.end..self.recording.cmds.len(),
+        }
+    }
+
+    /// Reopen the fixed clips above the mover and balance them below it.
+    /// The moving run's fixed clip is applied only at presentation.
+    /// Stationary runs are replayed into the entire viewport.
+    pub(crate) fn replay(
+        &self,
+        run: Run,
+        scene: &mut impl PaintScene,
+        view: kurbo::Rect,
+        shift: Affine,
+    ) {
+        let rec = &self.recording;
+        if matches!(run, Run::Above) {
+            for &i in &self.fixed_clips {
+                rec.emit(&rec.cmds[i], scene, shift);
+            }
+        }
+        for i in rec.visible_commands(self.range(run), |b| overlaps(b, view)) {
+            rec.emit(&rec.cmds[i], scene, shift);
+        }
+        if matches!(run, Run::Below) {
+            for _ in &self.fixed_clips {
+                scene.pop_layer();
+            }
+        }
+    }
+
+    pub(crate) fn has_ink(&self, run: Run, view: kurbo::Rect) -> bool {
+        let rec = &self.recording;
+        let visible_brush =
+            |brush: &Paint| !matches!(brush, Paint::Solid(color) if color.components[3] == 0.0);
+        rec.visible_commands(self.range(run), |b| overlaps(b, view))
+            .any(|i| match &rec.cmds[i] {
+                Cmd::Fill { brush, .. } | Cmd::Stroke { brush, .. } => visible_brush(brush),
+                Cmd::Glyphs(paint, glyphs, _) => {
+                    !glyphs.is_empty() && paint.alpha != 0.0 && visible_brush(&paint.brush)
+                }
+                Cmd::Shadow { color, .. } => color.components[3] != 0.0,
+                Cmd::Layer { filter, .. } => filter.is_some(),
+                Cmd::Clip { .. } | Cmd::Mask { .. } | Cmd::Pop => false,
+            })
+    }
+
+    pub(crate) fn filtered(&self, run: Run) -> bool {
+        self.recording.cmds[self.range(run)].iter().any(|c| {
+            matches!(
+                c,
+                Cmd::Layer {
+                    filter: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    pub(crate) fn same_stationary(&self, other: &Self) -> bool {
+        self.clip == other.clip
+            && [Run::Below, Run::Above].into_iter().all(|run| {
+                let a = self.range(run);
+                let b = other.range(run);
+                a.len() == b.len()
+                    && a.zip(b)
+                        .all(|(a, b)| self.recording.command_eq(a, &other.recording, b))
+            })
+    }
+
+    pub(crate) fn moving_changes(&self, other: &Self) -> (Range<usize>, Range<usize>) {
+        let same = |a, b| self.recording.command_eq(a, &other.recording, b);
+        let prefix = self
+            .moving
+            .clone()
+            .zip(other.moving.clone())
+            .take_while(|&(a, b)| same(a, b))
+            .count();
+        let a = self.moving.start + prefix..self.moving.end;
+        let b = other.moving.start + prefix..other.moving.end;
+        let suffix = a
+            .clone()
+            .rev()
+            .zip(b.clone().rev())
+            .take_while(|&(a, b)| same(a, b))
+            .count();
+        (a.start..a.end - suffix, b.start..b.end - suffix)
+    }
+
+    pub(crate) fn tile_changed(
+        &self,
+        other: &Self,
+        changes: &(Range<usize>, Range<usize>),
+        view: kurbo::Rect,
+    ) -> bool {
+        let may_change =
+            |rec: &Recording, mut range: Range<usize>| range.any(|i| overlaps(rec.bounds[i], view));
+        if !may_change(&self.recording, changes.0.clone())
+            && !may_change(&other.recording, changes.1.clone())
+        {
+            return false;
+        }
+        let mut a = self
+            .recording
+            .visible_commands(self.moving.clone(), |b| overlaps(b, view));
+        let mut b = other
+            .recording
+            .visible_commands(other.moving.clone(), |b| overlaps(b, view));
+        loop {
+            match (a.next(), b.next()) {
+                (Some(a), Some(b)) if self.recording.command_eq(a, &other.recording, b) => {}
+                (None, None) => return false,
+                _ => return true,
             }
         }
     }
@@ -520,19 +779,21 @@ impl PaintScene for Recording {
         let em = font_size as f64 * 2.0 + embolden.x.abs().max(embolden.y.abs());
         let bound = reach(transform, origins, em);
         self.push(
-            Cmd::Glyphs {
-                font: font.clone(),
-                size: font_size,
-                hint,
-                coords: c0..self.coords.len(),
-                embolden,
-                style: style.into().to_owned(),
-                brush: owned(brush.into()),
-                alpha: brush_alpha,
-                transform,
-                glyph_transform,
-                glyphs: g0..self.glyphs.len(),
-            },
+            Cmd::Glyphs(
+                GlyphPaint {
+                    font: font.clone(),
+                    size: font_size,
+                    hint,
+                    embolden,
+                    style: style.into().to_owned(),
+                    brush: owned(brush.into()),
+                    alpha: brush_alpha,
+                    transform,
+                    glyph_transform,
+                },
+                g0..self.glyphs.len(),
+                c0..self.coords.len(),
+            ),
             bound,
         );
     }

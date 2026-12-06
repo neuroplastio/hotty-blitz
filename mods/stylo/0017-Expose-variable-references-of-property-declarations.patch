@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 06 Dec 2026 00:58:35 +0100
+Subject: [PATCH] Expose variable references of property declarations
+
+An embedder that needs to establish which declarations use a custom
+property can inspect the parsed references in a longhand or shorthand
+declaration before the variables are substituted.
+
+---
+diff --git a/style/properties/mod.rs b/style/properties/mod.rs
+--- a/style/properties/mod.rs
++++ b/style/properties/mod.rs
+@@ -1588,6 +1588,13 @@
+     from_shorthand: Option<ShorthandId>,
+ }
+ 
++impl UnparsedValue {
++    /// The original value and the substitution references parsed from it.
++    pub fn variable_value(&self) -> &custom_properties::VariableValue {
++        &self.variable_value
++    }
++}
++
+ impl ToCss for UnparsedValue {
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where

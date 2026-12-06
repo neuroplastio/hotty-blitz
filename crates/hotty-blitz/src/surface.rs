@@ -34,6 +34,7 @@ use stylo_dom::ElementState;
 
 mod date;
 mod feedback;
+pub(crate) mod feedback_layers;
 mod field;
 mod pan;
 
@@ -378,6 +379,7 @@ pub(crate) struct Surface {
     /// What the host shows of drags and gestures itself (SPEC §9.11), and
     /// whether the surface is paced, without which it shows none.
     feedback: Feedback,
+    layers: feedback_layers::Presentation,
     /// The translation of drags a gesture is taking over (SPEC §9.11).
     carried: [f64; 2],
     /// The pointer whose press stopped a coast: its release clicks nothing.
@@ -1155,6 +1157,7 @@ impl Surface {
             drag: None,
             other_press: None,
             feedback: Feedback::default(),
+            layers: Default::default(),
             carried: [0.0, 0.0],
             caught: None,
             paced: false,
@@ -1258,6 +1261,7 @@ impl Surface {
     /// The next frame must be painted: something besides a CSS animation
     /// asks for it.
     pub(crate) fn set_dirty(&mut self) {
+        self.layers.document_changed();
         self.dirty = true;
         self.anim_only = false;
     }
@@ -1636,11 +1640,15 @@ impl Surface {
     /// time moves). The paint thread's next frame moves them on. A browser
     /// hit-tests the frame it last laid out the same way.
     fn resolve_for_input(&mut self) {
+        if self.resolve_layer_input() {
+            return;
+        }
         let playing = self.doc.has_active_animations();
         self.resolve_with(!playing);
     }
 
     fn resolve_with(&mut self, advance: bool) {
+        self.materialize_layer();
         self.resolves += 1;
         // Relative selectors can restyle an ancestor or sibling outside the
         // touched node's damage. Keep the old and new appearance correct.
@@ -2858,8 +2866,8 @@ impl Surface {
     }
 
     pub fn apply(&mut self, ops: &[Op], m: &Metrics) -> Result<(), (usize, delta::DeltaError)> {
-        // What the host holds, as painted: the frame may still move its
-        // pixels (`pan.rs`).
+        let scene = self.begin_layer_delta(ops);
+        // Keep the CPU renderer's catch-up basis for a flat frame.
         self.note_delta();
         let mut first = None;
         for (i, op) in ops.iter().enumerate() {
@@ -2877,8 +2885,7 @@ impl Surface {
         }
         self.fix_focus(false);
         // A morph may have put another node under an id the host shows on.
-        self.show_feedback();
-        self.set_dirty();
+        self.end_layer_delta(scene);
         first.map_or(Ok(()), Err)
     }
 

@@ -11,6 +11,8 @@ use crate::{
 use hotty::Message;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
+mod feedback;
+
 #[repr(C)]
 pub struct HottyConfig {
     pub cell_w: u32,
@@ -163,6 +165,7 @@ pub struct HottyHost {
     /// The one before, turned off: it hears what it played taken off at
     /// the next render.
     loops_off: Option<HottyLoopsFn>,
+    feedback: Option<feedback::Callback>,
 }
 
 /// Runs `f` on a live host, catching panics at the C boundary. A panic
@@ -424,6 +427,7 @@ pub unsafe extern "C" fn hotty_host_new(cfg: *const HottyConfig) -> *mut HottyHo
         hit: None,
         loops: None,
         loops_off: None,
+        feedback: None,
     }))
 }
 
@@ -618,6 +622,37 @@ pub unsafe extern "C" fn hotty_host_redeliver(h: *mut HottyHost, surface: *const
         return;
     };
     guard_at(h, (), Home::Named(surface), |h| h.host.redeliver(surface))
+}
+
+/// Register the optional intra-surface presenter. Version 1 accepts one
+/// translating group. A NULL callback returns to full-frame delivery.
+///
+/// # Safety
+/// `h` must be valid. The callback has the lifetime and borrowing rules
+/// documented in hotty_blitz.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_feedback_layers(
+    h: *mut HottyHost,
+    version: u32,
+    callback: Option<feedback::Callback>,
+) -> bool {
+    if version != 1 {
+        return false;
+    }
+    guard(h, false, |h| {
+        let changed = match (h.feedback, callback) {
+            (Some(old), Some(new)) => !std::ptr::fn_addr_eq(old, new),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if changed {
+            for surface in h.host.surfaces.values_mut() {
+                surface.materialize_layer();
+            }
+        }
+        h.feedback = callback;
+        true
+    })
 }
 
 /// Renders every placed surface whose document changed.

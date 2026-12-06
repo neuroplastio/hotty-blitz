@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 6 Dec 2026 01:00:00 +0100
+Subject: [PATCH] blitz-paint: mark the paint run of a translating context
+
+Bracket one stacking context inside the regular paint traversal, extending
+its culling bounds for replay into a retained backing. Let the recording
+backend validate and preserve the clips that enclose the marked commands.
+
+---
+diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
+index 8f0366c8d963b90dd59fe79256343dfa7c279af7..194d098b2c36965ce31dca45d883be06376c31b9 100644
+--- a/packages/blitz-paint/src/lib.rs
++++ b/packages/blitz-paint/src/lib.rs
+@@ -15,7 +15,7 @@ mod sizing;
+ mod text;
+ mod text_decorations;
+ 
+-use std::collections::HashMap;
++use std::{collections::HashMap, ops::Range};
+ 
+ use anyrender::{PaintScene, Scene};
+ use blitz_dom::{BaseDocument, NodeId, util::Color};
+@@ -79,6 +79,35 @@ pub fn paint_scene(
+     // );
+ }
+ 
++/// Paint and locate the commands emitted for a single stacking context.
++///
++/// The returned range identifies the mover inside the caller's recording.
++/// Surrounding commands can include layers that enclose this range. The
++/// caller must validate them and preserve their clips in screen coordinates
++/// when replaying the three runs separately.
++///
++/// Paint the moving context and its descendants out to `margin` device pixels
++/// beyond their fixed ancestor culling rectangle. Clips inside the context
++/// are painted normally. This requires resolved styles and layout.
++pub fn paint_scene_partition<S: PaintScene>(
++    scene: &mut S,
++    doc: &BaseDocument,
++    scale: f64,
++    size: (u32, u32),
++    mover: NodeId,
++    margin: u32,
++    command_count: fn(&S) -> usize,
++) -> Option<Range<usize>> {
++    // Widget scenes need to be recorded against a live resource context.
++    #[cfg(feature = "custom-widget")]
++    if !doc.custom_widget_node_ids().is_empty() || !doc.sub_document_node_ids().is_empty() {
++        return None;
++    }
++
++    BlitzDomPainter::new(doc, scale, size.0, size.1, 0.0, 0.0, &HashMap::new())
++        .paint_scene_partition(scene, mover, margin, command_count)
++}
++
+ #[cfg(feature = "custom-widget")]
+ fn build_custom_widget_scenes(
+     custom_widget_scenes: &mut CustomWidgetSceneMap,
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index 5c9e980f3e2f824eeb5c80e17e247971fa31c7ee..1e408fa19a4b2e705640d519e63f70f953d772be 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -6,8 +6,9 @@ mod form_controls;
+ mod mask;
+ 
+ use blitz_dom::CopyStyleGetters;
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::collections::HashMap;
++use std::ops::Range;
+ use std::sync::Arc;
+ 
+ use super::kurbo_css::CssBox;
+@@ -55,6 +56,14 @@ use taffy::Layout;
+ /// element's own content.
+ pub(super) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
+ 
++struct PaintPartition<S> {
++    mover: NodeId,
++    margin: f64,
++    command_count: fn(&S) -> usize,
++    range: Cell<Option<Range<usize>>>,
++    invalid: Cell<bool>,
++}
++
+ /// A short-lived struct which holds a bunch of parameters for rendering a scene so
+ /// that we don't have to pass them down as parameters
+ pub struct BlitzDomPainter<'dom, 'a> {
+@@ -79,6 +88,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
+     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
+     editing_selection: HashMap<NodeId, Vec<std::ops::Range<usize>>>,
+     editing_caret: Option<(NodeId, usize)>,
++    moving_view: Cell<Option<Rect>>,
+ 
+     // Pre-computed `Scene`s for each CustomWidget
+     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
+@@ -127,6 +137,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+             selection_ranges,
+             editing_selection,
+             editing_caret: editing.caret,
++            moving_view: Cell::new(None),
+             custom_widget_scenes,
+         }
+     }
+@@ -137,6 +148,40 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+     /// This assumes styles are resolved and layout is complete.
+     /// Make sure you do those before trying to render
+     pub fn paint_scene(&self, scene: &mut impl PaintScene) {
++        self.paint_scene_impl(scene, None);
++    }
++
++    pub(crate) fn paint_scene_partition<S: PaintScene>(
++        &self,
++        scene: &mut S,
++        mover: NodeId,
++        margin: u32,
++        command_count: fn(&S) -> usize,
++    ) -> Option<Range<usize>> {
++        let node = self.dom.get_node(mover)?;
++        node.stacking_context.as_ref()?;
++        if self.root_element_id == Some(mover) {
++            return None;
++        }
++        let partition = PaintPartition {
++            mover,
++            margin: f64::from(margin),
++            command_count,
++            range: Cell::new(None),
++            invalid: Cell::new(false),
++        };
++        self.paint_scene_impl(scene, Some(&partition));
++        if partition.invalid.get() {
++            return None;
++        }
++        partition.range.into_inner()
++    }
++
++    fn paint_scene_impl<S: PaintScene>(
++        &self,
++        scene: &mut S,
++        partition: Option<&PaintPartition<S>>,
++    ) {
+         if self.dom.has_pending_critical_resources() {
+             return;
+         }
+@@ -206,6 +251,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+                 y: self.initial_y - (viewport_scroll.y * self.scale),
+             }),
+             viewport_clip_rect,
++            partition,
+         );
+ 
+         // Render debug overlay
+@@ -396,12 +442,41 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+     ///
+     /// Approaching rendering this way guarantees we have all the styles we need when rendering text with not having
+     /// to traverse back to the parent for its styles, or needing to pass down styles
+-    fn render_element(
++    fn render_element<S: PaintScene>(
+         &self,
+-        scene: &mut impl PaintScene,
++        scene: &mut S,
+         node_id: NodeId,
+         parent_style_transform: Affine,
+         clip_rect: Rect,
++        partition: Option<&PaintPartition<S>>,
++    ) {
++        if let Some(partition) = partition.filter(|part| part.mover == node_id) {
++            let [a, b, c, d, _, _] = parent_style_transform.as_coeffs();
++            if [a, b, c, d] != [1.0, 0.0, 0.0, 1.0] {
++                partition.invalid.set(true);
++                return;
++            }
++            let start = (partition.command_count)(scene);
++            let moving_view = clip_rect.inflate(partition.margin, partition.margin);
++            self.moving_view.set(Some(moving_view));
++            self.render_element_impl(scene, node_id, parent_style_transform, moving_view, None);
++            self.moving_view.set(None);
++            let end = (partition.command_count)(scene);
++            if partition.range.replace(Some(start..end)).is_some() {
++                partition.invalid.set(true);
++            }
++            return;
++        }
++        self.render_element_impl(scene, node_id, parent_style_transform, clip_rect, partition);
++    }
++
++    fn render_element_impl<S: PaintScene>(
++        &self,
++        scene: &mut S,
++        node_id: NodeId,
++        parent_style_transform: Affine,
++        clip_rect: Rect,
++        partition: Option<&PaintPartition<S>>,
+     ) {
+         let node = &self.dom.as_ref().tree()[node_id];
+ 
+@@ -572,12 +647,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+             blend,
+             if isolate { 1.0 - f32::EPSILON } else { 1.0 },
+             Affine::IDENTITY,
+-            &Rect::new(
++            &self.moving_view.get().unwrap_or(Rect::new(
+                 self.initial_x,
+                 self.initial_y,
+                 self.initial_x + self.width as f64,
+                 self.initial_y + self.height as f64,
+-            ),
++            )),
+             None,
+             None,
+         );
+@@ -700,7 +775,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+                                 let cuts = cx.push_text_overflow(scene, content_position);
+                                 cx.draw_inline_layout(scene, content_position);
+                                 cx.draw_marker(scene, content_position);
+-                                cx.draw_children(scene, cx.transform, child_clip_rect);
++                                cx.draw_children(scene, cx.transform, child_clip_rect, partition);
+                                 cx.pop_text_overflow(scene, content_position, cuts);
+                             },
+                         );
+@@ -732,18 +807,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+             .maybe_pop_layer(scene, css_clip_layer_pushed);
+     }
+ 
+-    fn render_node(
++    fn render_node<S: PaintScene>(
+         &self,
+-        scene: &mut impl PaintScene,
++        scene: &mut S,
+         node_id: NodeId,
+         parent_style_transform: Affine,
+         clip_rect: Rect,
++        partition: Option<&PaintPartition<S>>,
+     ) {
+         let node = &self.dom.as_ref().tree()[node_id];
+ 
+         match &node.data {
+             NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+-                self.render_element(scene, node_id, parent_style_transform, clip_rect)
++                self.render_element(scene, node_id, parent_style_transform, clip_rect, partition)
+             }
+             NodeData::Text(TextNodeData { .. }) => {
+                 // Text nodes should never be rendered directly
+@@ -1402,11 +1478,12 @@ impl ElementCx<'_, '_> {
+         }
+     }
+ 
+-    fn draw_children(
++    fn draw_children<S: PaintScene>(
+         &self,
+-        scene: &mut impl PaintScene,
++        scene: &mut S,
+         parent_style_transform: Affine,
+         clip_rect: Rect,
++        partition: Option<&PaintPartition<S>>,
+     ) {
+         // Negative z_index hoisted nodes
+ 
+@@ -1422,6 +1499,7 @@ impl ElementCx<'_, '_> {
+                     hoisted_child.node_id,
+                     parent_style_transform.pre_translate(pos),
+                     clip_rect,
++                    partition,
+                 );
+             }
+         }
+@@ -1450,7 +1528,7 @@ impl ElementCx<'_, '_> {
+                 } else {
+                     parent_style_transform
+                 };
+-                self.render_node(scene, *child_id, child_transform, clip_rect);
++                self.render_node(scene, *child_id, child_transform, clip_rect, partition);
+             }
+         }
+ 
+@@ -1467,6 +1545,7 @@ impl ElementCx<'_, '_> {
+                     hoisted_child.node_id,
+                     parent_style_transform.pre_translate(pos),
+                     clip_rect,
++                    partition,
+                 );
+             }
+         }
