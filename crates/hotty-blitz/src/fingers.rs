@@ -87,6 +87,20 @@ pub(crate) struct Recogniser {
 /// and its angle, and its fingers.
 type Told = (i32, i32, Option<u64>, Option<u64>, u64, u64, u32);
 
+/// A step of the wheel over the element a gesture's first scroll found
+/// (SPEC §9.9), in CSS pixels, its kind of scroll guessed: what
+/// [`Host::wheel_step`] takes.
+pub(crate) struct WheelStep {
+    pub device: Device,
+    pub target: String,
+    /// Where the pointer is, in device pixels of the surface.
+    pub at: (f32, f32),
+    pub dx: f64,
+    pub dy: f64,
+    pub mods: Mods,
+    pub precise: bool,
+}
+
 /// The wheel an element takes, summed to the next frame (SPEC §9.9).
 pub(crate) struct WheelSum {
     surface: String,
@@ -1300,10 +1314,15 @@ impl Host {
     /// to rest: [`Host::next_frame`] says when. So does what it scrolled,
     /// where that snaps (CSS Scroll Snap): it snaps then. A touch's scroll
     /// is never a `wheel`, and hotty-blitz adds no momentum of its own.
+    ///
+    /// A step of a gesture whose element is known, over that element's
+    /// surface while it renders away, waits for it there with the moves
+    /// ([`Host::home`]): the caller doesn't wait for the paint, and the
+    /// step's feedback and its `wheel` come when the surface is back, in
+    /// the order the input came. Anything else brings the surface home.
     pub fn scroll(&mut self, surface: &str, w: &ScrollInput) -> WheelOutcome {
         let _via = input::via(Some(w.device.kind()));
         let mut out = WheelOutcome::default();
-        enter(&mut self.working, surface);
         let fresh = !matches!(
             w.phase,
             ScrollPhase::Update | ScrollPhase::Momentum | ScrollPhase::End
@@ -1311,26 +1330,27 @@ impl Host {
             .gesture
             .as_ref()
             .is_some_and(|g| g.live(std::time::Instant::now()));
+        let decided = !fresh && w.phase != ScrollPhase::Begin && w.unit != ScrollUnit::Pages;
+        let waits = decided
+            && self.is_away(surface)
+            && self
+                .wheel_route
+                .element
+                .as_ref()
+                .is_some_and(|(name, _)| name == surface);
+        if !waits {
+            self.home(surface);
+            if let Some(name) = self.wheel_route.element.as_ref().map(|e| e.0.clone()) {
+                self.home(&name);
+            }
+        }
+        enter(&mut self.working, surface);
         if w.phase == ScrollPhase::Begin {
             self.gesture = None;
         }
         let element = self.wheel_element(surface, w, fresh || w.phase == ScrollPhase::Begin);
         let (dx, dy) = self.scroll_css(surface, w, element.as_ref().map(|(_, id)| id.as_str()));
         if dx != 0.0 || dy != 0.0 {
-            // The wheel stops a coast.
-            if w.device != Device::Touch
-                && let Some(s) = self.surfaces.get_mut(surface)
-            {
-                out.effects.extend(
-                    s.cut_coasts()
-                        .into_iter()
-                        .map(|e| Effect::Reply(e.encode(surface))),
-                );
-            }
-            if w.device != Device::Touch {
-                out.effects
-                    .extend(self.pointer_kind(w.device.kind(), Some(surface)));
-            }
             match element {
                 Some((name, target)) => {
                     out.taken = true;
@@ -1344,20 +1364,38 @@ impl Host {
                             w.precise
                         }
                     };
-                    out.effects.extend(self.wheel_add(
-                        &name,
-                        &target,
-                        (w.x, w.y),
+                    let step = WheelStep {
+                        device: w.device,
+                        target,
+                        at: (w.x, w.y),
                         dx,
                         dy,
-                        w.mods,
+                        mods: w.mods,
                         precise,
-                    ));
+                    };
+                    match self.away.get_mut(&name) {
+                        Some(a) if waits => a.queued.push(crate::away::Queued::Wheel(step)),
+                        _ => out.effects.extend(self.wheel_step(&name, &step)),
+                    }
                     if let Some(g) = self.gesture.as_mut() {
                         g.at = std::time::Instant::now();
                     }
                 }
                 None => {
+                    // The wheel stops a coast.
+                    if w.device != Device::Touch
+                        && let Some(s) = self.surfaces.get_mut(surface)
+                    {
+                        out.effects.extend(
+                            s.cut_coasts()
+                                .into_iter()
+                                .map(|e| Effect::Reply(e.encode(surface))),
+                        );
+                    }
+                    if w.device != Device::Touch {
+                        out.effects
+                            .extend(self.pointer_kind(w.device.kind(), Some(surface)));
+                    }
                     let o = self.wheel_css(
                         surface,
                         w.x,
@@ -1441,6 +1479,34 @@ impl Host {
         }
     }
 
+    /// A step of the wheel over element `step.target` of surface `name`:
+    /// it stops a coast there, says which pointer it is, and is added to
+    /// what is owed at the next frame.
+    pub(crate) fn wheel_step(&mut self, name: &str, step: &WheelStep) -> Vec<Effect> {
+        let _via = input::via(Some(step.device.kind()));
+        let mut effects = Vec::new();
+        if step.device != Device::Touch {
+            if let Some(s) = self.surfaces.get_mut(name) {
+                effects.extend(
+                    s.cut_coasts()
+                        .into_iter()
+                        .map(|e| Effect::Reply(e.encode(name))),
+                );
+            }
+            effects.extend(self.pointer_kind(step.device.kind(), Some(name)));
+        }
+        effects.extend(self.wheel_add(
+            name,
+            &step.target,
+            step.at,
+            step.dx,
+            step.dy,
+            step.mods,
+            step.precise,
+        ));
+        effects
+    }
+
     /// The wheel an element takes, added to what is owed at the next
     /// frame; what was owed for another element, other keys or another
     /// kind of scroll first.
@@ -1504,6 +1570,10 @@ impl Host {
     }
 
     fn flush_wheel(&mut self) -> Option<Effect> {
+        // Its event needs its surface: one painting away comes home.
+        if let Some(name) = self.wheel_sum.as_ref().map(|w| w.surface.clone()) {
+            self.home(&name);
+        }
         let w = self.wheel_sum.take()?;
         let s = self.surfaces.get(&w.surface).filter(|s| !s.detached())?;
         let (c, r) = self.cell_of(w.at);
@@ -1535,20 +1605,39 @@ impl Host {
     /// What the input owes the next frame: the wheel an element took and a
     /// gesture's transform (SPEC §9.8, §9.9), at most one each a frame.
     pub(crate) fn owed_input(&self) -> bool {
-        self.wheel_sum.is_some()
+        self.wheel_owed()
             || self
                 .recogniser
                 .as_ref()
                 .is_some_and(|g| g.pending.is_some())
     }
 
-    /// The surface the owed wheel is for.
-    pub(crate) fn owed_surface(&self) -> Option<String> {
-        self.wheel_sum.as_ref().map(|w| w.surface.clone())
+    /// Whether a `wheel` is owed whose surface is here: one for a surface
+    /// painting away waits for it to come back.
+    fn wheel_owed(&self) -> bool {
+        self.wheel_sum
+            .as_ref()
+            .is_some_and(|w| !self.is_away(&w.surface))
     }
 
+    /// The `wheel` owed to surface `name`, if any, before its wheel's
+    /// `wheelend`.
+    pub(crate) fn wheel_before_rest(&mut self, name: &str) -> Option<Effect> {
+        if self.wheel_sum.as_ref().is_some_and(|w| w.surface == name) {
+            self.flush_wheel()
+        } else {
+            None
+        }
+    }
+
+    /// What the input owes the frame: a `wheel` whose surface paints away
+    /// waits for the first frame after it is back, so the frame never
+    /// waits for the paint.
     pub(crate) fn take_input(&mut self) -> Vec<Effect> {
-        let mut effects: Vec<Effect> = self.flush_wheel().into_iter().collect();
+        let mut effects = Vec::new();
+        if self.wheel_owed() {
+            effects.extend(self.flush_wheel());
+        }
         if let Some(g) = self.recogniser.as_mut()
             && let Some(e) = g.pending.take()
         {

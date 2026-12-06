@@ -30,6 +30,7 @@ pub mod style;
 mod surface;
 pub mod trace;
 
+use away::Queued;
 use body::Detail;
 use hotty::Message;
 use hotty::keys::{self, Platform};
@@ -1514,6 +1515,17 @@ impl Host {
     /// mid-flight; the surfaces that changed are dirty.
     /// [`Host::render_dirty`] does it with the current time.
     pub fn animate(&mut self, now: std::time::Instant) {
+        let rests: Vec<String> = self
+            .surfaces
+            .iter()
+            .filter(|(_, s)| s.placed && !s.unseen && s.wheel_rests(now))
+            .map(|(name, _)| name.clone())
+            .collect();
+        // A `wheel` still owed goes before its `wheelend`.
+        for name in rests {
+            let owed = self.wheel_before_rest(&name);
+            self.owed.extend(owed);
+        }
         for (name, s) in self.surfaces.iter_mut() {
             if s.placed && !s.unseen {
                 enter(&mut self.working, name);
@@ -1859,9 +1871,9 @@ impl Host {
             return;
         };
         let t0 = trace::now();
-        let moved = std::mem::take(&mut a.moved);
+        let queued = std::mem::take(&mut a.queued);
         let mut back = a.wait();
-        let queued = self.inlet.lock().back(name);
+        let commands = self.inlet.lock().back(name);
         if let Some(b) = back.as_mut() {
             b.surface.reclaim();
         }
@@ -1888,30 +1900,36 @@ impl Host {
                 return;
             }
         }
-        let fx = self.commands(queued);
+        let fx = self.commands(commands);
         self.owed.extend(fx);
         let paced = self.inlet.lock().pacer.paced(name);
-        for (i, (p, stamp)) in moved.iter().enumerate() {
+        for (i, q) in queued.iter().enumerate() {
             if !self.surfaces.contains_key(name) {
                 break;
             }
-            // A run of one pointer's moves is taken as one, as a frame's
-            // are (Host::input_moves): each one's point, its last's events.
-            if moved
-                .get(i + 1)
-                .is_some_and(|(next, _)| fingers::same_pointer(p, next))
-            {
-                self.trail_at(Some(name), p, *stamp);
-                continue;
-            }
-            let out = self.input_at(Some(name), p, *stamp);
+            let effects = match q {
+                Queued::Move(p, stamp) => {
+                    // A run of one pointer's moves is taken as one, as a
+                    // frame's are (Host::input_moves): each one's point, its
+                    // last's events.
+                    let next = queued.get(i + 1);
+                    if next.is_some_and(
+                        |n| matches!(n, Queued::Move(next, _) if fingers::same_pointer(p, next)),
+                    ) {
+                        self.trail_at(Some(name), p, *stamp);
+                        continue;
+                    }
+                    self.input_at(Some(name), p, *stamp).effects
+                }
+                Queued::Wheel(step) => self.wheel_step(name, step),
+            };
             if paced {
                 // Paced now, in the order the moves came, and passed out as
                 // they are: paced again, they would be counted twice.
-                let fx = self.pace(out.effects);
+                let fx = self.pace(effects);
                 self.inlet.lock().pacer.pass(fx);
             } else {
-                self.owed.extend(out.effects);
+                self.owed.extend(effects);
             }
         }
     }
@@ -1969,13 +1987,18 @@ impl Host {
             return false;
         };
         if !paced {
-            a.moved.retain(|(q, _)| {
-                (q.device == Device::Touch) != (p.device == Device::Touch) || q.id != p.id
+            a.queued.retain(|q| match q {
+                Queued::Move(q, _) => {
+                    (q.device == Device::Touch) != (p.device == Device::Touch) || q.id != p.id
+                }
+                Queued::Wheel(_) => true,
             });
-        } else if a.moved.len() >= MOVES_MAX {
-            a.moved.pop();
+        } else if a.queued.len() >= MOVES_MAX
+            && let Some(last) = a.queued.iter().rposition(|q| matches!(q, Queued::Move(..)))
+        {
+            a.queued.remove(last);
         }
-        a.moved.push((*p, input::Stamp::of(p)));
+        a.queued.push(Queued::Move(*p, input::Stamp::of(p)));
         true
     }
 
@@ -2140,22 +2163,22 @@ impl Host {
     }
 
     pub fn take_events(&mut self) -> Vec<Effect> {
-        // What is owed names surfaces that may be away painting: each
-        // comes home first, or what is owed to it would find no surface.
-        let named: Vec<String> = self
-            .owed_surface()
-            .into_iter()
-            .chain(self.fits.iter().map(|(name, _)| name.clone()))
-            .chain(self.views.iter().map(|(name, _)| name.clone()))
-            .filter(|name| self.away.contains_key(name))
-            .collect();
-        for name in named {
-            self.home(&name);
-        }
+        // What is owed to a surface painting away (its `wheel`, `fit` and
+        // `view`) waits for the first frame after it is back: the frame
+        // doesn't wait for the paint, and without its surface it would be
+        // dropped.
         let input = self.take_input();
         let lost = std::mem::take(&mut self.lost);
         let owed = std::mem::take(&mut self.owed);
-        let fits = std::mem::take(&mut self.fits)
+        let (fits, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.fits)
+            .into_iter()
+            .partition(|(name, _)| !self.away.contains_key(name));
+        self.fits = later;
+        let (views, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.views)
+            .into_iter()
+            .partition(|(name, _)| !self.away.contains_key(name));
+        self.views = later;
+        let fits = fits
             .into_iter()
             .filter(|(name, _)| {
                 self.surfaces
@@ -2170,7 +2193,7 @@ impl Host {
                 };
                 Effect::Reply(e.encode(&name))
             });
-        let views = std::mem::take(&mut self.views)
+        let views = views
             .into_iter()
             .filter(|(name, _)| {
                 self.surfaces
@@ -4428,15 +4451,167 @@ mod away_tests {
         send(&mut h, &[("a", "delta"), ("s", "x")], &ops);
         assert_eq!(sizes(&mut h), vec![]);
         assert!(h.away.contains_key("x"));
-        // The frame's events still carry the wheel.
-        let wheel = h
-            .take_events()
-            .iter()
-            .any(|e| matches!(e, Effect::Reply(b) if b.windows(7).any(|w| w == b"e=wheel")));
+        // The frame's events don't wait for the paint: the wheel waits for
+        // the surface, and is not dropped.
+        assert_eq!(heard(&h.take_events(), "wheel"), 0);
         assert!(
-            wheel,
+            h.away.contains_key("x"),
+            "the frame's events waited for the paint"
+        );
+        assert!(
+            !h.owed_input(),
+            "a wheel waiting for its surface owes no frame"
+        );
+        h.home_all();
+        assert_eq!(
+            heard(&h.take_events(), "wheel"),
+            1,
             "the owed wheel went missing while the surface was away"
         );
+    }
+
+    /// How many events `e` the effects carry.
+    fn heard(effects: &[Effect], e: &str) -> usize {
+        let mut s = hotty::host::Splitter::with_max(MAX_COMMAND_BYTES);
+        let mut n = 0;
+        for f in effects {
+            if let Effect::Reply(b) = f {
+                s.feed(b, &mut |out| {
+                    if let hotty::host::Output::Command(c) = out
+                        && c.get("e") == Some(e)
+                    {
+                        n += 1;
+                    }
+                });
+            }
+        }
+        n
+    }
+
+    /// A paced 0.12 surface `x` whose element `c` the wheel moves (SPEC
+    /// §9.11), sent away to paint.
+    fn moving_away() -> Host {
+        let mut h = host();
+        let fx = h.handle(&Message::new(
+            [("a", "q"), ("n", "1"), ("v", "0.12")]
+                .into_iter()
+                .collect(),
+            Vec::new(),
+        ));
+        h.pace(fx);
+        send(
+            &mut h,
+            &[("a", "doc"), ("s", "x")],
+            b"<body style='margin:0'><div id=c data-on=wheel data-wheel=move \
+              style='height:100px;translate:0 calc(var(--hotty-translate-y,0)*1px)'><p id=p>a</p></div></body>",
+        );
+        send(
+            &mut h,
+            &[
+                ("a", "place"),
+                ("s", "x"),
+                ("c", "10"),
+                ("r", "5"),
+                ("pace", "1"),
+            ],
+            b"",
+        );
+        sizes(&mut h);
+        let fx = h.take_events();
+        h.pace(fx);
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        h.surfaces.get_mut("x").unwrap().set_dirty();
+        assert_eq!(sizes(&mut h), vec![]);
+        assert!(h.away.contains_key("x"));
+        h
+    }
+
+    fn touchpad(dy: f64, phase: ScrollPhase) -> ScrollInput {
+        ScrollInput {
+            device: Device::Touchpad,
+            x: 20.0,
+            y: 20.0,
+            dy,
+            unit: ScrollUnit::Pixels,
+            precise: true,
+            phase,
+            ..ScrollInput::default()
+        }
+    }
+
+    #[test]
+    fn a_touchpads_scroll_over_a_surface_painting_away_waits_for_it_in_order() {
+        let mut h = moving_away();
+        // The gesture's first scroll finds its element: that needs the
+        // surface.
+        let out = h.scroll("x", &touchpad(4.0, ScrollPhase::Begin));
+        assert!(out.taken);
+        assert!(!h.away.contains_key("x"));
+        let fx = h.take_events();
+        h.pace(fx);
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        h.surfaces.get_mut("x").unwrap().set_dirty();
+        assert_eq!(sizes(&mut h), vec![]);
+        // The next ones wait for the paint with the pointer's moves, in
+        // the order they came, and the caller doesn't wait.
+        let mv = PointerInput {
+            phase: Phase::Move,
+            x: 22.0,
+            y: 20.0,
+            ..Default::default()
+        };
+        for dy in [5.0, 6.0] {
+            assert!(h.scroll("x", &touchpad(dy, ScrollPhase::Update)).taken);
+            assert!(h.move_if_away("x", &mv));
+        }
+        assert!(h.away.contains_key("x"), "a scroll waited for the paint");
+        let order: Vec<&str> = h.away["x"]
+            .queued
+            .iter()
+            .map(|q| match q {
+                Queued::Move(..) => "move",
+                Queued::Wheel(_) => "wheel",
+            })
+            .collect();
+        assert_eq!(order, ["wheel", "move", "wheel", "move"]);
+        assert_eq!(heard(&h.take_events(), "wheel"), 0);
+        // Back, the steps show as they would have, and their wheel goes.
+        h.home_all();
+        let look = h
+            .look("x", "c", &["--hotty-translate-y".to_string()])
+            .unwrap();
+        assert_eq!(look.properties[0].as_deref(), Some("-15"));
+        assert_eq!(heard(&h.take_events(), "wheel"), 1);
+    }
+
+    #[test]
+    fn a_wheel_that_waited_for_its_surface_goes_before_its_wheelend() {
+        let mut h = moving_away();
+        // The gesture's first step reaches the surface after it went: its
+        // wheel is owed when the surface comes back.
+        h.home_all();
+        assert!(h.scroll("x", &touchpad(4.0, ScrollPhase::None)).taken);
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        h.surfaces.get_mut("x").unwrap().set_dirty();
+        assert_eq!(sizes(&mut h), vec![]);
+        assert_eq!(heard(&h.take_events(), "wheel"), 0);
+        std::thread::sleep(Duration::from_millis(170));
+        h.home_all();
+        h.costs.insert("x".into(), Duration::ZERO);
+        sizes(&mut h);
+        let fx = h.take_events();
+        let mut kinds = Vec::new();
+        let mut s = hotty::host::Splitter::with_max(MAX_COMMAND_BYTES);
+        for f in h.pace(fx) {
+            if let Effect::Reply(b) = f {
+                s.feed(&b, &mut |out| {
+                    if let hotty::host::Output::Command(c) = out {
+                        kinds.extend(c.get("e").map(str::to_string));
+                    }
+                });
+            }
+        }
+        assert_eq!(kinds, ["wheel", "wheelend"]);
     }
 
     #[test]
@@ -4893,7 +5068,14 @@ mod away_tests {
             ..Default::default()
         };
         assert!(h.move_if_away("x", &mouse));
-        let kept: Vec<(u64, f32)> = h.away["x"].moved.iter().map(|(p, _)| (p.id, p.x)).collect();
+        let kept: Vec<(u64, f32)> = h.away["x"]
+            .queued
+            .iter()
+            .filter_map(|q| match q {
+                Queued::Move(p, _) => Some((p.id, p.x)),
+                Queued::Wheel(_) => None,
+            })
+            .collect();
         assert_eq!(kept, [(7, 90.0), (0, 30.0)]);
         h.home_all();
         let f = h.fingers.iter().find(|f| f.id == 7).unwrap();

@@ -1066,7 +1066,10 @@ pub unsafe extern "C" fn hotty_host_scroll(
         velocity: (w.vx, w.vy),
         mods: mods(w.mods),
     };
-    guard_at(h, false, Home::Named(surface), |h| {
+    // A step of the wheel over a surface painting away waits for it there
+    // (`Host::scroll`): the terminal doesn't wait for the paint under its
+    // lock. Anything else brings it home.
+    guard_at(h, false, Home::None, |h| {
         let t0 = trace::now();
         let out = h.host.scroll(surface, &input);
         run_paced(h, out.effects, fx);

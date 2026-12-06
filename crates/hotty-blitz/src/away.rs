@@ -5,8 +5,9 @@
 //! and the surfaces that draw quickly, never wait for it: a program's
 //! small surface (a status line, a field) keeps its frame rate beside one
 //! that animates the whole screen. Whatever needs the surface while it is
-//! away waits for it to come back ([`crate::Host::home`]), but a delta to
-//! it waits in [`Away::queued`] and is applied when it is back.
+//! away waits for it to come back ([`crate::Host::home`]), but a delta or
+//! a ready for it waits in the inlet, and the pointer's moves and the wheel
+//! over it in [`Away::queued`], and they are applied when it is back.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,10 +52,21 @@ pub(crate) struct Away {
     done: Arc<AtomicBool>,
     /// It had the keyboard when it went: keys wait for it.
     pub focused: bool,
-    /// The pointer's and its dragging fingers' moves over it while it was
-    /// away, each with when it came: each one's latest, or every one on a
-    /// paced surface, whose precise drags carry each point (SPEC §9.1).
-    pub moved: Vec<(crate::PointerInput, crate::input::Stamp)>,
+    /// The input that waits for it, in the order it came: the pointer's
+    /// and its dragging fingers' moves over it, and the wheel an element of
+    /// it takes.
+    pub queued: Vec<Queued>,
+}
+
+/// Input for a surface rendering away, applied in order when it is back.
+pub(crate) enum Queued {
+    /// A move of the pointer or of a dragging finger, with when it came:
+    /// each one's latest, or every one on a paced surface, whose precise
+    /// drags carry each point (SPEC §9.1).
+    Move(crate::PointerInput, crate::input::Stamp),
+    /// A step of the wheel gesture under way, whose element it already
+    /// named (SPEC §9.9).
+    Wheel(crate::fingers::WheelStep),
 }
 
 /// A surface back from rendering away.
@@ -181,7 +193,7 @@ impl Away {
             rx,
             done,
             focused,
-            moved: Vec::new(),
+            queued: Vec::new(),
         }
     }
 
