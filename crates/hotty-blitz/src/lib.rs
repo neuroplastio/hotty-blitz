@@ -1651,6 +1651,15 @@ impl Host {
         out: &mut dyn FnMut(&str, &Frame, &Damage),
         loops: &mut dyn FnMut(&str, &[Handed]) -> bool,
     ) {
+        self.render_dirty_feedback(out, loops, None);
+    }
+
+    pub(crate) fn render_dirty_feedback(
+        &mut self,
+        out: &mut dyn FnMut(&str, &Frame, &Damage),
+        loops: &mut dyn FnMut(&str, &[Handed]) -> bool,
+        mut feedback: Option<&mut surface::feedback_layers::Presenter<'_>>,
+    ) {
         // The moves that waited for this frame go with its events.
         self.moves_sent.clear();
         self.moves_at = None;
@@ -1747,6 +1756,18 @@ impl Host {
                     loops(name, &[]);
                 }
                 let moving = scrolling(&self.gesture, name, now);
+                if s.has_feedback_scene() {
+                    if let Some(present) = feedback.as_deref_mut()
+                        && s.present_feedback(&mut self.renderers, moving, &mut |u| {
+                            present(name, u)
+                        })
+                    {
+                        finish_events(&mut self.owed, &mut self.fits, &mut self.views, name, s);
+                        return;
+                    }
+                    s.materialize_layer();
+                }
+                let offer_feedback = feedback.is_some() && s.can_offer_feedback();
                 // A surface owed a whole frame, as a new placement is, draws
                 // here: the embedder places it from this render's frame, and
                 // one that came back later would find no placement.
@@ -1757,6 +1778,7 @@ impl Host {
                 let owed = s.redeliver || (s.frame.width, s.frame.height) != size;
                 if !owed
                     && !took_off
+                    && !offer_feedback
                     && s.dirty
                     && budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b))
                 {
@@ -1775,6 +1797,19 @@ impl Host {
                         self.costs.insert(name.clone(), cost);
                     }
                 }
+                if offer_feedback
+                    && damage.is_some()
+                    && !s.offer
+                    && let Some(present) = feedback.as_deref_mut()
+                    && s.offer_feedback(&mut self.renderers, &mut |u| present(name, u))
+                {
+                    // This publication supersedes any previous flat frame
+                    // returned by an away worker in the same render.
+                    ready.retain(|(n, _, _)| n != name);
+                    finish_events(&mut self.owed, &mut self.fits, &mut self.views, name, s);
+                    return;
+                }
+                let full = matches!(damage, Some(Damage::Full));
                 finish(
                     &mut self.owed,
                     &mut self.fits,
@@ -1785,6 +1820,9 @@ impl Host {
                     damage,
                     out,
                 );
+                if full {
+                    s.feedback_flat_published();
+                }
                 if std::mem::take(&mut s.offer) {
                     match s.handed_loops() {
                         Some(h) if loops(name, &h) => {

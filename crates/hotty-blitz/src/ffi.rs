@@ -651,6 +651,10 @@ pub unsafe extern "C" fn hotty_host_set_feedback_layers(
             }
         }
         h.feedback = callback;
+        trace::instant(
+            "blitz.feedback.capability",
+            &[("on", trace::Arg::U(callback.is_some() as u64))],
+        );
         true
     })
 }
@@ -700,7 +704,11 @@ pub unsafe extern "C" fn hotty_host_render(h: *mut HottyHost, ctx: *mut c_void, 
                 .collect();
             f(ctx, name.as_ptr(), out.as_ptr(), out.len())
         };
-        h.host.render_dirty_loops(
+        let callback = h.feedback;
+        let mut present = |name: &str, update: crate::surface::feedback_layers::LayerUpdate<'_>| {
+            callback.is_some_and(|f| feedback::send(f, ctx, name, update))
+        };
+        h.host.render_dirty_feedback(
             &mut |name, frame, damage| {
                 let Ok(name) = CString::new(name) else { return };
                 let (rects, full): (Vec<HottyRect>, bool) = match damage {
@@ -720,6 +728,7 @@ pub unsafe extern "C" fn hotty_host_render(h: *mut HottyHost, ctx: *mut c_void, 
                 );
             },
             &mut loops,
+            callback.map(|_| &mut present as &mut crate::surface::feedback_layers::Presenter<'_>),
         );
         trace::span("blitz.render", t0, &[]);
     })
@@ -2408,6 +2417,30 @@ mod tests {
         let mut out: Vec<String> = Vec::new();
         unsafe { hotty_host_render(h, &mut out as *mut _ as *mut c_void, drew) };
         out
+    }
+
+    #[test]
+    fn feedback_layers_require_an_explicit_supported_version() {
+        extern "C" fn decline(
+            _: *mut c_void,
+            _: *const c_char,
+            _: *const feedback::Update,
+        ) -> bool {
+            false
+        }
+        let h = surfaces(&["a"]);
+        unsafe {
+            assert!((*h).feedback.is_none());
+            assert!(!hotty_host_set_feedback_layers(h, 2, Some(decline)));
+            assert!((*h).feedback.is_none());
+            assert!(hotty_host_set_feedback_layers(h, 1, Some(decline)));
+            assert!(!hotty_host_set_feedback_layers(h, 0, None));
+            assert!((*h).feedback.is_some());
+            assert!(hotty_host_set_feedback_layers(h, 1, None));
+            change(h, "a", "after unregister");
+            assert_eq!(render(h), ["a"]);
+            hotty_host_free(h);
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+mod host;
+
 use super::{Scene, paint::Backing};
 use crate::{Config, Host, Metrics, Rect, surface::Frame};
 use hotty::Message;

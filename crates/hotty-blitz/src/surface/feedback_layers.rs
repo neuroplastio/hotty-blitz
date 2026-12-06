@@ -41,6 +41,8 @@ pub(crate) struct LayerUpdate<'a> {
     pub content: LayerContent<'a>,
 }
 
+pub(crate) type Presenter<'a> = dyn FnMut(&str, LayerUpdate<'_>) -> bool + 'a;
+
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
@@ -49,6 +51,9 @@ pub(super) struct Presentation {
     change: Change,
     /// Retry after this hold ends or changes, not on every ineligible move.
     declined: Option<NodeId>,
+    /// A mutation of the stationary content requires a complete flat
+    /// publication. Subsequent motion can start a new generation.
+    retry_after_flat: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -79,6 +84,14 @@ pub(super) struct Scene {
     offset: (i32, i32),
 }
 
+fn declined<T>(reason: &'static str) -> Option<T> {
+    crate::trace::instant(
+        "blitz.feedback.decline",
+        &[("reason", crate::trace::Arg::S(reason))],
+    );
+    None
+}
+
 impl Scene {
     pub(super) fn promote(
         surface: &Surface,
@@ -88,14 +101,14 @@ impl Scene {
     ) -> Option<Self> {
         let doc = &surface.doc;
         if surface.inking() || surface.unseen || !surface.placed {
-            return None;
+            return declined("visibility-or-ink");
         }
         // The root scrollbar is painted separately after the Blitz scene.
         // A surface with one keeps its regular frame until it can be retained too.
         if scroll::state(doc, Scroller::Viewport, surface.scroll_axes).1 != (0.0, 0.0) {
-            return None;
+            return declined("root-scrollbar");
         }
-        let binding = binding::Binding::resolve(doc, viewport)?;
+        let binding = binding::Binding::resolve(doc, viewport).or_else(|| declined("binding"))?;
         let mover = doc.get_node(binding.mover)?;
         let base = mover.transform().as_deref().copied();
         // Pose offsets are in the surface's axes. A transformed ancestor
@@ -120,7 +133,8 @@ impl Scene {
             f64::from(surface.viewport.2),
             size,
             margin,
-        )?;
+        )
+        .or_else(|| declined("paint"))?;
         Some(Self {
             binding,
             backing,
@@ -290,10 +304,7 @@ impl Surface {
             }
             return false;
         }
-        let Some((viewport, travel)) = self
-            .feedback
-            .layer_travel(&self.doc, self.viewport.2.into())
-        else {
+        let Some((viewport, travel)) = self.feedback.layer_travel(&self.doc) else {
             self.materialize_layer();
             return false;
         };
@@ -341,6 +352,7 @@ impl Surface {
                 false
             })
         {
+            self.layers.retry_after_flat = true;
             self.materialize_layer();
             return None;
         }
@@ -362,11 +374,31 @@ impl Surface {
         self.layers.scene.is_some()
     }
 
+    pub(crate) fn feedback_flat_published(&mut self) {
+        if std::mem::take(&mut self.layers.retry_after_flat) {
+            self.layers.declined = None;
+        }
+    }
+
     pub(crate) fn can_offer_feedback(&self) -> bool {
-        self.layers.declined.is_none()
+        let candidate = self.layers.declined.is_none()
             && self.feedback.parts.len() == 1
             && !self.handed
-            && self.playing.is_empty()
+            && self.playing.is_empty();
+        if !candidate && !self.feedback.parts.is_empty() && self.layers.declined.is_none() {
+            crate::trace::instant(
+                "blitz.feedback.ineligible",
+                &[
+                    (
+                        "parts",
+                        crate::trace::Arg::U(self.feedback.parts.len() as u64),
+                    ),
+                    ("playing", crate::trace::Arg::U(self.playing.len() as u64)),
+                    ("handed", crate::trace::Arg::U(self.handed as u64)),
+                ],
+            );
+        }
+        candidate
     }
 
     /// Try a presentation that can reuse the retained backing. A decline
@@ -427,27 +459,38 @@ impl Surface {
         renderers: &mut Renderers,
         present: &mut dyn FnMut(LayerUpdate<'_>) -> bool,
     ) -> bool {
-        let Some((viewport, _)) = self
-            .feedback
-            .layer_travel(&self.doc, self.viewport.2.into())
-        else {
+        crate::trace::instant(
+            "blitz.feedback.offer",
+            &[
+                (
+                    "animation",
+                    crate::trace::Arg::U(self.doc.has_active_animations() as u64),
+                ),
+                ("pipe", crate::trace::Arg::U(self.pipe_pending() as u64)),
+            ],
+        );
+        let Some((viewport, _)) = self.feedback.layer_travel(&self.doc) else {
             self.layers.declined = None;
             return false;
         };
         if self.layers.declined == Some(viewport)
             || self.doc.has_active_animations()
             || !self.playing.is_empty()
-            || self.pipe.is_some()
+            || self.pipe_pending()
             || self.handed
         {
             return false;
         }
-        if let Some(scene) = Scene::promote(self, renderers, viewport, MARGIN)
-            && present(scene.promotion())
-        {
-            self.layers.scene = Some(scene);
-            self.layers.change = Change::Pose;
-            return true;
+        if let Some(scene) = Scene::promote(self, renderers, viewport, MARGIN) {
+            if present(scene.promotion()) {
+                self.layers.scene = Some(scene);
+                self.layers.change = Change::Pose;
+                return true;
+            }
+            crate::trace::instant(
+                "blitz.feedback.decline",
+                &[("reason", crate::trace::Arg::S("presenter"))],
+            );
         }
         self.layers.declined = Some(viewport);
         false

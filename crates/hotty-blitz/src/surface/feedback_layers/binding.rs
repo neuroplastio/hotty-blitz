@@ -447,33 +447,26 @@ fn uncertain_rules(rules: &[CssRule], guard: &SharedRwLockReadGuard<'_>) -> bool
 
 fn observes_feedback(input: &mut Parser<'_>) -> bool {
     while let Ok(token) = input.next().cloned() {
-        match token {
-            Token::Ident(name) => {
-                if name
-                    .strip_prefix("--")
-                    .is_some_and(|name| RESERVED.contains(&name))
-                {
-                    return true;
-                }
-            }
+        let observes = match token {
+            Token::Ident(name) => name
+                .strip_prefix("--")
+                .is_some_and(|name| RESERVED.contains(&name)),
             Token::Function(name)
                 if name.eq_ignore_ascii_case("var")
                     || name.eq_ignore_ascii_case("scroll-state") =>
             {
-                return true;
+                true
             }
             Token::Function(_)
             | Token::ParenthesisBlock
             | Token::SquareBracketBlock
-            | Token::CurlyBracketBlock => {
-                if input
-                    .parse_nested_block(|input| Ok::<_, ParseError<()>>(observes_feedback(input)))
-                    .unwrap_or(true)
-                {
-                    return true;
-                }
-            }
-            _ => {}
+            | Token::CurlyBracketBlock => input
+                .parse_nested_block(|input| Ok::<_, ParseError<()>>(observes_feedback(input)))
+                .unwrap_or(true),
+            _ => false,
+        };
+        if observes {
+            return true;
         }
     }
     false

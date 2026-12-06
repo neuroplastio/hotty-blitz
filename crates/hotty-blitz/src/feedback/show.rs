@@ -31,6 +31,15 @@ struct Sum {
 }
 
 impl Part {
+    fn moving_attribute(&self) -> bool {
+        self.coast.is_some()
+            || match self.what {
+                What::Drag | What::Gesture => !self.released && self.cut.is_none(),
+                What::Wheel => !self.released,
+                What::Bounce => false,
+            }
+    }
+
     /// Moves `moved` as this part does, after those that began before it.
     fn moves(&self, moved: &mut Composed) {
         match self.what {
@@ -137,13 +146,7 @@ impl Feedback {
             if part.released {
                 shown.attributes.insert("aria-busy", "true");
             }
-            let moving = part.coast.is_some()
-                || match part.what {
-                    What::Drag | What::Gesture => !part.released && part.cut.is_none(),
-                    What::Wheel => !part.released,
-                    What::Bounce => false,
-                };
-            if moving {
+            if part.moving_attribute() {
                 shown.attributes.insert("data-hotty-moving", "");
             }
         }
@@ -204,11 +207,7 @@ impl Feedback {
 
     /// Translation can bypass writing style only while everything else the
     /// document sees is identical to what was resolved at promotion.
-    pub(crate) fn layer_travel(
-        &self,
-        doc: &BaseDocument,
-        scale: f64,
-    ) -> Option<(NodeId, [f64; 2])> {
+    pub(crate) fn layer_travel(&self, doc: &BaseDocument) -> Option<(NodeId, [f64; 2])> {
         let [part] = self.parts.as_slice() else {
             return None;
         };
@@ -220,18 +219,19 @@ impl Feedback {
         if doc.get_element_by_id(&part.element) != Some(node) {
             return None;
         }
-        let wanted = self.wanted(scale);
-        let new = wanted.get(&part.element)?;
-        if !new.attributes.contains_key("data-hotty-moving")
-            || old.attributes != new.attributes
+        if !(part.what == What::Drag || part.what == What::Wheel && part.hold)
+            || !part.moving_attribute()
+            || part.snap.is_some()
+            || !old.attributes.contains_key("data-hotty-moving")
+            || old.attributes.contains_key("aria-busy") != part.released
+            || old.properties.len() != TRANSLATE.len()
             || !TRANSLATE.iter().all(|&k| old.properties.contains_key(k))
-            || old.properties.len() != 2
-            || new.properties.len() != 2
-            || !TRANSLATE.iter().all(|&k| new.properties.contains_key(k))
         {
             return None;
         }
-        Some((node, self.composed(&part.element).translate()))
+        let mut moved = Composed::default();
+        part.moves(&mut moved);
+        moved.origin.is_none().then(|| (node, moved.translate()))
     }
 
     /// Brings the document up to what the parts say, after they changed or

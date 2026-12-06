@@ -4871,7 +4871,21 @@ impl Surface {
         };
         self.pointer_at = Some((x, y));
         let before = self.focused();
+        // A held move reaches Blitz as hover. Keep pending tile damage
+        // separate so only new hover, focus, selection or scroll damage
+        // can invalidate the retained representation.
+        let pending =
+            (kind == PointerKind::Move && self.drag.is_some() && self.has_feedback_scene())
+                .then(|| std::mem::take(&mut self.damage));
         let mut events = self.drive(ui);
+        let pose_only = pending.is_some() && self.damage.is_empty();
+        if let Some(pending) = pending {
+            if pose_only {
+                self.damage = pending;
+            } else if !pending.is_empty() {
+                self.damage.full = true;
+            }
+        }
         // A click takes the keyboard only by focusing an element that takes
         // focus, and a click on anything else gives it back (SPEC §10.1).
         // Browsers focus on the press; Blitz focuses some elements on the
@@ -4901,7 +4915,9 @@ impl Surface {
             }
             _ => None,
         };
-        self.set_dirty();
+        if !pose_only {
+            self.set_dirty();
+        }
         if self.detached {
             // It never has the keyboard, and reports nothing: not even the
             // focus Blitz gives a `summary` it toggled.

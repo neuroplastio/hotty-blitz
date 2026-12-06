@@ -662,6 +662,9 @@ impl Surface {
 
     /// Brings the document and the damage up to what the hold says.
     pub(super) fn show_feedback(&mut self) {
+        if self.move_feedback_layer() {
+            return;
+        }
         let scale = f64::from(self.viewport.2);
         let mut changed = self.feedback.show(&mut self.doc, &mut self.damage, scale);
         self.note_pan();
