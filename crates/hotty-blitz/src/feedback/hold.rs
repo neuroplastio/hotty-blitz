@@ -375,7 +375,8 @@ impl Feedback {
     /// A command answered up to `ack`: the parts whose end it covers are
     /// dropped, or wait for their coast to rest; ink commits what it
     /// covers, and so do the wheel's moves where no policy settles them,
-    /// but for the plain wheel's under `hold`.
+    /// but for the plain wheel's under `hold`; under `hold` a Ctrl wheel's
+    /// go round by round whatever the policy.
     pub fn answered(&mut self, ack: u64) {
         let covers = |round: Option<u64>| round.is_some_and(|r| r <= ack);
         let mut i = 0;
@@ -383,11 +384,10 @@ impl Feedback {
             let p = &mut self.parts[i];
             let ended = covers(p.round);
             let gone = if p.what == What::Wheel {
-                if p.release.stays() {
+                if p.release.stays() || p.hold {
                     let hold = p.hold;
-                    p.wheels.retain(|w| {
-                        !covers(w.round) || (hold && matches!(w.op, WheelOp::Pan(_)))
-                    });
+                    p.wheels
+                        .retain(|w| !covers(w.round) || (hold && matches!(w.op, WheelOp::Pan(_))));
                 }
                 ended
             } else if p.cut.is_some() {

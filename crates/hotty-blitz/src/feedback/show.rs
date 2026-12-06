@@ -45,6 +45,20 @@ impl Part {
                     moved.settle(at, by);
                 }
             }
+            What::Wheel if self.hold => {
+                // The program scales the element round by round and moves
+                // it by the held moves only at the rest: its scaling shows
+                // beneath what is held, about the point under the pointer.
+                for w in &self.wheels {
+                    if let WheelOp::Zoom { at, by } = w.op {
+                        moved.turn(at, by, 0.0);
+                    }
+                }
+                moved.pan(self.held());
+                if let Some((at, by)) = self.settled {
+                    moved.settle(at, by);
+                }
+            }
             What::Wheel => {
                 // A policy that settles the rest holds the moves as a drag
                 // does; otherwise they stand one by one until answered.
@@ -73,6 +87,25 @@ impl Part {
                 }
             }
         }
+    }
+}
+
+impl Part {
+    /// The plain wheel's moves the host holds under `data-wheel="move
+    /// hold"`, which the program has not made: all of them, or where a
+    /// policy settles the rest, where it takes them.
+    pub fn held(&self) -> [f64; 2] {
+        if !self.release.stays() {
+            return if self.released {
+                self.translate
+            } else {
+                self.release.dragged(self.total)
+            };
+        }
+        self.wheels.iter().fold([0.0, 0.0], |t, w| match w.op {
+            WheelOp::Pan(by) => [t[0] + by[0], t[1] + by[1]],
+            WheelOp::Zoom { .. } => t,
+        })
     }
 }
 

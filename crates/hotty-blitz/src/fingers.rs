@@ -1579,9 +1579,13 @@ impl Host {
         let (c, r) = self.cell_of(w.at);
         let (cx, cy) = self.css(w.at);
         let (x, y) = s.steps_in(&w.target, cx, cy);
-        let offset = (s.local() && s.wheel_moves(&w.target))
-            .then(|| s.in_box(&w.target, [f64::from(cx), f64::from(cy)]));
+        let moves = s.local() && s.wheel_moves(&w.target);
+        let mut offset = None;
         if let Some(s) = self.surfaces.get_mut(&w.surface) {
+            if moves {
+                let at = [f64::from(cx), f64::from(cy)];
+                offset = Some(s.wheel_offset(&w.target, at, w.mods.ctrl));
+            }
             s.wheel_made(&w.target);
         }
         let e = Event {

@@ -795,3 +795,87 @@ fn a_pointer_held_still_changes_the_aim_as_its_speed_falls() {
     assert_eq!(aims(&heard), ["back"]);
     assert_eq!(h.next_frame(), None);
 }
+
+#[test]
+fn under_move_hold_ctrl_scales_beneath_the_held_moves_about_the_pointer() {
+    let doc = CANVAS
+        .replace("data-on=view", "")
+        .replace("data-wheel=move", "data-wheel='move hold'");
+    let (mut h, _) = placed(&doc);
+    let pan = |h: &mut Host| {
+        let out = h.scroll(
+            "x",
+            &ScrollInput {
+                device: Device::Touchpad,
+                x: 100.0,
+                y: 40.0,
+                dy: 30.0,
+                unit: ScrollUnit::Pixels,
+                precise: true,
+                ..ScrollInput::default()
+            },
+        );
+        events(h, out.effects)
+    };
+    let heard = pan(&mut h);
+    assert_eq!(
+        detail(&heard, "wheel")["offset"],
+        serde_json::json!([100.0, 40.0])
+    );
+    // Answered, the plain wheel's move is still held.
+    answer(&mut h, 99);
+    assert_eq!(shown(&mut h)[..3], [Some(0.0), Some(-30.0), None]);
+    // Twice as large about the pointer, beneath the held move: the point
+    // under the pointer, (100, 70) of the content, stays there, and the
+    // program hears it as the offset.
+    let heard = wheel(
+        &mut h,
+        Device::Touchpad,
+        0.0,
+        -100.0 * std::f64::consts::LN_2,
+        true,
+    );
+    assert_eq!(
+        detail(&heard, "wheel")["offset"],
+        serde_json::json!([100.0, 70.0])
+    );
+    let zoomed = shown(&mut h);
+    assert_eq!(zoomed[2], Some(2.0));
+    let at = |s: [Option<f64>; 5], i: usize, x: f64| {
+        let (t, k, o) = (s[i].unwrap(), s[2].unwrap(), s[3 + i].unwrap());
+        o + t + k * (x - o)
+    };
+    assert_eq!((at(zoomed, 0, 100.0), at(zoomed, 1, 70.0)), (100.0, 40.0));
+    // The zoom's round is answered: the program scaled about the offset,
+    // and the held move is left.
+    answer(&mut h, 99);
+    assert_eq!(shown(&mut h)[..3], [Some(0.0), Some(-30.0), None]);
+    // The rest's translation is the plain wheel's alone; its answer ends
+    // the hold.
+    let mut heard = rest(&mut h);
+    heard.extend(answer(&mut h, 0));
+    let end = detail(&heard, "wheelend");
+    assert_eq!(end["translation"], serde_json::json!([0.0, -30.0]));
+    assert_eq!(shown(&mut h)[..2], [Some(0.0), Some(-30.0)]);
+    answer(&mut h, 99);
+    assert_eq!(shown(&mut h), [None; 5]);
+}
+
+#[test]
+fn under_move_hold_a_policy_that_settles_still_takes_ctrl_round_by_round() {
+    let doc = CANVAS
+        .replace("data-on=view", "")
+        .replace("data-wheel=move", "data-wheel='move hold'")
+        .replace("coast(fast)", "return");
+    let (mut h, _) = placed(&doc);
+    wheel(
+        &mut h,
+        Device::Touchpad,
+        0.0,
+        -100.0 * std::f64::consts::LN_2,
+        true,
+    );
+    assert_eq!(shown(&mut h)[2], Some(2.0));
+    answer(&mut h, 99);
+    assert_eq!(shown(&mut h)[2], None);
+}

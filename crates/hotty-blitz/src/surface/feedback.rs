@@ -330,6 +330,20 @@ impl Surface {
             .map_or(at, |r| [at[0] - r.x, at[1] - r.y])
     }
 
+    /// The `offset` of a `wheel` at CSS pixel `at` over the element with id
+    /// `id` (SPEC §9.11): from the top left of its box, and for a Ctrl
+    /// wheel under `data-wheel="move hold"` less the translation held, the
+    /// point under the pointer as the program has the element.
+    pub(crate) fn wheel_offset(&mut self, id: &str, at: [f64; 2], ctrl: bool) -> [f64; 2] {
+        let [x, y] = self.in_box(id, at);
+        let held = self
+            .feedback
+            .wheel(id)
+            .filter(|p| ctrl && p.hold)
+            .map_or([0.0, 0.0], |p| p.held());
+        [x - held[0], y - held[1]]
+    }
+
     /// Whether the element with id `id` has `data-wheel="move"` or
     /// `"move hold"`.
     pub(crate) fn wheel_moves(&self, id: &str) -> bool {
@@ -393,10 +407,20 @@ impl Surface {
                 }
                 self.feedback.bounce(target, about, excess.powf(RESISTANCE));
             }
+            // Under `hold` it scales beneath the held moves, about the
+            // point under the pointer.
+            let held = self
+                .feedback
+                .wheel(target)
+                .filter(|p| p.hold)
+                .map_or([0.0, 0.0], |p| p.held());
             if let Some(part) = self.feedback.wheel(target) {
                 part.pinched = precise.then_some(about);
             }
-            WheelOp::Zoom { at: about, by }
+            WheelOp::Zoom {
+                at: Point::new(x - held[0], y - held[1]),
+                by,
+            }
         } else {
             WheelOp::Pan([-dx, -dy])
         };
@@ -767,7 +791,14 @@ mod tests {
         assert_eq!(wheel_words(" move "), Some(false));
         assert_eq!(wheel_words("move hold"), Some(true));
         assert_eq!(wheel_words("\tmove\n  hold "), Some(true));
-        for other in ["", "hold", "hold move", "move hold hold", "move coast", "moves"] {
+        for other in [
+            "",
+            "hold",
+            "hold move",
+            "move hold hold",
+            "move coast",
+            "moves",
+        ] {
             assert_eq!(wheel_words(other), None, "{other:?}");
         }
     }
