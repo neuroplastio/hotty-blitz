@@ -24,7 +24,7 @@ a scroll rests, and no `data-view-margin`. The media features of §8 follow
 the device in either.
 
 0.12.x speaks hotty 0.12 and 0.11; the patch number is this repository's own.
-The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.12.1"`.
+The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.12.2"`.
 
 A program can scroll with a `scroll` delta op, by the steps a bound key
 would take from its target, or from the root without one. `a=hit` asks
