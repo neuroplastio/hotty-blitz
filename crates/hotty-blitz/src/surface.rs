@@ -1696,8 +1696,25 @@ impl Surface {
             .tick
             .saturating_duration_since(self.started)
             .as_secs_f64();
+        let hover = self.doc.get_hover_node_id();
         self.doc.resolve(time);
         if self.fix_focus(true) {
+            if self.doc.relative_selector_invalidation_pending() {
+                self.damage.full = true;
+            }
+            self.doc.resolve(time);
+        }
+        // Blitz moves the hover to what is now under a resting pointer at
+        // the end of a resolve, and the restyle that asks for waits for the
+        // next one. Resolved again here, this frame shows it, and the chains
+        // the hover left and entered are painted again. A node a delta put
+        // under the pointer is damaged already, as is one whose id a removed
+        // node's was.
+        if self.doc.hover_may_change_paint() {
+            let after = self.doc.get_hover_node_id();
+            let before = hover.filter(|&n| self.doc.get_node(n).is_some());
+            self.note_hover();
+            self.touch_hover_chains(before, after);
             if self.doc.relative_selector_invalidation_pending() {
                 self.damage.full = true;
             }

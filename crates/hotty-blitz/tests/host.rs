@@ -1350,6 +1350,30 @@ fn hover_damage_row_selector_repaints_its_descendant() {
 }
 
 #[test]
+fn a_row_put_back_under_a_resting_pointer_is_hovered_whole() {
+    // The row is removed and appended again while the pointer rests on its
+    // label. The new row is hovered in the frame it appears in, and a move
+    // onto its icon leaves its own background lit.
+    let lit = [0x66, 0x88, 0xaa];
+    let row = "<div class=row id=r><span class=icon></span><span class=label>label</span></div>";
+    let mut h = host();
+    let html = format!(
+        "<style>body{{margin:0}}.row{{display:flex;width:120px;height:40px;background:#224466}}.icon,.label{{width:40px;height:40px}}.icon{{background:#113355}}.row:hover{{background:#6688aa}}</style><div id=list>{row}</div>"
+    );
+    doc_at(&mut h, "x", &[], &html, "6");
+    h.pointer("x", PointerKind::Move, 60.0, 10.0, Mods::default());
+    render(&mut h);
+    assert_eq!(pixel(&h, "x", 100, 20), lit);
+    h.handle(&delta_cmd(&[("s", "x")], "remove", Some("r"), None, ""));
+    h.handle(&delta_cmd(&[("s", "x")], "append", Some("list"), None, row));
+    render(&mut h);
+    assert_eq!(pixel(&h, "x", 100, 20), lit, "after the append");
+    h.pointer("x", PointerKind::Move, 10.0, 10.0, Mods::default());
+    render(&mut h);
+    assert_eq!(pixel(&h, "x", 100, 20), lit, "after a move onto the icon");
+}
+
+#[test]
 fn clicking_the_text_of_an_inert_document_takes_nothing() {
     // The bug: Blitz calls the root element focused when nothing is, so a
     // click on text took the keyboard and sent `focus`, and the click away
