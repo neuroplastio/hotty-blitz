@@ -437,3 +437,99 @@ fn a_taps_press_has_no_steps_without_data_steps() {
     let (_, _, b) = ev.iter().find(|(e, _, _)| e == "press").expect("a press");
     assert!(b.get("x").is_none() && b.get("y").is_none(), "{b}");
 }
+
+/// A row a long press drags and a place to drop it, each 20×2 cells
+/// (SPEC §9.1).
+const ROWS: &str = "<div id=a data-on='drag click contextmenu' data-drag=hold \
+    style='left:0;top:0;width:200px;height:40px'></div>\
+    <div id=b data-on=drop style='left:0;top:40px;width:200px;height:40px'></div>";
+
+/// The kinds and targets of what a pointer makes of `ev`.
+fn made(ev: &[(String, String, Value)]) -> Vec<(&str, &str)> {
+    const KINDS: [&str; 6] = [
+        "press",
+        "dragstart",
+        "drag",
+        "dragend",
+        "click",
+        "contextmenu",
+    ];
+    ev.iter()
+        .filter(|(e, _, _)| KINDS.contains(&e.as_str()))
+        .map(|(e, t, _)| (e.as_str(), t.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_long_press_drags_an_element_with_hold_in_its_data_drag() {
+    let mut h = pressing("0.12", ROWS);
+    // The touch is the terminal's until the long press.
+    let (touch, ev) = finger(&mut h, 1, Phase::Down, (55.0, 10.0));
+    assert_eq!((touch, made(&ev)), (Touch::Terminal, vec![]));
+    let (touch, ev) = finger(&mut h, 1, Phase::Hold, (55.0, 10.0));
+    assert_eq!(touch, Touch::Surface);
+    assert_eq!(made(&ev), [("press", "a"), ("dragstart", "a")]);
+    let start = ev.iter().find(|(e, _, _)| e == "dragstart").unwrap();
+    assert_eq!(
+        (&start.2["pointer"], &start.2["finger"], &start.2["r"]),
+        (&json!("touch"), &json!(0), &json!(0))
+    );
+    // Its moves are the drag's, down a list that would pan under them.
+    let (touch, ev) = finger(&mut h, 1, Phase::Move, (55.0, 50.0));
+    assert_eq!((touch, made(&ev)), (Touch::Surface, vec![("drag", "b")]));
+    let (touch, ev) = finger(&mut h, 1, Phase::Up, (55.0, 50.0));
+    assert_eq!((touch, made(&ev)), (Touch::Surface, vec![("dragend", "b")]));
+    // Lifted where it began, it is still no click.
+    finger(&mut h, 2, Phase::Down, (55.0, 10.0));
+    finger(&mut h, 2, Phase::Hold, (55.0, 10.0));
+    let (_, ev) = finger(&mut h, 2, Phase::Up, (55.0, 10.0));
+    assert_eq!(made(&ev), [("dragend", "a")]);
+}
+
+#[test]
+fn a_touch_that_moved_first_or_began_with_alt_is_no_drag_by_a_long_press() {
+    let mut h = pressing("0.12", ROWS);
+    finger(&mut h, 1, Phase::Down, (55.0, 10.0));
+    let (touch, ev) = finger(&mut h, 1, Phase::Move, (55.0, 30.0));
+    assert_eq!((touch, made(&ev)), (Touch::Terminal, vec![]));
+    let (touch, ev) = finger(&mut h, 1, Phase::Hold, (55.0, 30.0));
+    assert_eq!((touch, made(&ev)), (Touch::Terminal, vec![]));
+    let (_, ev) = finger(&mut h, 1, Phase::Up, (55.0, 30.0));
+    assert_eq!(made(&ev), []);
+
+    let alt = |h: &mut Host, phase| {
+        let out = h.input(
+            Some("x"),
+            &PointerInput {
+                device: Device::Touch,
+                id: 3,
+                phase,
+                x: 55.0,
+                y: 10.0,
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+                ..PointerInput::default()
+            },
+        );
+        (out.touch, events(h, out.effects))
+    };
+    alt(&mut h, Phase::Down);
+    let (touch, ev) = alt(&mut h, Phase::Hold);
+    assert_eq!((touch, made(&ev)), (Touch::Terminal, vec![]));
+    alt(&mut h, Phase::Up);
+}
+
+#[test]
+fn a_long_press_in_a_0_11_session_is_the_contextmenu_it_was() {
+    let mut h = pressing("0.11", ROWS);
+    finger(&mut h, 1, Phase::Down, (55.0, 10.0));
+    let (touch, ev) = finger(&mut h, 1, Phase::Hold, (55.0, 10.0));
+    assert_eq!(
+        (touch, made(&ev)),
+        (Touch::Surface, vec![("contextmenu", "a")])
+    );
+    let (_, ev) = finger(&mut h, 1, Phase::Up, (55.0, 10.0));
+    assert_eq!(made(&ev), []);
+}

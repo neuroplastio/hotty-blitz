@@ -3569,7 +3569,7 @@ impl Host {
     /// A touch becomes a drag (SPEC §9.1): the press it is, at device
     /// pixel `start` where and when the finger touched with `keys` held,
     /// then the move to `now`, which is a `drag` if the finger is already
-    /// over another element.
+    /// over another element. `held`: a long press began it.
     fn touch_drag(
         &mut self,
         surface: &str,
@@ -3577,12 +3577,13 @@ impl Host {
         keys: Mods,
         now: (f32, f32),
         mods: Mods,
+        held: bool,
     ) -> Vec<Effect> {
         let scale = self.config.metrics.scale.max(f32::EPSILON);
         // The document learns where the finger touched, as a pointer's
         // move would tell it; the program hears nothing of it.
         if let Some(s) = self.surfaces.get_mut(surface) {
-            s.touch_drag_start(start.0 / scale, start.1 / scale, keys);
+            s.touch_drag_start(start.0 / scale, start.1 / scale, keys, held);
         }
         let mut effects = {
             let _down = input::stamped(down);

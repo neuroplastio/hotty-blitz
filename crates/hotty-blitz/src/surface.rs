@@ -396,6 +396,9 @@ pub(crate) struct Surface {
     /// A touch's tap is being passed as a press and a release
     /// (Host::touch): its press starts no drag (SPEC §9.1).
     pub tapping: bool,
+    /// The press being passed is a long press's that drags
+    /// (`data-drag="hold"`, SPEC §9.1): its drag's lift is no click.
+    hold_press: bool,
     /// Where the pointer is, in CSS pixels, while it is over the surface.
     pointer_at: Option<(f32, f32)>,
     /// The focused text input and its value when it gained focus, for `change`.
@@ -684,6 +687,8 @@ struct Drag {
     /// The finger dragging (SPEC §9.1): none for a
     /// mouse's or a pen's.
     finger: Option<u32>,
+    /// A long press began it (`data-drag="hold"`): its lift is no click.
+    held: bool,
     /// Its element has `path` and steps: its events carry every point
     /// (SPEC §9.1).
     path: Option<Box<Path>>,
@@ -1182,6 +1187,7 @@ impl Surface {
             parked: Vec::new(),
             v012: true,
             tapping: false,
+            hold_press: false,
             pointer_at: None,
             focus_value: None,
             focus_events: Vec::new(),
@@ -3848,6 +3854,7 @@ impl Surface {
                             keys: at.mods,
                             in_target: Steps::default(),
                             finger: None,
+                            held: false,
                             motion: Motion::new(input::stamp(), (at.x, at.y)),
                         })
                     });
@@ -4171,6 +4178,7 @@ impl Surface {
         mods: Mods,
     ) -> (Vec<Event>, Vec<Event>) {
         let mut lead = Vec::new();
+        let held = kind == PointerKind::Down && std::mem::take(&mut self.hold_press);
         // A press while a drag is under way: the host lost its release.
         if matches!(kind, PointerKind::Down | PointerKind::Leave) {
             lead.extend(self.cancel_drag(mods));
@@ -4236,6 +4244,7 @@ impl Surface {
                             steps,
                             in_target: none,
                             finger: self.finger,
+                            held,
                             path,
                             motion: Motion::new(input::stamp(), (x, y)),
                         };
@@ -4285,8 +4294,9 @@ impl Surface {
                     let in_target = self.target_steps(&target, x, y);
                     // A drag is a click only where it began (§9.1): where
                     // the nearest element that opts in to drags is the one
-                    // it started on, whatever its target.
-                    if self.drag_target_at(cell, false) != d.start {
+                    // it started on, whatever its target; and one a long
+                    // press began is none.
+                    if d.held || self.drag_target_at(cell, false) != d.start {
                         events.retain(|e| e.kind != "click");
                     }
                     let finger = d.finger;
@@ -4749,11 +4759,41 @@ impl Surface {
 
     /// Whether `id`'s `data-on` lists `what`.
     fn listens(&self, id: NodeId, what: &str) -> bool {
+        self.lists(id, "data-on", what)
+    }
+
+    /// Whether `id`'s attribute `name` lists the word `what`.
+    fn lists(&self, id: NodeId, name: &str, what: &str) -> bool {
         self.doc
             .get_node(id)
             .and_then(|n| n.attrs())
-            .and_then(|attrs| attrs.iter().find(|a| &*a.name.local == "data-on"))
+            .and_then(|attrs| attrs.iter().find(|a| &*a.name.local == name))
             .is_some_and(|a| a.value.split_whitespace().any(|w| w == what))
+    }
+
+    /// Whether a long press at CSS pixel (`x`, `y`) of the surface, in its
+    /// cell `cell`, drags (SPEC §9.1): the nearest element with `drag` in
+    /// its `data-on`, from the one there outward, has an id and `hold` in
+    /// its `data-drag`, and no element with `contextmenu` is nearer. A
+    /// 0.11 session reads no `data-drag`.
+    pub fn hold_drags(&mut self, x: f32, y: f32, cell: (i32, i32)) -> bool {
+        if self.detached || !self.v012 || !self.in_window(cell) {
+            return false;
+        }
+        self.resolve_for_input();
+        let (px, py) = self.page(x, y);
+        let mut node = self.doc.hit(px, py).map(|hit| hit.node_id);
+        while let Some(n) = node {
+            if self.listens(n, "drag") {
+                return self.lists(n, "data-drag", "hold")
+                    && self.id_of(n).is_some_and(|id| !id.is_empty());
+            }
+            if self.listens(n, "contextmenu") {
+                return false;
+            }
+            node = self.doc.get_node(n).and_then(|n| n.parent);
+        }
+        false
     }
 
     /// What a press on `node` starts a drag on (SPEC §9.1): the nearest
@@ -4865,10 +4905,12 @@ impl Surface {
         }
     }
 
-    /// Hover where a touch drag began before replaying its press.
-    pub fn touch_drag_start(&mut self, x: f32, y: f32, mods: Mods) {
+    /// Hover where a touch drag began before replaying its press; `held`:
+    /// a long press began it (SPEC §9.1).
+    pub fn touch_drag_start(&mut self, x: f32, y: f32, mods: Mods, held: bool) {
         self.resolve();
         self.pointer(PointerKind::Move, x, y, mods);
+        self.hold_press = held;
     }
 
     fn pointer(&mut self, kind: PointerKind, x: f32, y: f32, mods: Mods) -> Vec<Event> {

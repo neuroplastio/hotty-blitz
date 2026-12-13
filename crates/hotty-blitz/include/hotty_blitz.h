@@ -381,7 +381,11 @@ typedef struct {
  *   hold: the terminal took it for a long press, before it dragged; over an
  *     element with contextmenu in its data-on, or inside one, with neither
  *     Shift nor Alt held, it is a contextmenu at the finger's cell and
- *     returns 2, and the lift makes no click. Elsewhere it is 0.
+ *     returns 2, and the lift makes no click. Over an element with drag in
+ *     its data-on and hold in its data-drag (SPEC 9.1), unless one with
+ *     contextmenu is nearer the touched element, it begins the drag and
+ *     returns 2: go on passing the finger's moves and its lift, which are
+ *     the drag's (2), and scroll nothing with them. Elsewhere it is 0.
  * Two fingers on an element with gesture in its data-on, one of them past
  * the slop, are a gesture: 2 for both, and neither pinch-zooms nor scrolls.
  *

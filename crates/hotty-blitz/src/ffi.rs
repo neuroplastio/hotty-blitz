@@ -2365,6 +2365,81 @@ mod tests {
     }
 
     #[test]
+    fn a_long_press_that_drags_through_the_c_abi() {
+        // Cells 16×34 device pixels, 2 per CSS pixel: #d is 10×4 cells.
+        let h = host_new();
+        let cmd = |pairs: &[(&str, &str)], payload: &str| {
+            hotty::Message::new(pairs.iter().copied().collect(), payload.as_bytes().to_vec())
+        };
+        let host = unsafe { &mut (*h).host };
+        host.handle(&cmd(&[("a", "q"), ("v", "0.12")], ""));
+        host.handle(&cmd(
+            &[("a", "doc"), ("s", "x"), ("q", "2")],
+            "<style>body{margin:0}b{position:absolute;display:block;left:0;top:0;width:80px;\
+             height:68px}</style><b id=d data-on=drag data-drag=hold>d</b>",
+        ));
+        host.handle(&cmd(
+            &[
+                ("a", "place"),
+                ("s", "x"),
+                ("c", "20"),
+                ("r", "4"),
+                ("q", "2"),
+            ],
+            "",
+        ));
+        host.render_dirty(&mut |_, _, _| {});
+        let mut sent: Vec<u8> = Vec::new();
+        let sp = &mut sent as *mut Vec<u8>;
+        let fx = HottyEffects {
+            ctx: sp as *mut c_void,
+            reply: Some(collect),
+            place: None,
+            remove: None,
+            hide: None,
+            clipboard: None,
+            paste: None,
+            edit: None,
+            menu: None,
+        };
+        let s = c"x";
+        let phase = |p: u32, y: f32| {
+            let input = HottyInput {
+                kind: HOTTY_POINTER_TOUCH,
+                phase: p,
+                x: 40.0,
+                y,
+                ..HottyInput::default()
+            };
+            let null = std::ptr::null_mut();
+            let r =
+                unsafe { hotty_host_input(h, s.as_ptr(), &input, null, std::ptr::null_mut(), &fx) };
+            (
+                r,
+                String::from_utf8_lossy(&std::mem::take(unsafe { &mut *sp })).to_string(),
+            )
+        };
+        // The touch pans (0) until the long press, which begins the drag:
+        // from then its moves and its lift are the surface's (2).
+        assert_eq!(phase(HOTTY_PHASE_DOWN, 20.0).0, 0);
+        let (r, out) = phase(HOTTY_PHASE_HOLD, 20.0);
+        assert!(r == 2 && out.contains("e=dragstart"), "{r} {out:?}");
+        assert_eq!(phase(HOTTY_PHASE_MOVE, 100.0).0, 2);
+        let (r, out) = phase(HOTTY_PHASE_UP, 100.0);
+        assert_eq!(r, 2);
+        assert!(
+            out.contains("e=dragend") && !out.contains("e=click"),
+            "{out:?}"
+        );
+        // A touch that panned first is the terminal's at its long press.
+        assert_eq!(phase(HOTTY_PHASE_DOWN, 20.0).0, 0);
+        assert_eq!(phase(HOTTY_PHASE_MOVE, 100.0).0, 0);
+        assert_eq!(phase(HOTTY_PHASE_HOLD, 100.0), (0, String::new()));
+        phase(HOTTY_PHASE_UP, 100.0);
+        unsafe { hotty_host_free(h) };
+    }
+
+    #[test]
     fn a_panic_in_no_surface_costs_them_all_but_not_the_host() {
         let h = two_surfaces();
         // A call that names no surface: what an earlier call entered no

@@ -191,7 +191,9 @@ impl Host {
     /// - `Cancel`: the platform cancelled the touch. Its drag ends, and so
     ///   does a gesture it was in. The finger is gone.
     /// - `Hold`: the terminal took the finger for a long press before it
-    ///   dragged: over an element that takes the context gesture it is one.
+    ///   dragged: over an element that takes the context gesture it is one;
+    ///   over one a long press drags (`data-drag="hold"`) the drag begins,
+    ///   `Surface`, and its moves and its lift are the drag's.
     /// - In the cells, `Surface` is the program's mouse (§9.6): `mouse` has
     ///   the reports the terminal makes of it.
     pub fn input(&mut self, surface: Option<&str>, p: &PointerInput) -> InputOutcome {
@@ -663,7 +665,8 @@ impl Host {
                     let down = f.down;
                     out.touch = Touch::Surface;
                     self.use_slot(&s, Some(n));
-                    out.effects = self.touch_drag(&s, (start, down), keys, (p.x, p.y), p.mods);
+                    out.effects =
+                        self.touch_drag(&s, (start, down), keys, (p.x, p.y), p.mods, false);
                 }
             }
         }
@@ -773,9 +776,29 @@ impl Host {
             out.touch = Touch::Surface;
             return out;
         }
+        let (name, tap, keys) = (f.surface.clone(), f.tap, f.mods);
+        // An element a long press drags is dragged from where the finger
+        // touched (SPEC §9.1), unless the touch began with Alt held.
+        if tap && !keys.alt {
+            let (start, down, n) = (f.start, f.down, f.number);
+            let (cx, cy) = self.css(start);
+            let cell = self.cell_of(start);
+            let drags = self
+                .surfaces
+                .get_mut(&name)
+                .is_some_and(|s| s.placed && s.hold_drags(cx, cy, cell));
+            if drags {
+                let f = &mut self.fingers[i];
+                f.tap = false;
+                f.touch = Touch::Surface;
+                out.touch = Touch::Surface;
+                self.use_slot(&name, Some(n));
+                out.effects = self.touch_drag(&name, (start, down), keys, (p.x, p.y), p.mods, true);
+                return out;
+            }
+        }
         // An opted-in element takes the long press for a context menu,
         // unless Shift or Alt makes it the terminal's.
-        let (name, tap, keys) = (f.surface.clone(), f.tap, f.mods);
         let held = |m: Mods| m.shift || m.alt;
         let taken = if tap && !held(p.mods) && !held(keys) {
             self.long_press_at(&name, p.x, p.y, p.mods)
