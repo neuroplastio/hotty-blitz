@@ -1881,7 +1881,10 @@ impl Surface {
             // A whole frame: the nodes whose animation started in it are
             // not among those its resolve moved (their style is new, not
             // moved), and the next frame moves them from where this paints.
-            self.animated = css_animated(&self.doc);
+            // Those it did move stay: a transition names no animation.
+            self.animated.extend(css_animated(&self.doc));
+            self.animated.sort_unstable();
+            self.animated.dedup();
         }
         if self.doc.has_pending_critical_resources() {
             // A stylesheet has not arrived yet; the `res` that brings it marks

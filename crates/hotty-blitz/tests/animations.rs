@@ -482,3 +482,49 @@ fn a_box_a_transform_animation_moves_leaves_no_trail() {
         );
     }
 }
+
+/// A box a transition moves leaves nothing where a whole frame painted it.
+/// The frame that starts the transition can be whole, and so can one while
+/// it runs (the embedder asks for it, or a `:has()` rule's match changes):
+/// the frame after it repaints the box's old place, as after any other.
+#[test]
+fn a_box_a_transition_moves_leaves_no_trail_after_a_whole_frame() {
+    for whole in [0u64, 3] {
+        let mut h = host();
+        doc(
+            &mut h,
+            "<style>#a{position:absolute;left:calc(var(--x)*1px);top:0;width:20px;height:20px;background:rgb(255,0,0);transition:left 160ms linear}</style>\
+<body style='margin:0'><div id=a style='--x:0'></div></body>",
+        );
+        h.handle(&delta_cmd(
+            &[("s", "x"), ("n", "1")],
+            "attr",
+            Some("a"),
+            Some("style"),
+            "--x:400",
+        ));
+        let mut start = None;
+        for k in 0..=12u64 {
+            if k == whole {
+                h.repaint();
+            }
+            if let Some(start) = start {
+                h.animate(start + Duration::from_millis(16 * k));
+            }
+            let damage = render(&mut h).pop().map(|f| f.3);
+            if k == whole {
+                assert_eq!(damage, Some(Damage::Full), "frame {k} is whole");
+            }
+            start.get_or_insert_with(Instant::now);
+            let red: Vec<u32> = (0..800).filter(|&x| pixel(&h, "x", x, 10) == RED).collect();
+            assert!(
+                red.len() <= 20 && red.last().unwrap_or(&0) - red.first().unwrap_or(&0) < 20,
+                "whole frame {whole}, frame {k}: red from {:?} to {:?}, {} px: a trail",
+                red.first(),
+                red.last(),
+                red.len()
+            );
+        }
+        assert_eq!(pixel(&h, "x", 410, 10), RED, "the box arrived");
+    }
+}
