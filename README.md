@@ -24,7 +24,7 @@ a scroll rests, and no `data-view-margin`. The media features of §8 follow
 the device in either.
 
 0.12.x speaks hotty 0.12 and 0.11; the patch number is this repository's own.
-The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.12.2"`.
+The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.12.3"`.
 
 A program can scroll with a `scroll` delta op, by the steps a bound key
 would take from its target, or from the root without one. `a=hit` asks
@@ -304,10 +304,19 @@ finger is (SPEC §9.1, §9.8) and says so on every phase.
 - A pan is the terminal's: it scrolls with it, `hotty_host_scroll` first,
   from where the touch began, and the pan presses nothing. Touches with
   Alt held at touch-down, on no drag element, on a detached surface or
-  after a long press never drag. A tap, a touch that never went past the
-  slop, is a click where the finger lifted: a press there, never a drag.
-- A long press over or inside an element with `contextmenu` in its
-  `data-on`, with neither Shift nor Alt, sends `contextmenu` at the
+  after a long press that began no drag never drag. A tap, a touch that
+  never went past the slop, is a click where the finger lifted: a press
+  there, never a drag.
+- A long press drags an element with `hold` in its `data-drag` (SPEC
+  §9.1): the nearest element with `drag` from the touched one outward,
+  where it has an id and no element with `contextmenu` is nearer. Hold is
+  then the press, `press` and `dragstart` where the touch began, and
+  returns the surface's (2); the finger's moves after it are the drag's
+  whatever the `touch-action`, and its lift ends it with no `click`. The
+  terminal goes on passing the finger's phases and scrolls nothing with
+  them. A 0.11 session reads no `data-drag`.
+- Any other long press over or inside an element with `contextmenu` in
+  its `data-on`, with neither Shift nor Alt, sends `contextmenu` at the
   finger's cell (SPEC §9.1). Hold returns the surface's (2), and the
   lift makes no click.
 - A touch hovers nothing.
