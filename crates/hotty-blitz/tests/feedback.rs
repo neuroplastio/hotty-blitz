@@ -177,6 +177,32 @@ fn ink_that_turns_and_commits_paints_as_a_full_paint_does() {
 }
 
 #[test]
+fn in_a_scaled_root_a_dragged_element_stays_under_the_pointer_on_its_grid() {
+    let drag = |root: &str, release: &str| {
+        let mut h = placed(&format!(
+            "<style>body{{margin:0}}html{{transform-origin:0 0;{root}}}
+             #a{{width:40px;height:20px}}</style>
+             <div id=a data-on=drag data-release='{release}'></div>",
+        ));
+        events(&mut h, Vec::new());
+        pointer(&mut h, PointerKind::Down, 10.0, 10.0);
+        pointer(&mut h, PointerKind::Move, 40.0, 55.0);
+        let shown = |h: &Host| {
+            ["--hotty-translate-x", "--hotty-translate-y"]
+                .map(|p| h.computed_style("x", "#a", p, false))
+        };
+        let moving = shown(&h);
+        pointer(&mut h, PointerKind::Up, 40.0, 55.0);
+        assert_eq!(shown(&h), moving, "held as it was let go");
+        moving
+    };
+    assert_eq!(drag("", ""), ["30", "45"]);
+    assert_eq!(drag("transform:scale(1.5,2)", ""), ["20", "22.5"]);
+    assert_eq!(drag("scale:1.5 2", ""), ["20", "22.5"]);
+    assert_eq!(drag("transform:scale(1.5,2)", "grid(8)"), ["24", "24"]);
+}
+
+#[test]
 fn under_a_transformed_root_ink_and_steps_are_where_the_pointer_is() {
     // Drawn at 50,25 and 300 by 90.
     let mut h = placed(

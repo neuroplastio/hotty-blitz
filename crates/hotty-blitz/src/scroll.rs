@@ -801,6 +801,18 @@ pub(crate) fn drawn_rect(doc: &BaseDocument, id: NodeId) -> Option<kurbo::Rect> 
     Some(drawn_by(doc, id).transform_rect_bbox(laid_rect(doc, id)?))
 }
 
+/// The root element's scale across and down, for an element inside it: what
+/// `--hotty-translate-x/-y` leaves out (SPEC §9.11). 1 for the root itself,
+/// which its own `translate` moves unscaled.
+pub(crate) fn root_scale(doc: &BaseDocument, id: NodeId) -> [f64; 2] {
+    let root = doc.try_root_element().filter(|r| r.id != id);
+    let Some(t) = root.and_then(|r| r.transform().as_deref().copied()) else {
+        return [1.0, 1.0];
+    };
+    let [a, b, c, d, ..] = t.as_coeffs();
+    [a.hypot(b), c.hypot(d)].map(|k| if k > 0.0 { k } else { 1.0 })
+}
+
 /// `data-view-margin` (SPEC §9.5): how far past the box an element is in
 /// view of it still counts, as `IntersectionObserver`'s `rootMargin`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

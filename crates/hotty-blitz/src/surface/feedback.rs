@@ -66,7 +66,8 @@ impl Surface {
             f64::from(vp.window_size.0) / scale,
             f64::from(vp.window_size.1) / scale,
         );
-        Some(Release::new(value, rect, surface))
+        let root = scroll::root_scale(&self.doc, node);
+        Some(Release::new(value, rect, surface, root))
     }
 
     /// The pointer of drag `d` moved to `at`, which made a `drag` or not.

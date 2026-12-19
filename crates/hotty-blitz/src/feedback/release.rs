@@ -154,6 +154,9 @@ pub(crate) struct Release {
     /// Its border box and the surface's size, in CSS pixels.
     rect: [f64; 4],
     surface: (f64, f64),
+    /// The root's scale: a grid's steps are the properties', which leave it
+    /// out.
+    root: [f64; 2],
     /// The `to` the program heard last, where it asked to with `aim`.
     pub aimed: Option<String>,
 }
@@ -170,9 +173,9 @@ pub(crate) struct Settled {
 
 impl Release {
     /// What `data-release` says of a drag, for an element whose border box
-    /// is `rect` (x, y, width, height) on a surface of size `surface`: its
-    /// first policy. Anything else stays.
-    pub fn new(value: &str, rect: [f64; 4], surface: (f64, f64)) -> Release {
+    /// is `rect` (x, y, width, height) on a surface of size `surface`, in a
+    /// root scaled by `root`: its first policy. Anything else stays.
+    pub fn new(value: &str, rect: [f64; 4], surface: (f64, f64), root: [f64; 2]) -> Release {
         Release {
             policy: policies(value)
                 .into_iter()
@@ -180,6 +183,7 @@ impl Release {
                 .unwrap_or_default(),
             rect,
             surface,
+            root,
             aimed: None,
         }
     }
@@ -214,7 +218,10 @@ impl Release {
     /// The translation shown while dragged `by`.
     pub fn dragged(&self, by: [f64; 2]) -> [f64; 2] {
         match self.policy {
-            Policy::Grid(n) => by.map(|v| (v / n).round() * n),
+            Policy::Grid(n) => [0, 1].map(|i| {
+                let step = n * self.root[i];
+                (by[i] / step).round() * step
+            }),
             _ => by,
         }
     }
@@ -334,7 +341,7 @@ mod tests {
     use super::*;
 
     fn release(value: &str) -> Release {
-        Release::new(value, [10.0, 20.0, 100.0, 40.0], (300.0, 200.0))
+        Release::new(value, [10.0, 20.0, 100.0, 40.0], (300.0, 200.0), [1.0, 1.0])
     }
 
     fn settle(value: &str, by: [f64; 2], velocity: [f64; 2], at: f64) -> Settled {

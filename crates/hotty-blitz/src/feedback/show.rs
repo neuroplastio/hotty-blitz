@@ -10,6 +10,7 @@ use blitz_dom::{BaseDocument, LocalName, NodeId, QualName, ns};
 use super::hold::{Feedback, Part, What};
 use super::moves::{Composed, WheelOp};
 use crate::paint::Tracker;
+use crate::scroll::root_scale;
 
 const TRANSLATE: [&str; 2] = ["--hotty-translate-x", "--hotty-translate-y"];
 const ORIGIN: [&str; 2] = ["--hotty-origin-x", "--hotty-origin-y"];
@@ -129,8 +130,9 @@ fn attribute(name: &str) -> QualName {
 }
 
 impl Feedback {
-    /// What each element should show: its parts' transforms composed.
-    fn wanted(&self, scale: f64) -> BTreeMap<String, Shown> {
+    /// What each element of `doc` should show: its parts' transforms
+    /// composed.
+    fn wanted(&self, doc: &BaseDocument, scale: f64) -> BTreeMap<String, Shown> {
         let mut elements: BTreeMap<&str, Sum> = BTreeMap::new();
         for part in &self.parts {
             let Sum {
@@ -158,6 +160,8 @@ impl Feedback {
                     gesture,
                     mut shown,
                 } = sum;
+                shown.node = doc.get_element_by_id(id);
+                let root = shown.node.map_or([1.0, 1.0], |n| root_scale(doc, n));
                 let mut set = |name: &str, value: String| {
                     shown.properties.insert(name.into(), value);
                 };
@@ -168,8 +172,13 @@ impl Feedback {
                 let whole = moved.origin.is_none()
                     && !gesture
                     && scale > 0.0
+                    && root == [1.0, 1.0]
                     && shown.attributes.contains_key("data-hotty-moving");
-                for (name, v) in TRANSLATE.into_iter().zip(moved.translate()) {
+                let translate = moved.translate();
+                for (name, v) in TRANSLATE
+                    .into_iter()
+                    .zip([0, 1].map(|i| translate[i] / root[i]))
+                {
                     let v = if whole {
                         (v * scale).round() / scale
                     } else {
@@ -241,10 +250,7 @@ impl Feedback {
         if self.parts.is_empty() && self.shown.is_empty() {
             return false;
         }
-        let mut wanted = self.wanted(scale);
-        for (id, shown) in &mut wanted {
-            shown.node = doc.get_element_by_id(id);
-        }
+        let wanted = self.wanted(doc, scale);
         let mut changed = false;
         // What was set on an element that no longer wants it, or that is
         // no longer the one with its id.
