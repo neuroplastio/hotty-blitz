@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::delta_cmd;
+use common::{body, delta_cmd};
 use hotty::Message;
 use hotty::host::{Output, Splitter};
 use hotty_blitz::{
@@ -141,6 +141,79 @@ fn ink_goes_with_the_answer_to_the_drags_end() {
     let fx = h.handle(&cmd(&[("a", "ready"), ("s", "x"), ("ack", "99")], ""));
     events(&mut h, fx);
     assert!(h.frame("x").unwrap().rgba == clean, "ink is gone");
+}
+
+#[test]
+fn ink_that_turns_and_commits_paints_as_a_full_paint_does() {
+    let mut h = placed(
+        "<style>body{margin:0;background:#222}
+         html{transform-origin:0 0;transform:translate(5px,3px) scale(1.2)}
+         #pad{width:320px;height:120px;background:#333;--hotty-ink:5px #fc0}</style>
+         <div id=pad data-on='drag path' data-steps='320 120' data-ink></div>",
+    );
+    events(&mut h, Vec::new());
+    pointer(&mut h, PointerKind::Down, 20.0, 80.0);
+    let turns = [
+        (24.0, 20.0),
+        (90.0, 18.0),
+        (92.0, 130.0),
+        (200.0, 132.0),
+        (201.0, 131.0),
+        (60.0, 40.0),
+        (340.0, 30.0),
+        (338.0, 120.0),
+    ];
+    for (i, (x, y)) in turns.into_iter().enumerate() {
+        pointer(&mut h, PointerKind::Move, x, y);
+        assert_eq!(unlike_a_full_paint(&mut h), 0, "moved to {x},{y}");
+        let ack = i.to_string();
+        let before = h.frame("x").unwrap().rgba.clone();
+        let fx = h.handle(&cmd(&[("a", "ready"), ("s", "x"), ("ack", &ack)], ""));
+        events(&mut h, fx);
+        let committed = h.frame("x").unwrap().rgba != before;
+        assert_eq!(committed, i > 1, "round {i} takes its ink");
+        assert_eq!(unlike_a_full_paint(&mut h), 0, "round {i} answered");
+    }
+}
+
+#[test]
+fn under_a_transformed_root_ink_and_steps_are_where_the_pointer_is() {
+    // Drawn at 50,25 and 300 by 90.
+    let mut h = placed(
+        "<style>body{margin:0;background:#000}
+         html{transform-origin:0 0;transform:translate(20px,10px) scale(1.5)}
+         #pad{position:absolute;left:20px;top:10px;width:200px;height:60px;
+         --hotty-ink:4px #f00}</style>
+         <div id=pad data-on='drag click' data-steps='200 60' data-ink></div>",
+    );
+    events(&mut h, Vec::new());
+    let last = |h: &mut Host, fx| {
+        let evs = events(h, fx);
+        let of_pad = evs.iter().rev().find(|e| e.get("t") == Some("pad"));
+        body(&of_pad.expect("an event").payload)
+    };
+    let answer = cmd(&[("a", "ready"), ("s", "x"), ("ack", "99")], "");
+
+    pointer(&mut h, PointerKind::Move, 200.0, 70.0);
+    h.pointer("x", PointerKind::Down, 200.0, 70.0, Mods::default());
+    h.handle(&answer);
+    let fx = h.pointer("x", PointerKind::Up, 200.0, 70.0, Mods::default());
+    let click = last(&mut h, fx);
+    assert_eq!((&click["x"], &click["y"]), (&100.into(), &30.into()));
+    let area = ["c", "r", "w", "h"].map(|k| click["area"][k].as_u64().unwrap());
+    assert_eq!(area, [5, 1, 30, 5]);
+    h.handle(&answer);
+
+    pointer(&mut h, PointerKind::Down, 80.0, 70.0);
+    pointer(&mut h, PointerKind::Move, 320.0, 70.0);
+    let frame = h.frame("x").unwrap();
+    let inked = (0..160)
+        .filter(|y| frame.rgba[(y * frame.width as usize + 300) * 4] > 200)
+        .collect::<Vec<_>>();
+    assert_eq!(inked, (67..73).collect::<Vec<_>>(), "the ink at x=300");
+    let fx = h.handle(&answer);
+    let drag = last(&mut h, fx);
+    assert_eq!((&drag["x"], &drag["y"]), (&180.into(), &30.into()));
 }
 
 #[test]

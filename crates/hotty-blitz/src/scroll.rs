@@ -764,32 +764,41 @@ pub fn shown(
     across > slack && down > slack
 }
 
-/// The box around an element's border box as drawn, in the client's CSS
-/// pixels: `getBoundingClientRect`, with the transforms of it and of the
-/// elements around it, which Blitz's rectangle leaves out.
-fn drawn_rect(doc: &BaseDocument, id: NodeId) -> Option<kurbo::Rect> {
-    let laid = |n: NodeId| {
-        let r = doc.get_client_bounding_rect(n)?;
-        Some(kurbo::Rect::new(r.x, r.y, r.x + r.width, r.y + r.height))
-    };
-    let mut rect = laid(id)?;
+/// An element's border box as laid out, in the client's CSS pixels: no
+/// transform moves it.
+fn laid_rect(doc: &BaseDocument, id: NodeId) -> Option<kurbo::Rect> {
+    let r = doc.get_client_bounding_rect(id)?;
+    Some(kurbo::Rect::new(r.x, r.y, r.x + r.width, r.y + r.height))
+}
+
+/// What the transforms of `id` and of the elements around it make of a
+/// point of [`laid_rect`]'s pixels.
+pub(crate) fn drawn_by(doc: &BaseDocument, id: NodeId) -> kurbo::Affine {
     let scale = doc.viewport().scale_f64();
+    let mut all = kurbo::Affine::IDENTITY;
     let mut cur = Some(id);
     while let Some(node) = cur.and_then(|n| doc.get_node(n)) {
         // Blitz's transform is in device pixels, from the box's top left.
         if let Some(t) = node.transform().as_deref()
-            && let Some(at) = laid(node.id)
+            && let Some(at) = laid_rect(doc, node.id)
         {
             let [a, b, c, d, e, f] = t.as_coeffs();
             let at = at.origin().to_vec2();
-            rect = (kurbo::Affine::translate(at)
+            all = kurbo::Affine::translate(at)
                 * kurbo::Affine::new([a, b, c, d, e / scale, f / scale])
-                * kurbo::Affine::translate(-at))
-            .transform_rect_bbox(rect);
+                * kurbo::Affine::translate(-at)
+                * all;
         }
         cur = node.parent;
     }
-    Some(rect)
+    all
+}
+
+/// The box around an element's border box as drawn, in the client's CSS
+/// pixels: `getBoundingClientRect`, with the transforms of it and of the
+/// elements around it, which Blitz's rectangle leaves out.
+pub(crate) fn drawn_rect(doc: &BaseDocument, id: NodeId) -> Option<kurbo::Rect> {
+    Some(drawn_by(doc, id).transform_rect_bbox(laid_rect(doc, id)?))
 }
 
 /// `data-view-margin` (SPEC §9.5): how far past the box an element is in
@@ -856,22 +865,12 @@ pub fn at_end(doc: &BaseDocument, axes: u8) -> bool {
 }
 
 /// The cells an element's border box covers as the user sees it, scrolled
-/// included (SPEC §9: `area`), counted from the surface's top left cell:
-/// whole, where it is clipped or scrolled away. `cell` is a cell's size in
-/// CSS pixels, and `slack` half a device pixel: an edge that close to a
-/// cell's is on it, as layout places boxes at fractions of a pixel.
+/// and transformed (SPEC §9: `area`), counted from the surface's top left
+/// cell: whole, where it is clipped or scrolled away. `cell` is a cell's
+/// size in CSS pixels, and `slack` half a device pixel: an edge that close
+/// to a cell's is on it, as layout places boxes at fractions of a pixel.
 pub fn area(doc: &BaseDocument, id: NodeId, cell: (f64, f64), slack: f64) -> Option<Area> {
-    let r = doc.get_client_bounding_rect(id)?;
-    let r = kurbo::Rect::new(r.x, r.y, r.x + r.width, r.y + r.height);
-    cells_of(r, cell, slack)
-}
-
-/// [`area`] where the element is drawn, transforms and all: `view`'s.
-pub fn drawn_area(doc: &BaseDocument, id: NodeId, cell: (f64, f64), slack: f64) -> Option<Area> {
-    cells_of(drawn_rect(doc, id)?, cell, slack)
-}
-
-fn cells_of(r: kurbo::Rect, cell: (f64, f64), slack: f64) -> Option<Area> {
+    let r = drawn_rect(doc, id)?;
     let (cw, ch) = cell;
     if cw <= 0.0 || ch <= 0.0 {
         return None;

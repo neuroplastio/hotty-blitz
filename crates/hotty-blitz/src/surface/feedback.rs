@@ -14,6 +14,7 @@ use crate::feedback::{
 };
 use crate::input::Event;
 use crate::paint::DevRect;
+use crate::scroll;
 
 impl Surface {
     /// A drag began at CSS pixel `at`: its element is `:active` until the
@@ -50,18 +51,16 @@ impl Surface {
         self.show_feedback();
     }
 
-    /// What `data-release` says of the element at `node`, as it is laid
-    /// out now; none without it.
+    /// What `data-release` says of the element at `node`, where it is
+    /// drawn now; none without it.
     fn release_of(&self, node: NodeId) -> Option<Release> {
         let value = self
             .doc
             .get_node(node)?
             .attr(LocalName::from("data-release"))?;
         let scale = f64::from(self.viewport.2);
-        let rect = self
-            .doc
-            .get_client_bounding_rect(node)
-            .map_or([0.0; 4], |r| [r.x, r.y, r.width, r.height]);
+        let rect = scroll::drawn_rect(&self.doc, node)
+            .map_or([0.0; 4], |r| [r.x0, r.y0, r.width(), r.height()]);
         let vp = self.doc.viewport();
         let surface = (
             f64::from(vp.window_size.0) / scale,

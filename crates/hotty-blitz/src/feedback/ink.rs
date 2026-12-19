@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use blitz_dom::{BaseDocument, NodeId};
 use cssparser::{Parser, Token};
-use kurbo::{BezPath, Rect};
+use kurbo::{Affine, BezPath, CubicBez, Point, Rect, Shape};
 use peniko::Color;
 use style::context::QuirksMode;
 use style::parser::{Parse, ParserContext};
@@ -13,14 +13,19 @@ use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::specified::Color as SpecifiedColor;
 use style_traits::ParsingMode;
 
+use crate::scroll;
+
 /// A stroke's width where `--hotty-ink` gives none, in CSS pixels.
 const WIDTH: f32 = 2.0;
 
 pub(crate) struct Ink {
     /// The line, in CSS pixels of the surface: from the point the program
     /// has last, or from the press.
-    points: Vec<(f32, f32)>,
-    width: f32,
+    points: Vec<Point>,
+    /// The point before the first, which the line's curve there needs.
+    before: Option<Point>,
+    /// As drawn: the element's transforms scale it.
+    width: f64,
     color: Color,
     /// The last point of each `drag` not yet sent, and of each sent, with
     /// the count it went with.
@@ -40,32 +45,53 @@ impl Ink {
     /// The ink of `node`, an element with `data-ink`, pressed at `at`.
     pub fn new(doc: &BaseDocument, node: NodeId, at: (f32, f32)) -> Ink {
         let (width, color) = style_of(doc, node);
+        let scale = scroll::drawn_by(doc, node).determinant().abs().sqrt();
         Ink {
-            points: vec![at],
-            width,
+            points: vec![point(at)],
+            before: None,
+            width: f64::from(width) * scale,
             color,
             unsent: VecDeque::new(),
             sent: VecDeque::new(),
         }
     }
 
-    /// The area of the line through `points`, in CSS pixels.
-    fn area(&self, points: &[(f32, f32)]) -> Option<Rect> {
-        let at = |p: &(f32, f32)| kurbo::Point::new(f64::from(p.0), f64::from(p.1));
-        let first = at(points.first()?);
-        let line = points
-            .iter()
-            .fold(Rect::from_points(first, first), |r, p| r.union_pt(at(p)));
-        Some(line.inflate(f64::from(self.width), f64::from(self.width)))
+    /// The line's piece from point `i` to the next, as a Bézier.
+    fn piece(&self, i: usize) -> CubicBez {
+        let before = match i {
+            0 => self.before,
+            _ => Some(self.points[i - 1]),
+        };
+        let (from, to) = (self.points[i], self.points[i + 1]);
+        CubicBez::new(
+            from,
+            handle(from, to, before),
+            handle(to, from, self.points.get(i + 2).copied()),
+            to,
+        )
+    }
+
+    /// The area of the line from point `from` to point `to`, in CSS pixels.
+    fn area(&self, from: usize, to: usize) -> Option<Rect> {
+        let first = *self.points.get(from)?;
+        let line = (from..to).fold(Rect::from_points(first, first), |r, i| {
+            r.union(self.piece(i).bounding_box())
+        });
+        Some(line.inflate(self.width, self.width))
     }
 
     /// A position the platform reported: returns what it changes.
     pub fn push(&mut self, at: (f32, f32)) -> Option<Rect> {
-        if self.points.last() == Some(&at) {
+        let at = point(at);
+        let last = self.points.len() - 1;
+        if self.points[last] == at {
             return None;
         }
+        // The piece before the new one bends towards it.
+        let from = last.saturating_sub(1);
+        let was = self.area(from, last)?;
         self.points.push(at);
-        self.area(&self.points[self.points.len().saturating_sub(2)..])
+        Some(was.union(self.area(from, last + 1)?))
     }
 
     /// A `drag` was made, which carries the line so far.
@@ -97,7 +123,8 @@ impl Ink {
             self.sent.pop_front();
         }
         let upto = upto.filter(|&p| p > 0)?;
-        let left = self.area(&self.points[..=upto]);
+        let left = self.area(0, upto);
+        self.before = Some(self.points[upto - 1]);
         self.points.drain(..upto);
         for point in self.unsent.iter_mut() {
             *point = point.saturating_sub(upto);
@@ -110,28 +137,46 @@ impl Ink {
 
     /// All of it.
     pub fn bounds(&self) -> Option<Rect> {
-        self.area(&self.points)
+        self.area(0, self.points.len() - 1)
     }
 
     /// What of it shows: clipped to the border box of `node`.
     pub fn stroke(&self, doc: &BaseDocument, node: NodeId, scale: f64) -> Option<Stroke> {
-        let r = doc.get_client_bounding_rect(node)?;
+        let clip = scroll::drawn_rect(doc, node)?;
         if self.points.len() < 2 || self.width <= 0.0 {
             return None;
         }
-        let at = |p: &(f32, f32)| (f64::from(p.0) * scale, f64::from(p.1) * scale);
         let mut path = BezPath::new();
-        path.move_to(at(&self.points[0]));
-        for p in &self.points[1..] {
-            path.line_to(at(p));
+        path.move_to(self.points[0]);
+        for i in 0..self.points.len() - 1 {
+            let c = self.piece(i);
+            path.curve_to(c.p1, c.p2, c.p3);
         }
+        path.apply_affine(Affine::scale(scale));
         Some(Stroke {
-            clip: Rect::new(r.x, r.y, r.x + r.width, r.y + r.height).scale_from_origin(scale),
+            clip: clip.scale_from_origin(scale),
             path,
-            width: f64::from(self.width) * scale,
+            width: self.width * scale,
             color: self.color,
         })
     }
+}
+
+fn point((x, y): (f32, f32)) -> Point {
+    Point::new(x.into(), y.into())
+}
+
+/// The Bézier handle at `p` of a centripetal Catmull-Rom curve's piece
+/// between `p` and `to`, with `beyond` the point on `p`'s other side. The
+/// curve goes through every point, and makes no loop however unevenly they
+/// are spaced.
+fn handle(p: Point, to: Point, beyond: Option<Point>) -> Point {
+    let a = to - p;
+    let Some(b) = beyond.map(|b| b - p).filter(|b| b.hypot2() > 0.0) else {
+        return p + a / 3.0;
+    };
+    let (la, lb) = (a.hypot(), b.hypot());
+    p + (a * lb - b * la) / (3.0 * lb.sqrt() * (lb.sqrt() + la.sqrt()))
 }
 
 /// `--hotty-ink: <length> <color>` of `node`, else 2px of its `color`.

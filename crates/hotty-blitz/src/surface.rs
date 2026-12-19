@@ -2589,7 +2589,7 @@ impl Surface {
             }
             // Its area as a click's: the whole of it (§9), where it is
             // drawn.
-            if let Some(area) = scroll::drawn_area(&self.doc, n, self.cell, slack) {
+            if let Some(area) = scroll::area(&self.doc, n, self.cell, slack) {
                 inside.insert(id, area);
             }
         }
@@ -3197,9 +3197,9 @@ impl Surface {
     /// The centre of the element with id `id`, in CSS pixels of the
     /// surface: where a test puts the pointer (SPEC §16).
     pub fn element_centre(&self, id: &str) -> Option<(f32, f32)> {
-        let doc: &BaseDocument = &self.doc;
-        let r = doc.get_client_bounding_rect(doc.get_element_by_id(id)?)?;
-        Some(((r.x + r.width / 2.0) as f32, (r.y + r.height / 2.0) as f32))
+        let r = scroll::drawn_rect(&self.doc, self.doc.get_element_by_id(id)?)?;
+        let c = r.center();
+        Some((c.x as f32, c.y as f32))
     }
 
     pub fn keep_keyboard_after_doc(&mut self, previous: &mut Surface) {
@@ -4417,17 +4417,17 @@ impl Surface {
 
     /// The steps of the pointer at CSS pixel (`x`, `y`) of the surface in
     /// the element with id `id`, whose `data-steps` has `counts` (SPEC
-    /// §9.1): measured against its border box where it is now, wherever
-    /// the pointer is. None when the element is no longer in the document.
+    /// §9.1): measured against its border box where it is drawn now,
+    /// wherever the pointer is. None when the element is no longer in the
+    /// document.
     fn steps_at(&self, id: &str, counts: (u64, u64), x: f32, y: f32) -> Option<Steps> {
         if counts == (0, 0) {
             return Some(Steps::default());
         }
-        let doc: &BaseDocument = &self.doc;
-        let r = doc.get_client_bounding_rect(doc.get_element_by_id(id)?)?;
+        let r = scroll::drawn_rect(&self.doc, self.doc.get_element_by_id(id)?)?;
         Some(Steps {
-            x: step(x as f64 - r.x, r.width, counts.0),
-            y: step(y as f64 - r.y, r.height, counts.1),
+            x: step(x as f64 - r.x0, r.width(), counts.0),
+            y: step(y as f64 - r.y0, r.height(), counts.1),
         })
     }
 
