@@ -213,6 +213,17 @@ impl Host {
         p: &PointerInput,
         stamp: input::Stamp,
     ) -> InputOutcome {
+        if let Some(name) = surface
+            && let Some(stage) = self.motion_stage(name)
+        {
+            let action = stage.pointer(p);
+            return InputOutcome {
+                taken: true,
+                touch: Touch::Surface,
+                effects: stage.effects(name, action),
+                ..Default::default()
+            };
+        }
         let kind = p.device.kind();
         let _via = input::via(Some(kind));
         let _stamp = input::stamped(stamp);
@@ -1175,6 +1186,13 @@ impl Host {
     /// from `Begin` to `End` or `Cancel`, and it is the program's
     /// gesture; otherwise the host's (a zoom), and the program hears none.
     pub fn pinch(&mut self, surface: &str, p: &PinchInput) -> WheelOutcome {
+        if let Some(stage) = self.motion_stage(surface) {
+            let action = stage.pinch(p);
+            return WheelOutcome {
+                taken: true,
+                effects: stage.effects(surface, action),
+            };
+        }
         let _via = input::via(Some(hotty::POINTER_MOUSE));
         let mut out = WheelOutcome::default();
         enter(&mut self.working, surface);
@@ -1349,6 +1367,16 @@ impl Host {
     /// step's feedback and its `wheel` come when the surface is back, in
     /// the order the input came. Anything else brings the surface home.
     pub fn scroll(&mut self, surface: &str, w: &ScrollInput) -> WheelOutcome {
+        if self.motion_stage(surface).is_some() {
+            let delta = self.scroll_css(surface, w, None);
+            if let Some(stage) = self.motion_stage(surface) {
+                let action = stage.wheel(w, delta);
+                return WheelOutcome {
+                    taken: true,
+                    effects: stage.effects(surface, action),
+                };
+            }
+        }
         let _via = input::via(Some(w.device.kind()));
         let mut out = WheelOutcome::default();
         let fresh = !matches!(

@@ -127,6 +127,7 @@ impl Presenter {
                 self.attempted = true;
                 !self.decline && self.layers(update)
             }),
+            &mut |_| {},
         );
         if let Some(flat) = flat {
             assert!(

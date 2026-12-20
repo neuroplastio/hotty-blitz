@@ -59,6 +59,11 @@ typedef struct {
    * everything (SPEC 10.7). Its pixels come from hotty_host_render; remove
    * hides it. */
   void (*menu)(void *ctx, const char *surface, uint16_t cols, uint16_t rows);
+  /* The cells surface `surface` was placed at the cursor (SPEC 5.6), given
+   * only to a terminal that called hotty_host_set_native_cells. It has no
+   * pixels: make no image of it. With move_cursor, move the cursor as place
+   * does for `rows` rows. */
+  void (*cells)(void *ctx, const char *surface, uint16_t cols, uint16_t rows, bool move_cursor);
 } hotty_effects;
 
 typedef struct { uint32_t x, y, w, h; } hotty_rect;
@@ -181,6 +186,34 @@ typedef bool (*hotty_loops_fn)(void *ctx, const char *surface, const hotty_loop 
  * are handed over, the old fn hears n == 0 for each such surface at the
  * next hotty_host_render. */
 void hotty_host_set_loops(hotty_host *h, hotty_loops_fn fn);
+
+/* Native cells in a motion stage (SPEC 5.6), for a terminal that can draw
+ * some of its own cells again elsewhere. Optional: a host that never calls
+ * hotty_host_set_native_cells says nothing of `cells` to programs, and
+ * motion and every placement work without it.
+ *
+ * A stage's frame then has a hole for the cells, transparent. The callback
+ * runs during hotty_host_render, with its ctx, just before the
+ * hotty_frame_fn of the frame with the hole: present the two together. A
+ * frame with no call before it has no hole. Both boxes are x, y, width and
+ * height in device pixels from the stage's top left.
+ *
+ * live: the hole is over the cells themselves, so they show through it.
+ * Not live: the stage covers them, and the hole, anywhere and of any size,
+ * shows `source` as it was in the last live frame, however the cells have
+ * changed since. Draw that copy under the stage's frame, scaled to dest. */
+typedef struct {
+  uint32_t source[4];
+  float dest[4];
+  bool live;
+} hotty_cell_pose;
+typedef void (*hotty_cells_fn)(void *ctx, const hotty_cell_pose *pose);
+/* Before the program's first query, or with NULL to stop. */
+void hotty_host_set_native_cells(hotty_host *h, hotty_cells_fn fn);
+/* The cursor's column and row on the screen, from 0, before each
+ * hotty_host_osc: where a stage or cells are placed (SPEC 5.6).
+ * hotty_host_set_screen says which screen it is. */
+void hotty_host_set_cursor(hotty_host *h, uint16_t col, uint16_t row);
 
 /* Optional feedback layers within one placed surface. A host that never
  * registers this capability continues to receive ordinary flat frames.

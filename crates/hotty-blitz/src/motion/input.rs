@@ -1,0 +1,583 @@
+//! What the user does to a stage: the pointer, the fingers, the wheel and a
+//! pinch, as the pose they move and the action they commit to (SPEC §9.12).
+
+use super::plan::Zone;
+use super::*;
+use crate::body::{Detail, float};
+use crate::input::{
+    Device, Event, Phase, PinchInput, PinchPhase, PointerInput, ScrollInput, ScrollPhase,
+};
+
+pub(super) struct Drag {
+    start: Point,
+    last: Point,
+    time: Instant,
+    down: Instant,
+    velocity: Point,
+    view: View,
+    zone: Zone,
+    axis: Option<usize>,
+    action: String,
+    progress: f32,
+    moved: bool,
+    held: bool,
+    can_sort: bool,
+    caught: bool,
+}
+pub(super) struct Wheel {
+    action: String,
+    axis: usize,
+    sign: f32,
+    travel: Point,
+    rest: Instant,
+    threshold: f32,
+}
+pub(super) struct Pinch {
+    origin: Point,
+    span: f32,
+    camera: Option<[f32; 3]>,
+    progress: f32,
+}
+/// An action the user committed to, for the program.
+pub(crate) struct Outcome {
+    rev: i64,
+    camera: [f32; 3],
+    travel: Point,
+    pub(super) drop: String,
+    pub(super) action: String,
+}
+impl Stage {
+    /// The `motion` event of an action.
+    pub(crate) fn effects(&self, name: &str, result: Option<Outcome>) -> Vec<Effect> {
+        let Some(o) = result else { return vec![] };
+        let e = Event {
+            kind: "motion",
+            target: o.action,
+            detail: Some(Detail::Motion {
+                rev: o.rev,
+                travel: o.travel.map(float),
+                drop: o.drop,
+                camera: o.camera.map(float),
+            }),
+        };
+        vec![Effect::Reply(e.encode(name))]
+    }
+    /// The `camera` event that is due at `now`, if one is.
+    pub(super) fn camera_moved(&mut self, name: &str, now: Instant) -> Option<Effect> {
+        self.camera_due.filter(|t| *t <= now)?;
+        self.camera_due = None;
+        self.camera_sent = self.plan.camera;
+        let e = Event {
+            kind: "camera",
+            target: String::new(),
+            detail: Some(Detail::Camera {
+                rev: self.plan.rev,
+                camera: self.plan.camera?.map(float),
+            }),
+        };
+        Some(Effect::Reply(e.encode(name)))
+    }
+    fn hit(&self, p: Point) -> Option<View> {
+        self.pose
+            .iter()
+            .rev()
+            .find(|v| v.hit.is_some() && v.contains(p))
+            .cloned()
+    }
+    /// Commits to `action`: the stage takes no other until the program's
+    /// next plan, and shows the action's route to its end, if it has one.
+    fn activate(&mut self, action: String, travel: Point, drop: String) -> Option<Outcome> {
+        if action.is_empty() {
+            return None;
+        }
+        self.pending.clone_from(&action);
+        if let Some(route) = self.plan.routes.get(&action) {
+            let to = self.project(&route.views, route.camera);
+            let shift = route.shift;
+            let ms = if self.plan.ms == 0 {
+                duration()
+            } else {
+                self.plan.ms
+            };
+            if !self.settle(&action, true) {
+                self.animate(to, shift, ms);
+            }
+        }
+        Some(Outcome {
+            action,
+            rev: self.plan.rev,
+            camera: self.plan.camera.unwrap_or([0., 0., 1.]),
+            travel,
+            drop,
+        })
+    }
+    fn scroll_by(&mut self, key: &str, dy: f32) {
+        let max = self
+            .plan
+            .views
+            .iter()
+            .filter(|v| v.scroll == key)
+            .filter_map(|v| v.clip.map(|[_, y, _, h]| v.r[1] + v.r[3] - y - h))
+            .fold(0., f32::max);
+        let offset = self.offsets.entry(key.into()).or_default();
+        *offset = (*offset + dy).clamp(0., max);
+        self.pose = self.base();
+        self.flight = None;
+        self.wake();
+    }
+    fn pan(&mut self, dx: f32, dy: f32) {
+        if let Some(c) = &mut self.plan.camera {
+            c[0] = (c[0] + dx).clamp(-1e6, 1e6);
+            c[1] = (c[1] + dy).clamp(-1e6, 1e6);
+            self.pose = self.base();
+            self.flight = None;
+            self.wake();
+        }
+    }
+    pub(super) fn inertia(&mut self, now: Instant, interval: Duration) {
+        if let Some((last, [vx, vy])) = self.coast {
+            let dt = now.duration_since(last).as_secs_f32();
+            let decay = (-dt / 0.275).exp();
+            self.pan(vx * 0.275 * (1. - decay), vy * 0.275 * (1. - decay));
+            self.coast = (vx.hypot(vy) * decay > 25.).then_some((now, [vx * decay, vy * decay]));
+            self.due = self.coast.map(|_| now + interval);
+        }
+        if let Some(w) = &self.wheel {
+            self.due = Some(self.due.map_or(w.rest, |t| t.min(w.rest)));
+        }
+        if let Some(d) = &mut self.drag
+            && d.can_sort
+            && !d.moved
+            && !d.held
+        {
+            let at = d.down + Duration::from_millis(380);
+            if now >= at {
+                d.held = true;
+            } else {
+                self.due = Some(self.due.map_or(at, |t| t.min(at)));
+            }
+        }
+    }
+    fn zoom(&mut self, old: [f32; 3], p: Point, at: Point, k: f32) -> Option<Outcome> {
+        let growing = k > old[2];
+        let k = k.clamp(0.035, 1.5);
+        let [x, y, z] = old;
+        self.plan.camera = Some([
+            (at[0] - (p[0] - x) * k / z).clamp(-1e6, 1e6),
+            (at[1] - (p[1] - y) * k / z).clamp(-1e6, 1e6),
+            k,
+        ]);
+        self.pose = self.base();
+        self.flight = None;
+        self.wake();
+        if k >= 1.5
+            && growing
+            && let Some(view) = self.hit(at)
+            && view.world
+        {
+            return self.activate(view.hit.unwrap().tap, [0.; 2], String::new());
+        }
+        None
+    }
+    // Keep the original endpoints on release. Restarting from the
+    // partially translated layers would add the entrance offset twice.
+    fn settle(&mut self, action: &str, commit: bool) -> bool {
+        let Some((id, p)) = self.scrubbed.take() else {
+            return false;
+        };
+        if id != action {
+            return false;
+        }
+        let Some(route) = self.plan.routes.get(&id) else {
+            return false;
+        };
+        let end = if commit { 1. } else { 0. };
+        self.flight = Some(Flight {
+            start: Instant::now(),
+            from: self.base(),
+            to: self.project(&route.views, route.camera),
+            seconds: ((end - p).abs() * 0.4).clamp(0.001, 0.28),
+            shift: route.shift,
+            range: [p, end],
+        });
+        self.wake();
+        true
+    }
+    pub(super) fn scrub(&mut self, action: &str, progress: f32) {
+        if self.reduced {
+            return;
+        }
+        if let Some(route) = self.plan.routes.get(action) {
+            self.scrubbed = Some((action.to_owned(), progress));
+            self.pose = blend(
+                &self.base(),
+                &self.project(&route.views, route.camera),
+                progress,
+                route.shift,
+            );
+            self.flight = None;
+            self.wake();
+        }
+    }
+    fn rollback(&mut self) {
+        self.drag = None;
+        self.pinch = None;
+        self.hover.clear();
+        self.coast = None;
+        if let Some((id, _)) = self.scrubbed.clone()
+            && self.settle(&id, false)
+        {
+            return;
+        }
+        self.animate(self.base(), [0.; 2], 180);
+    }
+    fn magnify(&mut self, at: Point, ratio: f32) -> Option<Outcome> {
+        let g = self.pinch.as_mut()?;
+        if let Some(camera) = g.camera {
+            let origin = g.origin;
+            return self.zoom(camera, origin, at, camera[2] * ratio);
+        }
+        let p = ((1. - ratio) / 0.52).clamp(0., 1.);
+        g.progress = p;
+        self.scrub(&self.plan.reveal.clone(), p);
+        None
+    }
+    fn end_pinch(&mut self, cancel: bool) -> Option<Outcome> {
+        let g = self.pinch.take()?;
+        if cancel {
+            self.plan.camera = g.camera;
+            self.rollback();
+        } else if g.camera.is_none() {
+            if g.progress > 0.27 {
+                return self.activate(self.plan.reveal.clone(), [0.; 2], String::new());
+            }
+            self.rollback();
+        }
+        None
+    }
+    pub(crate) fn pinch(&mut self, p: &PinchInput) -> Option<Outcome> {
+        if !self.pending.is_empty() {
+            return None;
+        }
+        let at = [p.x / self.scale, p.y / self.scale];
+        if !at.into_iter().all(bounded) || !p.scale.is_finite() {
+            return None;
+        }
+        match p.phase {
+            PinchPhase::Begin => {
+                self.start_pinch(at, 1.);
+                None
+            }
+            PinchPhase::Update => self.magnify(at, p.scale as f32),
+            PinchPhase::End | PinchPhase::Cancel => self.end_pinch(p.phase == PinchPhase::Cancel),
+        }
+    }
+    fn start_pinch(&mut self, at: Point, span: f32) {
+        self.drag = None;
+        self.scrubbed = None;
+        self.flight = None;
+        self.coast = None;
+        self.hover.clear();
+        self.pose = self.base();
+        self.wake();
+        self.pinch = Some(Pinch {
+            origin: at,
+            span: span.max(1.),
+            camera: self.plan.camera,
+            progress: 0.,
+        });
+    }
+    pub(crate) fn pointer(&mut self, p: &PointerInput) -> Option<Outcome> {
+        let at = [p.x / self.scale, p.y / self.scale];
+        if !self.pending.is_empty() || !at.into_iter().all(bounded) {
+            return None;
+        }
+        let now = Instant::now();
+        if p.device == Device::Touch {
+            match p.phase {
+                Phase::Down | Phase::Move => {
+                    self.fingers.insert(p.id, at);
+                }
+                Phase::Cancel | Phase::Up => {
+                    self.fingers.remove(&p.id);
+                    if self.pinch.is_some() {
+                        return self.end_pinch(p.phase == Phase::Cancel);
+                    }
+                }
+                _ => {}
+            }
+            if self.fingers.len() >= 2 {
+                let mut all = self.fingers.values();
+                let a = all.next().unwrap();
+                let b = all.next().unwrap();
+                let center = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+                let span = (a[0] - b[0]).hypot(a[1] - b[1]);
+                if let Some(g) = &self.pinch {
+                    return self.magnify(center, span / g.span);
+                }
+                self.start_pinch(center, span);
+                return None;
+            }
+        }
+        match p.phase {
+            Phase::Down => {
+                if self.drag.is_some() || p.button > 1 || p.mods.alt {
+                    return None;
+                }
+                if self.wheel.take().is_some() {
+                    self.scrubbed = None;
+                    self.pose = self.base();
+                }
+                let caught = self.coast.take().is_some();
+                self.hover.clear();
+                self.wake();
+                let view = self.hit(at)?;
+                let zone = view.hit.clone()?;
+                let can_sort = !zone.reorder.is_empty() && p.device != Device::Mouse;
+                self.drag = Some(Drag {
+                    start: at,
+                    last: at,
+                    time: now,
+                    down: now,
+                    velocity: [0.; 2],
+                    view,
+                    zone,
+                    axis: None,
+                    action: String::new(),
+                    progress: 0.,
+                    moved: false,
+                    held: false,
+                    can_sort,
+                    caught,
+                });
+            }
+            Phase::Hold => {
+                if let Some(d) = &mut self.drag
+                    && d.can_sort
+                    && !d.moved
+                {
+                    d.held = true;
+                }
+            }
+            Phase::Cancel => self.rollback(),
+            Phase::Leave => {
+                if !self.hover.is_empty() {
+                    self.hover.clear();
+                    self.wake();
+                }
+            }
+            Phase::Move if self.drag.is_none() => {
+                let tip = self
+                    .hit(at)
+                    .and_then(|v| v.hit)
+                    .map(|h| h.tip)
+                    .unwrap_or_default();
+                if self.hover != tip {
+                    self.hover = tip;
+                    self.wake();
+                }
+            }
+            Phase::Move | Phase::Up => {
+                let mut d = self.drag.take()?;
+                let travel = [at[0] - d.start[0], at[1] - d.start[1]];
+                let [dx, dy] = travel;
+                if !d.moved
+                    && dx.abs().max(dy.abs()) >= if self.plan.camera.is_some() { 4. } else { 8. }
+                {
+                    d.moved = true;
+                    let vertical = dy.abs() > dx.abs();
+                    d.axis = Some(usize::from(vertical));
+                    if vertical && !d.can_sort && !d.zone.reorder.is_empty() {
+                        d.held = true;
+                    }
+                    d.action = if d.held {
+                        &d.zone.reorder
+                    } else if !d.zone.resize.is_empty() && vertical == (d.view.r[2] > d.view.r[3]) {
+                        &d.zone.resize
+                    } else if vertical {
+                        if dy < 0. { &d.zone.up } else { &d.zone.down }
+                    } else if dx < 0. {
+                        &d.zone.left
+                    } else {
+                        &d.zone.right
+                    }
+                    .clone();
+                }
+                if d.moved {
+                    if d.held {
+                        self.pose = self.base();
+                        let mut ghost = d.view.clone();
+                        ghost.r[0] += dx;
+                        ghost.r[1] += dy;
+                        ghost.alpha = 0.8;
+                        ghost.clip = None;
+                        ghost.hit = None;
+                        self.pose.push(ghost);
+                        self.wake();
+                    } else if self.plan.camera.is_some() {
+                        let delta = [at[0] - d.last[0], at[1] - d.last[1]];
+                        if delta != [0.; 2] {
+                            let dt = now.duration_since(d.time).as_secs_f32().max(0.008);
+                            d.velocity = delta.map(|n| (n / dt).clamp(-2800., 2800.));
+                            d.time = now;
+                            self.pan(delta[0], delta[1]);
+                        }
+                    } else if d.action.is_empty() && !d.view.scroll.is_empty() {
+                        self.scroll_by(&d.view.scroll, d.last[1] - at[1]);
+                    } else if !d.zone.resize.is_empty() && d.action == d.zone.resize {
+                        let delta = if d.view.r[2] > d.view.r[3] { dy } else { dx };
+                        let key = format!("{}{}", d.action, if delta < 0. { "L" } else { "R" });
+                        if let Some(r) = self.plan.routes.get(&key) {
+                            self.scrub(&key, (delta.abs() / r.distance.max(1.)).min(1.));
+                        }
+                    } else if let Some(route) = self.plan.routes.get(&d.action) {
+                        let n = travel[d.axis.unwrap()];
+                        let sign = if d.action == d.zone.left || d.action == d.zone.up {
+                            -1.
+                        } else {
+                            1.
+                        };
+                        d.progress = n * sign;
+                        self.scrub(
+                            &d.action,
+                            (d.progress / route.distance.max(1.)).clamp(0., 1.),
+                        );
+                    }
+                }
+                d.last = at;
+                if p.phase != Phase::Up {
+                    self.drag = Some(d);
+                    return None;
+                }
+                if !d.moved {
+                    if !d.caught && !d.held {
+                        return self.activate(d.zone.tap, travel, String::new());
+                    }
+                } else if d.held {
+                    self.pose = self.base();
+                    self.wake();
+                    let drop = self.hit(at).and_then(|v| v.hit)?.reorder;
+                    if !drop.is_empty() {
+                        return self.activate(d.zone.reorder, travel, drop);
+                    }
+                } else if self.plan.camera.is_some() {
+                    if !self.reduced && now.duration_since(d.time) < Duration::from_millis(95) {
+                        self.coast = Some((now, d.velocity));
+                        self.wake();
+                    }
+                } else if !d.action.is_empty() {
+                    if d.action == d.zone.resize
+                        || self
+                            .plan
+                            .routes
+                            .get(&d.action)
+                            .is_some_and(|r| d.progress >= r.threshold)
+                    {
+                        return self.activate(d.action, travel, String::new());
+                    }
+                    self.rollback();
+                }
+            }
+        }
+        None
+    }
+    pub(super) fn rest_wheel(&mut self, now: Instant) -> Option<Outcome> {
+        if self.wheel.as_ref()?.rest > now {
+            return None;
+        }
+        let w = self.wheel.take()?;
+        if w.sign * w.travel[w.axis] >= w.threshold {
+            self.wheel_until = Some(now + Duration::from_millis(150));
+            self.activate(w.action, w.travel, String::new())
+        } else {
+            self.rollback();
+            None
+        }
+    }
+
+    pub(crate) fn wheel(&mut self, w: &ScrollInput, delta: (f64, f64)) -> Option<Outcome> {
+        let now = Instant::now();
+        let pt = [w.x / self.scale, w.y / self.scale];
+        let (mut dx, mut dy) = (delta.0 as f32, delta.1 as f32);
+        if dx == 0. && w.mods.shift {
+            dx = dy;
+            dy = 0.;
+        }
+        if ![dx, dy, pt[0], pt[1]].into_iter().all(bounded) || !self.pending.is_empty() {
+            return None;
+        }
+        if self.drag.is_some() || self.pinch.is_some() {
+            return None;
+        }
+        self.coast = None;
+        if self.wheel_until.is_some_and(|t| t > now) && w.phase != ScrollPhase::Begin {
+            self.wheel_until = Some(now + Duration::from_millis(150));
+            return None;
+        }
+        if let Some(c) = self.plan.camera {
+            if w.mods.ctrl || (!w.precise && dx == 0.) {
+                if dy == 0. {
+                    return None;
+                }
+                let rate = if w.precise { 0.009 } else { 0.0095 };
+                let output = self.zoom(c, pt, pt, c[2] * (-dy * rate).exp());
+                if output.is_some() {
+                    self.wheel_until = Some(now + Duration::from_millis(240));
+                }
+                return output;
+            }
+            self.pan(-dx, -dy);
+            return None;
+        }
+        if let Some(burst) = self.wheel.as_mut() {
+            burst.travel[0] -= dx;
+            burst.travel[1] -= dy;
+            let travel = burst.sign * burst.travel[burst.axis];
+            let crossed = travel >= burst.threshold;
+            burst.rest = if matches!(w.phase, ScrollPhase::End | ScrollPhase::Momentum) {
+                now
+            } else {
+                now + Duration::from_millis(if crossed { 55 } else { 100 })
+            };
+            let action = burst.action.clone();
+            let distance = self.plan.routes[&action].distance.max(1.);
+            self.scrub(&action, (travel / distance).clamp(0., 1.));
+            self.wake();
+            return None;
+        }
+        let view = self.hit(pt)?;
+        let z = view.hit?;
+        let action = if w.mods.ctrl && dy > 0. {
+            self.plan.reveal.clone()
+        } else if dx.abs() > dy.abs() {
+            if dx > 0. { z.left } else { z.right }
+        } else if dy > 0. {
+            z.up
+        } else {
+            z.down
+        };
+        if !action.is_empty() && (dx.abs() + dy.abs()) > 0. {
+            if w.precise
+                && let Some(route) = self.plan.routes.get(&action)
+            {
+                let axis = usize::from(dy.abs() >= dx.abs());
+                let threshold = if w.mods.ctrl { 15. } else { route.threshold };
+                self.wheel = Some(Wheel {
+                    action,
+                    axis,
+                    sign: -[dx, dy][axis].signum(),
+                    travel: [0.; 2],
+                    rest: now,
+                    threshold,
+                });
+                return self.wheel(w, delta);
+            }
+            self.wheel_until = Some(now + Duration::from_millis(150));
+            return self.activate(action, [-dx, -dy], String::new());
+        }
+        if !view.scroll.is_empty() {
+            self.scroll_by(&view.scroll, dy);
+        }
+        None
+    }
+}

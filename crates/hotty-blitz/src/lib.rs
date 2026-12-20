@@ -20,6 +20,7 @@ pub mod input;
 mod loops;
 pub use loops::Handed;
 mod menu;
+mod motion;
 pub mod net;
 pub mod pace;
 pub mod paint;
@@ -204,6 +205,15 @@ pub enum Effect {
         move_cursor: bool,
         backdrop: bool,
     },
+    /// The cells surface `surface` was placed at the cursor (SPEC §5.6). It
+    /// has no pixels of its own; the cursor moves as for any placement of
+    /// its size, where `move_cursor`.
+    Cells {
+        surface: String,
+        cols: u16,
+        rows: u16,
+        move_cursor: bool,
+    },
     /// The surface is hidden (SPEC §5.4): remove its placement. Its document
     /// stays; an adapter that keeps the pixels can show it again without them.
     Hide { surface: String },
@@ -265,6 +275,14 @@ pub struct Rect {
 }
 
 pub struct Host {
+    /// Motion is not turned off (motion.rs).
+    motion: bool,
+    /// The terminal draws native cells in a stage (motion/cells.rs).
+    native_cells: bool,
+    /// The cells surfaces (`a=cells`), by name.
+    cells: BTreeMap<String, motion::cells::Cells>,
+    /// Where the terminal's cursor is, where it says.
+    cursor: Option<(u16, u16)>,
     /// The program's last query was answered in 0.13: a session that asked
     /// nothing has none of what 0.13 added.
     asked_013: bool,
@@ -778,6 +796,10 @@ impl Host {
         let css = style::host_css(&config);
         fonts::warm();
         Host {
+            motion: motion::enabled(),
+            native_cells: false,
+            cells: BTreeMap::new(),
+            cursor: None,
             asked_013: false,
             store: net::Store::new(config.resource_quota),
             config,
@@ -868,6 +890,8 @@ impl Host {
             // Local feedback (SPEC §9.11), which a session before 0.12
             // does not have.
             ("feedback", self.v012()),
+            ("motion", self.has_motion()),
+            ("cells", self.has_cells()),
         ];
         Heard {
             cellcss: cellcss(&self.config.metrics),
@@ -1039,6 +1063,7 @@ impl Host {
         if self.menu.on_alt {
             self.menu.alt = None;
             self.areas[1].clear();
+            self.cells_unplaced();
         }
         self.end_gesture();
         self.inlet.lock().pacer.set_screen(alt);
@@ -1161,6 +1186,7 @@ impl Host {
         }
         self.css = css;
         self.config = config;
+        self.cells_resized();
         let owed = self.caps_changed();
         self.owed.extend(owed);
     }
@@ -1387,7 +1413,8 @@ impl Host {
         let now = std::time::Instant::now();
         // Lost surfaces' deletions go out with the next frame's events, and
         // so do the `caps` that settings changed, and the menu.
-        !self.lost.is_empty()
+        self.motion_due(now).is_some_and(|t| t <= now)
+            || !self.lost.is_empty()
             || !self.owed.is_empty()
             || self.moves_due().is_some_and(|t| t <= now)
             || self.inlet.lock().pacer.due_at().is_some_and(|t| t <= now)
@@ -1441,6 +1468,7 @@ impl Host {
                 let plays = if s.unseen { None } else { s.next_frame() };
                 plays.into_iter().chain(rest).chain(wheel)
             })
+            .chain(self.motion_due(now))
             .chain(self.moves_due())
             .chain(self.inlet.lock().pacer.due_at())
             .min()
@@ -1570,6 +1598,7 @@ impl Host {
     /// Every surface goes (`a=del`): what [`Host::reset`] drops, but the
     /// touch areas.
     fn delete_all(&mut self) -> Vec<Effect> {
+        self.cells.clear();
         let names: Vec<String> = self.surfaces.keys().cloned().collect();
         let mut effects: Vec<Effect> = names
             .into_iter()
@@ -1660,7 +1689,7 @@ impl Host {
         out: &mut dyn FnMut(&str, &Frame, &Damage),
         loops: &mut dyn FnMut(&str, &[Handed]) -> bool,
     ) {
-        self.render_dirty_feedback(out, loops, None);
+        self.render_dirty_feedback(out, loops, None, &mut |_| {});
     }
 
     pub(crate) fn render_dirty_feedback(
@@ -1668,6 +1697,7 @@ impl Host {
         out: &mut dyn FnMut(&str, &Frame, &Damage),
         loops: &mut dyn FnMut(&str, &[Handed]) -> bool,
         mut feedback: Option<&mut surface::feedback_layers::Presenter<'_>>,
+        cells: &mut dyn FnMut(motion::cells::CellPose),
     ) {
         // The moves that waited for this frame go with its events.
         self.moves_sent.clear();
@@ -1736,7 +1766,11 @@ impl Host {
         // surface, not the frames of the others after it (Host::recover).
         let mut lost = Vec::new();
         let mut send = Vec::new();
+        self.render_motion(out, cells);
         for (name, s) in self.surfaces.iter_mut() {
+            if s.motion.is_some() {
+                continue;
+            }
             let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // A new frame: a `caret` held back to one a frame (SPEC §9).
                 if let Some(e) = s.new_frame() {
@@ -2195,6 +2229,11 @@ impl Host {
         self.inlet.lock().pacer.pace(effects)
     }
 
+    /// What the program is to hear with the next [`Host::take_events`].
+    pub(crate) fn owe(&mut self, effects: Vec<Effect>) {
+        self.owed.extend(effects);
+    }
+
     /// What paced surfaces and the terminal's stream hold, to write before
     /// anything the embedder writes to the program's input itself: a key's
     /// bytes, a paste, a mouse report (SPEC §9.10).
@@ -2456,6 +2495,16 @@ impl Host {
         if let Err(e) = hotty::host::answer_of(cmd) {
             return Err(("EINVAL", e.detail));
         }
+        // Cells are no document: they are placed, hidden and deleted.
+        if let Some(name) = cmd.get("s")
+            && self.cells.contains_key(name)
+            && !matches!(
+                cmd.action(),
+                "cells" | "doc" | "place" | "hide" | "del" | "ready"
+            )
+        {
+            return Err(("EINVAL", format!("{name} is cells, not a document")));
+        }
         match cmd.action() {
             "q" => {
                 // `v` lists the versions the program speaks, comma-separated
@@ -2469,6 +2518,9 @@ impl Host {
                 };
                 self.version = v;
                 self.asked_013 = v == "0.13";
+                if !self.has_motion() {
+                    self.end_motion();
+                }
                 let mut pacer = self.inlet.lock();
                 pacer.pacer.set_session(self.version);
                 let paced: Vec<String> = self
@@ -2534,6 +2586,15 @@ impl Host {
                 let html = std::str::from_utf8(&cmd.payload)
                     .map_err(|_| ("EINVAL", "payload is not UTF-8".to_string()))?;
                 let detached = cmd.get("d") == Some("1");
+                let source = if self.has_motion() && cmd.get("source").is_some() {
+                    Some(self.motion_source(cmd, &name)?)
+                } else {
+                    None
+                };
+                if self.cells.contains_key(&name) {
+                    self.release_cells(&name);
+                    self.cells.remove(&name);
+                }
                 // A gesture latched to the old document's boxes ends with it.
                 if self.gesture.as_ref().is_some_and(|g| g.on(&name)) {
                     self.gesture = None;
@@ -2603,6 +2664,10 @@ impl Host {
                 // A replaced document keeps its placement: `r=auto` is
                 // measured when placed, not on every change. A backdrop stays
                 // one (hotty 0.6, V6-06): it is the placement's.
+                if let Some((id, c, r)) = source {
+                    s.source_for = Some(id);
+                    s.set_size(c, r);
+                }
                 s.placed = placed;
                 s.backdrop = backdrop;
                 s.window = window;
@@ -2615,7 +2680,9 @@ impl Host {
                 s.hover = hover;
                 s.moving = previous.as_mut().and_then(|o| o.moving.take());
                 s.auto_rows = auto;
-                s.rows = rows;
+                if source.is_none() {
+                    s.rows = rows;
+                }
                 s.created = created;
                 s.settings = self.keys.clone();
                 // `d=1`: detached from the start (SPEC §5.5). Without it, the
@@ -2631,10 +2698,24 @@ impl Host {
             }
             "place" => {
                 let name = surface_name()?.to_string();
+                if self.cells.contains_key(&name) {
+                    let (effect, c, r) = self.place_cells(cmd, &name)?;
+                    effects.push(effect);
+                    let size = vec![("c".into(), c.to_string()), ("r".into(), r.to_string())];
+                    return Ok((size, None));
+                }
+                let plan = if self.has_motion() && cmd.get("motion") == Some("1") {
+                    Some(self.motion_plan(cmd, &name)?)
+                } else {
+                    None
+                };
                 let s = self
                     .surfaces
                     .get_mut(&name)
                     .ok_or(("ENOENT", format!("no surface {name}")))?;
+                if s.source_for.is_some() {
+                    return Err(("EINVAL", "a motion source is not placed".into()));
+                }
                 let cols: u16 = cmd
                     .get("c")
                     .ok_or(("EINVAL", "place needs c=<cols>".to_string()))?
@@ -2675,6 +2756,13 @@ impl Host {
                     for e in s.blur() {
                         effects.push(Effect::Reply(e.encode(&name)));
                     }
+                }
+                match plan {
+                    Some(plan) => s
+                        .motion
+                        .get_or_insert_default()
+                        .install(plan, self.reduced_motion),
+                    None => s.motion = None,
                 }
                 s.backdrop = backdrop;
                 s.set_size(cols, rows);
@@ -2745,6 +2833,16 @@ impl Host {
                 })?;
                 Ok((Vec::new(), Some(hotty::host::hit_body(&hit))))
             }
+            // Cells of the screen as a surface (SPEC §5.6), where the
+            // terminal draws them in a stage.
+            "cells" if self.has_cells() => {
+                let name = surface_name()?.to_string();
+                if !cmd.payload.is_empty() {
+                    return Err(("EINVAL", "a=cells has no body".into()));
+                }
+                effects.extend(self.declare_cells(&name));
+                Ok((Vec::new(), None))
+            }
             "delta" => {
                 let name = surface_name()?.to_string();
                 let s = self
@@ -2798,6 +2896,10 @@ impl Host {
                     return Ok((Vec::new(), None));
                 }
                 match cmd.get("s") {
+                    Some(name) if self.cells.contains_key(name) => {
+                        self.release_cells(name);
+                        self.cells.remove(name);
+                    }
                     Some(name) => {
                         let name = name.to_string();
                         if !self.surfaces.contains_key(&name) {
@@ -2813,6 +2915,10 @@ impl Host {
             }
             "hide" => {
                 let name = surface_name()?.to_string();
+                if self.cells.contains_key(&name) {
+                    self.release_cells(&name);
+                    return Ok((Vec::new(), None));
+                }
                 let placed = self
                     .surfaces
                     .get(&name)
@@ -2830,6 +2936,7 @@ impl Host {
                     .surfaces
                     .get_mut(&name)
                     .ok_or(("ENOENT", format!("no surface {name}")))?;
+                s.motion = None;
                 s.detach();
                 Ok((Vec::new(), None))
             }
@@ -2838,7 +2945,10 @@ impl Host {
             "ready" => {
                 if cmd.get("s").is_some() {
                     let name = surface_name()?;
-                    if !self.surfaces.contains_key(name) && !self.away.contains_key(name) {
+                    if !self.surfaces.contains_key(name)
+                        && !self.away.contains_key(name)
+                        && !self.cells.contains_key(name)
+                    {
                         return Err(("ENOENT", format!("no surface {name}")));
                     }
                 }
@@ -3895,6 +4005,7 @@ impl Host {
         // from what it last heard once the surface is placed again (§9).
         if s.placed {
             s.placed = false;
+            s.motion = None;
             s.window = None;
             s.hidden();
         }
@@ -4192,9 +4303,13 @@ impl Host {
     pub fn takes_pointer(&mut self, surface: &str, x: f32, y: f32) -> bool {
         enter(&mut self.working, surface);
         let scale = self.config.metrics.scale;
-        self.surfaces
-            .get_mut(surface)
-            .is_some_and(|s| !s.backdrop && s.takes_pointer(x / scale, y / scale))
+        self.surfaces.get_mut(surface).is_some_and(|s| {
+            !s.backdrop
+                && match &s.motion {
+                    Some(stage) => !stage.live_cell_at([x / scale, y / scale]),
+                    None => s.takes_pointer(x / scale, y / scale),
+                }
+        })
     }
 
     pub fn cursor(&self, surface: &str) -> Option<&'static str> {

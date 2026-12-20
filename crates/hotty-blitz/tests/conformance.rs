@@ -1596,7 +1596,8 @@ fn protocol_vectors() {
         // hottyterm does, and hotty-blitz sends hover, scrolls, takes touch,
         // drags in steps, takes drop targets, tells `view`, keeps a history
         // for its text fields, takes a touchpad's pinch and how its fingers move,
-        // shows local feedback, and speaks 0.11 as well.
+        // shows local feedback, moves a stage's views, cuts holes for native
+        // cells, and speaks 0.11 as well.
         let has = |r: &Value| {
             matches!(
                 r.as_str(),
@@ -1624,6 +1625,8 @@ fn protocol_vectors() {
                         | "control-click"
                         | "layout"
                         | "feedback"
+                        | "motion"
+                        | "cells"
                 )
             )
         };
@@ -1646,6 +1649,9 @@ fn protocol_vectors() {
         host.set_passthrough(true);
         host.set_counts(true);
         host.set_backdrops(true);
+        // The vectors write nothing that moves the cursor.
+        host.set_native_cells(true);
+        host.set_cursor(0, 0);
         // What a paced surface holds is the same on every host (SPEC §16).
         host.set_pace_window_one(true);
         // Its terminal takes edit commands and shows menus.

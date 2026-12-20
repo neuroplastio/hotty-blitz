@@ -3,6 +3,7 @@
 //! from one thread at a time, and hands it OSC 7279 bodies as its parser
 //! finishes them. Everything the host must do comes back through callbacks.
 
+use crate::motion::cells::CellPose;
 use crate::trace::{self, Arg};
 use crate::{
     Config, CopyKey, Damage, Device, Effect, Host, Metrics, Mods, Phase, PinchInput, PinchPhase,
@@ -82,6 +83,19 @@ pub struct HottyEffects {
     /// viewport, above everything (SPEC §10.7). Its pixels come from
     /// `hotty_host_render`; `remove` hides it.
     pub menu: Option<extern "C" fn(ctx: *mut c_void, surface: *const c_char, cols: u16, rows: u16)>,
+    /// The cells surface `surface` was placed at the cursor (SPEC §5.6),
+    /// given only to a terminal that set `hotty_host_set_native_cells`. It
+    /// has no pixels; with `move_cursor`, the cursor moves as `place` has it
+    /// move for `rows` rows.
+    pub cells: Option<
+        extern "C" fn(
+            ctx: *mut c_void,
+            surface: *const c_char,
+            cols: u16,
+            rows: u16,
+            move_cursor: bool,
+        ),
+    >,
 }
 
 #[repr(C)]
@@ -144,8 +158,14 @@ pub struct HottyHit {
     pub ty: i64,
 }
 
+/// Called during `hotty_host_render`, with its ctx, just before the frame
+/// of a stage that has a hole for native cells.
+pub type CellsFn = extern "C" fn(*mut c_void, *const CellPose);
+
 pub struct HottyHost {
     host: Host,
+    /// Where native cells are drawn (`hotty_host_set_native_cells`).
+    cells: Option<CellsFn>,
     /// Set after a panic the host could not recover from (see `guard`):
     /// it stops doing anything rather than risk running on broken state
     /// inside the terminal.
@@ -324,6 +344,16 @@ fn run_effects(effects: Vec<Effect>, fx: Option<&HottyEffects>) {
                     );
                 }
             }
+            Effect::Cells {
+                surface,
+                cols,
+                rows,
+                move_cursor,
+            } => {
+                if let (Some(f), Ok(name)) = (fx.cells, CString::new(surface)) {
+                    f(fx.ctx, name.as_ptr(), cols, rows, move_cursor);
+                }
+            }
             Effect::Delete { surface } => {
                 if let (Some(f), Ok(name)) = (fx.remove, CString::new(surface)) {
                     f(fx.ctx, name.as_ptr());
@@ -427,6 +457,7 @@ pub unsafe extern "C" fn hotty_host_new(cfg: *const HottyConfig) -> *mut HottyHo
         hit: None,
         loops: None,
         loops_off: None,
+        cells: None,
         feedback: None,
     }))
 }
@@ -661,6 +692,32 @@ pub unsafe extern "C" fn hotty_host_set_feedback_layers(
     })
 }
 
+/// The terminal draws native cells in a motion stage (SPEC §5.6), through
+/// `cb`; without one, as a new host starts, the capabilities say nothing
+/// of `cells`. Such a terminal says where its cursor is before each command
+/// (`hotty_host_set_cursor`).
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_native_cells(h: *mut HottyHost, cb: Option<CellsFn>) {
+    guard_at(h, (), Home::None, |h| {
+        h.cells = cb;
+        let owed = h.host.set_native_cells(cb.is_some());
+        h.host.owe(owed);
+    })
+}
+
+/// The terminal's cursor, its column and row from 0, before a command is
+/// handled.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_cursor(h: *mut HottyHost, col: u16, row: u16) {
+    guard_at(h, (), Home::None, |h| h.host.set_cursor(col, row))
+}
+
 /// Renders every placed surface whose document changed.
 ///
 /// # Safety
@@ -731,6 +788,11 @@ pub unsafe extern "C" fn hotty_host_render(h: *mut HottyHost, ctx: *mut c_void, 
             },
             &mut loops,
             callback.map(|_| &mut present as &mut crate::surface::feedback_layers::Presenter<'_>),
+            &mut |pose| {
+                if let Some(send) = h.cells {
+                    send(ctx, &pose);
+                }
+            },
         );
         trace::span("blitz.render", t0, &[]);
     })
@@ -2207,6 +2269,7 @@ mod tests {
             paste: None,
             edit: None,
             menu: None,
+            cells: None,
         };
         let s = c"x";
         let q = c"a=q:n=1:v=0.11;";
@@ -2401,6 +2464,7 @@ mod tests {
             paste: None,
             edit: None,
             menu: None,
+            cells: None,
         };
         let s = c"x";
         let phase = |p: u32, y: f32| {
@@ -2594,6 +2658,7 @@ mod tests {
             paste: None,
             edit: None,
             menu: None,
+            cells: None,
         };
         let s = c"x";
         let events = |extra: bool| {
@@ -2764,6 +2829,7 @@ mod tests {
             paste: None,
             edit: None,
             menu: None,
+            cells: None,
         };
         let s = c"x";
         let at = |phase: u32, x: f32, time: u32| HottyInput {

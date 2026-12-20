@@ -804,6 +804,7 @@ dependencies = [
  "parley",
  "peniko",
  "png 0.17.16",
+ "rayon",
  "rmp-serde",
  "serde",
  "serde_json",

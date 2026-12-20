@@ -32,6 +32,9 @@ vello_cpu = { version = "0.4", default-features = false, features = ["png", "pol
 base64.workspace = true
 # `Host::inspect`, a debugging view of an element: not a hotty body.
 serde_json.workspace = true
+# A motion plan's body (motion/plan.rs), and drawing a stage in bands.
+serde.workspace = true
+rayon = "1"
 keyboard-types = "0.8"
 # The shared monotonic clock and thread ids of trace.rs's stamps (gov R-22):
 # the version the lockfile already holds.
@@ -57,7 +60,5 @@ rmp-serde.workspace = true
 phase-times = ["blitz-dom/log-phase-times"]
 
 [dev-dependencies]
-# Bodies a test writes by hand, as a program would send them.
-serde.workspace = true
 # An APNG for the tests (`image` writes their GIFs).
 png.workspace = true

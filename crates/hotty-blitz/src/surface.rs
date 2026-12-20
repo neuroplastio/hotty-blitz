@@ -240,6 +240,10 @@ pub(crate) struct Surface {
     pub rows: u16,
     pub auto_rows: bool,
     pub placed: bool,
+    /// The plan of a stage (motion.rs), while it is placed as one.
+    pub motion: Option<Box<crate::motion::Stage>>,
+    /// The document of the stage it is a source of, whatever placed that.
+    pub source_for: Option<usize>,
     /// Placed where nobody sees it (`Host::set_seen`): scrolled out of the
     /// terminal's view, or in a window that is hidden. What plays on it
     /// (CSS animations and transitions, animated images, a caret, fading
@@ -1115,6 +1119,8 @@ impl Surface {
             rows,
             auto_rows: false,
             placed: false,
+            motion: None,
+            source_for: None,
             unseen: false,
             presses: false,
             backdrop: false,

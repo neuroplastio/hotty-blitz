@@ -236,7 +236,8 @@ impl Shim {
                 Effect::Paste => {}
                 // The polyfill takes no edit commands and shows no menu
                 // (Host::set_keys).
-                Effect::Edit(_) | Effect::Menu { .. } => {}
+                // It draws no native cells (Host::set_native_cells) either.
+                Effect::Edit(_) | Effect::Menu { .. } | Effect::Cells { .. } => {}
             }
         }
     }

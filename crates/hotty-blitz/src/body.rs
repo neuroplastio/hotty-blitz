@@ -188,6 +188,16 @@ pub enum Detail {
         text: Option<String>,
         times: u32,
     },
+    /// `motion` (§9.12): an action the user committed to on a stage, how far
+    /// the gesture went, what it was dropped on, and the camera.
+    Motion {
+        rev: i64,
+        travel: [f64; 2],
+        drop: String,
+        camera: [f64; 3],
+    },
+    /// `camera` (§9.12): where the user took a stage's camera.
+    Camera { rev: i64, camera: [f64; 3] },
     /// `caps` (§9): the capabilities that changed, as the capabilities
     /// have them; one that became absent as its type's empty value.
     Caps(hotty::Caps),
@@ -477,6 +487,21 @@ pub fn event(
                 has_text: text.is_some(),
                 times: *times,
             })
+        }
+        Detail::Motion {
+            rev,
+            travel,
+            drop,
+            camera,
+        } => {
+            e.rev = Some(*rev);
+            e.travel = Some(vec2(*travel));
+            e.drop = Some(drop.clone());
+            e.camera = Some(*camera);
+        }
+        Detail::Camera { rev, camera } => {
+            e.rev = Some(*rev);
+            e.camera = Some(*camera);
         }
         Detail::Caps(c) => e.changed = Some(c.clone()),
     }
