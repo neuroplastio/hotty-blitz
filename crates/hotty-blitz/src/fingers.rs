@@ -1550,6 +1550,13 @@ impl Host {
         precise: bool,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
+        // Once, before anything counts it: what the host shows and what the
+        // program hears are the same.
+        let gain = match self.surfaces.get(surface) {
+            Some(s) if precise && !mods.ctrl => s.pan_gain(target),
+            _ => 1.0,
+        };
+        let (dx, dy) = (dx * gain, dy * gain);
         if self.wheel_sum.as_ref().is_some_and(|w| {
             w.surface != surface || w.target != target || w.mods != mods || w.precise != precise
         }) {

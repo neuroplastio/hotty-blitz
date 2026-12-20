@@ -42,9 +42,11 @@ impl Surface {
             let inks = self
                 .doc
                 .get_node(node)
-                .is_some_and(|n| n.attr(LocalName::from("data-ink")).is_some());
-            if inks {
-                part.ink = Some(Ink::new(&self.doc, node, at));
+                .and_then(|n| n.attr(LocalName::from("data-ink")))
+                .map(|ink| self.v013 && ink == "variable");
+            if let Some(variable) = inks {
+                let pressed = variable.then(|| d.motion.press());
+                part.ink = Some(Ink::new(&self.doc, node, at, pressed));
             }
             self.feedback.parts.push(part);
         }
@@ -376,6 +378,21 @@ impl Surface {
             .and_then(|n| self.doc.get_node(n))
             .and_then(|n| n.attr(LocalName::from("data-wheel")))?;
         wheel_words(value)
+    }
+
+    /// What `data-pan-gain` of the element with id `id` makes of the plain
+    /// wheel of a device that scrolls by pixels (SPEC §9.11): 1 in a session
+    /// before 0.13, and where the host does not move the element.
+    pub(crate) fn pan_gain(&self, id: &str) -> f64 {
+        if !self.v013 || !self.local() || !self.wheel_moves(id) {
+            return 1.0;
+        }
+        self.doc
+            .get_element_by_id(id)
+            .and_then(|n| self.doc.get_node(n))
+            .and_then(|n| n.attr(LocalName::from("data-pan-gain")))
+            .and_then(gain)
+            .unwrap_or(1.0)
     }
 
     /// A wheel of `by` CSS pixels at `at` over the element with id
@@ -779,6 +796,13 @@ fn wheel_words(value: &str) -> Option<bool> {
         (Some("hold"), None) => Some(true),
         _ => None,
     }
+}
+
+/// A `data-pan-gain`: a decimal from 0.1 to 10.
+fn gain(value: &str) -> Option<f64> {
+    let decimal = value.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let gain: f64 = value.parse().ok().filter(|_| decimal)?;
+    (0.1..=10.0).contains(&gain).then_some(gain)
 }
 
 /// How far past a limit a ratio is, 1 where only rounding says it is.

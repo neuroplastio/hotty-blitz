@@ -1934,7 +1934,7 @@ impl Host {
         self.costs.insert(name.to_string(), b.cost);
         self.own_renderers.insert(name.to_string(), b.renderers);
         let mut surface = b.surface;
-        surface.v012 = self.v012();
+        (surface.v012, surface.v013) = (self.v012(), self.v013());
         // What changed while it was away (Host::set_pointers).
         surface.set_media(self.media());
         self.surfaces.insert(name.to_string(), surface);
@@ -2485,9 +2485,9 @@ impl Host {
                 }
                 // Each query starts the session's `pointer` again (SPEC §9).
                 self.pointer_heard = Some(None);
-                let v012 = self.v012();
+                let (v012, v013) = (self.v012(), self.v013());
                 for s in self.surfaces.values_mut() {
-                    s.v012 = v012;
+                    (s.v012, s.v013) = (v012, v013);
                 }
                 let now = self.snapshot();
                 self.heard = Some(now.clone());
@@ -2606,7 +2606,7 @@ impl Host {
                 s.placed = placed;
                 s.backdrop = backdrop;
                 s.window = window;
-                s.v012 = self.v012();
+                (s.v012, s.v013) = (self.v012(), self.v013());
                 s.paced = self.inlet.lock().pacer.paced(&name);
                 s.presses = presses;
                 s.fit = fit;

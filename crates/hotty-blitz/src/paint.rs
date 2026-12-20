@@ -1290,11 +1290,16 @@ impl RootBars {
     /// scene.
     pub(crate) fn paint(&self, scene: &mut impl PaintScene, transform: Affine) {
         for ink in &self.ink {
-            let line = Stroke::new(ink.width)
-                .with_caps(kurbo::Cap::Round)
-                .with_join(kurbo::Join::Round);
             scene.push_clip_layer(Fill::NonZero, transform, &ink.clip);
-            scene.stroke(&line, transform, ink.color, None, &ink.path);
+            match ink.width {
+                Some(width) => {
+                    let line = Stroke::new(width)
+                        .with_caps(kurbo::Cap::Round)
+                        .with_join(kurbo::Join::Round);
+                    scene.stroke(&line, transform, ink.color, None, &ink.path);
+                }
+                None => scene.fill(Fill::NonZero, transform, ink.color, None, &ink.path),
+            }
             scene.pop_layer();
         }
         for t in &self.shapes {

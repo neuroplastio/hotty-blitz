@@ -393,6 +393,8 @@ pub(crate) struct Surface {
     /// The session is 0.12's: before it there is no local feedback, and
     /// no `view` while something moves or ahead of it.
     pub v012: bool,
+    /// The session asked for 0.13.
+    pub v013: bool,
     /// A touch's tap is being passed as a press and a release
     /// (Host::touch): its press starts no drag (SPEC §9.1).
     pub tapping: bool,
@@ -1186,6 +1188,7 @@ impl Surface {
             finger: None,
             parked: Vec::new(),
             v012: true,
+            v013: false,
             tapping: false,
             hold_press: false,
             pointer_at: None,

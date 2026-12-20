@@ -7,8 +7,8 @@ use common::{body, delta_cmd};
 use hotty::Message;
 use hotty::host::{Output, Splitter};
 use hotty_blitz::{
-    Config, Device, Effect, Host, Metrics, Mods, PointerKind, ScrollInput, ScrollPhase, ScrollUnit,
-    TouchPhase,
+    Config, Device, Effect, Host, Metrics, Mods, Phase, PointerInput, PointerKind, ScrollInput,
+    ScrollPhase, ScrollUnit, TouchPhase,
 };
 
 fn host() -> Host {
@@ -28,8 +28,13 @@ fn cmd(pairs: &[(&str, &str)], payload: &str) -> Message {
 
 /// Surface `x`, 40 by 8 cells, showing `doc`, paced.
 fn placed(doc: &str) -> Host {
+    placed_in("0.12", doc)
+}
+
+/// [`placed`] in a session of version `v`.
+fn placed_in(v: &str, doc: &str) -> Host {
     let mut h = host();
-    let q = cmd(&[("a", "q"), ("n", "1"), ("v", "0.12")], "");
+    let q = cmd(&[("a", "q"), ("n", "1"), ("v", v)], "");
     let fx = h.handle(&q);
     h.pace(fx);
     h.handle(&cmd(&[("a", "doc"), ("s", "x"), ("scroll", "3")], doc));
@@ -330,4 +335,98 @@ fn a_held_fingers_pan_snaps_only_after_the_lift() {
     );
     events(&mut h, end.effects);
     assert_eq!(offset(&h), 200.0);
+}
+
+/// How many pixels the ink of a stroke left to right covers in column `x`.
+fn inked(v: &str, ink: &str, pressures: [f32; 2]) -> [usize; 2] {
+    let mut h = placed_in(
+        v,
+        &format!(
+            "<style>body{{margin:0;background:#000}}
+             #pad{{width:400px;height:160px;--hotty-ink:20px #fff}}</style>
+             <div id=pad data-on=drag data-ink='{ink}'></div>"
+        ),
+    );
+    events(&mut h, Vec::new());
+    for (i, phase) in [Phase::Down, Phase::Move, Phase::Move]
+        .into_iter()
+        .enumerate()
+    {
+        let out = h.input(
+            Some("x"),
+            &PointerInput {
+                device: Device::Pen,
+                phase,
+                x: 50.0 + 150.0 * i as f32,
+                y: 80.0,
+                time: Some(1000 + 10 * i as u32),
+                pressure: Some(pressures[i.min(1)]),
+                ..PointerInput::default()
+            },
+        );
+        events(&mut h, out.effects);
+    }
+    assert_eq!(unlike_a_full_paint(&mut h), 0);
+    let f = h.frame("x").unwrap();
+    [50, 300].map(|x| {
+        (0..f.height)
+            .filter(|y| f.rgba[(4 * (y * f.width + x)) as usize] > 127)
+            .count()
+    })
+}
+
+#[test]
+fn variable_ink_is_as_wide_as_the_pen_presses() {
+    let [start, end] = inked("0.13", "variable", [0.0, 1.0]);
+    assert!((4..=6).contains(&start), "{start}");
+    assert!((19..=21).contains(&end), "{end}");
+    // Any other value is constant ink, as every one is before 0.13.
+    for (v, ink) in [("0.13", ""), ("0.13", "wide"), ("0.12", "variable")] {
+        let [start, end] = inked(v, ink, [0.0, 1.0]);
+        assert!((19..=21).contains(&start) && start == end, "{v} {ink}");
+    }
+}
+
+#[test]
+fn a_pan_gain_is_a_decimal_from_a_tenth_to_ten() {
+    let pan = |v: &str, gain: &str, precise: bool| {
+        let mut h = placed_in(
+            v,
+            &format!(
+                "<style>body{{margin:0}}#m{{width:400px;height:160px}}</style>
+                 <div id=m data-on=wheel data-wheel=move data-pan-gain='{gain}'></div>"
+            ),
+        );
+        events(&mut h, Vec::new());
+        let out = h.scroll(
+            "x",
+            &ScrollInput {
+                x: 50.0,
+                y: 50.0,
+                dy: 8.0,
+                unit: ScrollUnit::Pixels,
+                precise,
+                ..ScrollInput::default()
+            },
+        );
+        let mut sent = events(&mut h, out.effects);
+        // It waits for the answer to the event before it.
+        let fx = h.handle(&cmd(&[("a", "ready"), ("s", "x"), ("ack", "1")], ""));
+        sent.extend(events(&mut h, fx));
+        let wheel = sent.iter().find(|m| m.get("e") == Some("wheel")).unwrap();
+        let shown = h.computed_style("x", "#m", "--hotty-translate-y", false);
+        (body(&wheel.payload)["dy"].as_f64().unwrap(), shown)
+    };
+    let (plain, at) = pan("0.13", "", true);
+    for (gain, by) in [("2", 2.0), ("0.1", 0.1), ("10", 10.0), (".5", 0.5)] {
+        let (dy, shown) = pan("0.13", gain, true);
+        assert!((dy - plain * by).abs() < 1e-3, "{gain}: {dy}");
+        let (shown, at): (f64, f64) = (shown.parse().unwrap(), at.parse().unwrap());
+        assert!((shown - at * by).abs() < 1e-2, "{gain}: {shown}");
+    }
+    for gain in ["0", "0.09", "10.1", "-2", "+2", "2px", "1e0", "nan", "inf"] {
+        assert_eq!(pan("0.13", gain, true), (plain, at.clone()), "{gain}");
+    }
+    assert_eq!(pan("0.12", "2", true), (plain, at));
+    assert_eq!(pan("0.13", "2", false), pan("0.13", "", false));
 }

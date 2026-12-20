@@ -29,6 +29,11 @@ impl Motion {
         }
     }
 
+    /// The press the drag began with.
+    pub fn press(&self) -> Stamp {
+        self.press
+    }
+
     fn now(&self) -> i64 {
         input::stamp().ms_since(&self.press)
     }
