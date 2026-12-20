@@ -395,6 +395,8 @@ pub struct Host {
     /// Surfaces rendering on threads of their own (away.rs), out of
     /// `surfaces` until they are back.
     away: BTreeMap<String, away::Away>,
+    /// The embedder accepts two independently positioned textures (v3).
+    pane_layers: bool,
     /// The embedder plays loops itself (`set_hand_over`).
     hand_over: bool,
     /// The surfaces whose loops it plays now: a surface replaced under the
@@ -806,6 +808,7 @@ impl Host {
             css,
             surfaces: BTreeMap::new(),
             away: BTreeMap::new(),
+            pane_layers: false,
             hand_over: false,
             handed: BTreeSet::new(),
             inlet: inlet::Shared::new(MAX_COMMAND_BYTES),
@@ -1799,6 +1802,16 @@ impl Host {
                     loops(name, &[]);
                 }
                 let moving = scrolling(&self.gesture, name, now);
+                if self.pane_layers
+                    && !took_off
+                    && let Some(present) = feedback.as_deref_mut()
+                    && s.present_panes(&mut self.renderers, moving, &mut |u| present(name, u))
+                {
+                    ready.retain(|(n, _, _)| n != name);
+                    finish_events(&mut self.owed, &mut self.fits, &mut self.views, name, s);
+                    return;
+                }
+                s.drop_panes();
                 if s.has_feedback_scene() {
                     if let Some(present) = feedback.as_deref_mut()
                         && s.present_feedback(&mut self.renderers, moving, &mut |u| {

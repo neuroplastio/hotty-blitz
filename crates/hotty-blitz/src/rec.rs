@@ -671,6 +671,20 @@ impl Partition {
         })
     }
 
+    /// Two passes over the same scene must agree on every command.
+    /// No intervening paint may be lost when we use just three textures.
+    pub(crate) fn followed_by(&self, next: &Self) -> bool {
+        // Bound the command list kept between frames as well as the
+        // texture budget enforced by the presenter.
+        self.recording.cmds.len() <= 65_536
+            && self.recording.glyphs.len() <= 262_144
+            && self.moving.end == next.moving.start
+            && self.same_fixed_clip(next)
+            && self.recording.cmds.len() == next.recording.cmds.len()
+            && (0..self.recording.cmds.len())
+                .all(|i| self.recording.command_eq(i, &next.recording, i))
+    }
+
     pub(crate) fn same_fixed_clip(&self, other: &Self) -> bool {
         self.clip == other.clip
             && self.fixed_clips.len() == other.fixed_clips.len()

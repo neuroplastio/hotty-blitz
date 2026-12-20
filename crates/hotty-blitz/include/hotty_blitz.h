@@ -218,9 +218,9 @@ void hotty_host_set_cursor(hotty_host *h, uint16_t col, uint16_t row);
 /* Optional feedback layers within one placed surface. A host that never
  * registers this capability continues to receive ordinary flat frames.
  * Register once for the lifetime of the presenter, or unregister with NULL.
- * Versions 1 and 2 are supported. An unsupported version returns false
+ * Versions 1 through 3 are supported. An unsupported version returns false
  * and leaves the presenter unchanged. */
-#define HOTTY_FEEDBACK_VERSION 2u
+#define HOTTY_FEEDBACK_VERSION 3u
 #define HOTTY_FEEDBACK_PROMOTE 1u
 #define HOTTY_FEEDBACK_POSE 2u
 #define HOTTY_FEEDBACK_TILES 3u
@@ -233,6 +233,7 @@ typedef struct {
   const hotty_rect *damage;
   size_t nrects;
 } hotty_feedback_damage;
+typedef struct { float x, y; } hotty_feedback_pane;
 typedef struct {
   size_t size;
   uint64_t generation, sequence;
@@ -246,6 +247,12 @@ typedef struct {
   /* Available with registration version 2. */
   uint32_t changed_runs; /* bit by run index, for PATCH_RUNS */
   hotty_feedback_damage run_damage[3];
+  /* Version 3. Zero for the ordinary single mover. With two panes,
+   * PROMOTE supplies a fixed background and two full-size images in
+   * paint order. PROMOTE and POSE position runs 1 and 2 independently
+   * in fractional device pixels, clipped to the surface. No patches. */
+  uint32_t pane_count;
+  hotty_feedback_pane panes[2];
 } hotty_feedback_update;
 /* Called during render with its ctx. All pointers are borrowed for this
  * call only. PROMOTE installs a new generation and all its nonempty runs.

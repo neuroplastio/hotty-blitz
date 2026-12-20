@@ -2645,6 +2645,7 @@ impl Surface {
     /// The surface is hidden (SPEC §5.4): `view` stops, and goes on from
     /// what the program last heard once it is placed again (§9.5).
     pub fn hidden(&mut self) {
+        self.drop_panes();
         self.view_event = None;
         self.view_due = false;
     }
@@ -2937,6 +2938,9 @@ impl Surface {
         self.fix_focus(false);
         // A morph may have put another node under an id the host shows on.
         self.end_layer_delta(scene);
+        if first.is_none() {
+            self.note_panes(ops);
+        }
         first.map_or(Ok(()), Err)
     }
 

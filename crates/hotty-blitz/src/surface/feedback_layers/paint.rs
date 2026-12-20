@@ -37,11 +37,11 @@ pub(super) struct Backing {
     commands: Partition,
 }
 
-fn viewport((w, h): (u32, u32)) -> KRect {
+pub(super) fn viewport((w, h): (u32, u32)) -> KRect {
     KRect::new(0.0, 0.0, f64::from(w), f64::from(h))
 }
 
-fn record(
+pub(super) fn record(
     doc: &BaseDocument,
     renderers: &mut Renderers,
     mover: NodeId,
@@ -125,7 +125,12 @@ fn raster_run(
     );
 }
 
-fn backing_frame(renderers: &mut Renderers, commands: &Partition, run: Run, view: KRect) -> Frame {
+pub(super) fn backing_frame(
+    renderers: &mut Renderers,
+    commands: &Partition,
+    run: Run,
+    view: KRect,
+) -> Frame {
     if !commands.has_ink(run, view) {
         return empty_frame((0, 0));
     }

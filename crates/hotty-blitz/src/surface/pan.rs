@@ -1167,7 +1167,7 @@ fn scrolls(styles: &ComputedValues) -> bool {
 
 /// Whether the element's subtree is drawn as a group: an opacity, a
 /// filter, a blend, a mask or a clip of its own.
-fn has_effects(styles: &ComputedValues) -> bool {
+pub(super) fn has_effects(styles: &ComputedValues) -> bool {
     use style::values::computed::basic_shape::ClipPath;
     let e = styles.get_effects();
     e.opacity != 1.0

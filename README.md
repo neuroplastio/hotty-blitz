@@ -64,6 +64,21 @@ interaction. [hottyterm](https://github.com/neuroplastio/hottyterm) does
 exactly that; install it with `brew install --cask neuroplastio/tap/hottyterm`
 (macOS on Apple silicon) or the AUR's `hottyterm-bin` (Arch on x86_64).
 
+### Retained pane textures
+
+A GTK presenter can request version 3 of `hotty_host_set_feedback_layers`
+in [the C header](crates/hotty-blitz/include/hotty_blitz.h). Two style
+updates translating adjacent, clipped, surface-sized siblings can then
+reuse one background and two pane textures. The first update supplies
+pixels. Later updates send absolute positions in device pixels, including
+fractions. Reversing a swipe needs no new backing.
+
+Blitz resolves the actual document for input and compares the paint
+commands with both panes at the origin. A changed image, unsupported
+effect, different geometry or rejected update returns to a full frame.
+Versions 1 and 2 retain their existing layouts and behavior. The Hotty
+wire protocol and its advertised capabilities are unchanged.
+
 ## Reading the wire
 
 A host's replies and events carry msgpack bodies (SPEC §3.3), in base64,

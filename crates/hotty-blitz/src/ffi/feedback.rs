@@ -3,7 +3,7 @@
 
 use super::{HottyRect, rect};
 use crate::surface::Frame;
-use crate::surface::feedback_layers::{LayerContent, LayerUpdate};
+use crate::surface::feedback_layers::{LayerContent, LayerUpdate, Pane};
 use std::ffi::{CString, c_char, c_void};
 
 #[repr(C)]
@@ -55,6 +55,8 @@ pub struct Update {
     nrects: usize,
     changed_runs: u32,
     run_damage: [RunDamage; 3],
+    pane_count: u32,
+    panes: [Pane; 2],
 }
 
 pub type Callback = extern "C" fn(*mut c_void, *const c_char, *const Update) -> bool;
@@ -66,6 +68,9 @@ pub(super) fn send(
     name: &str,
     update: LayerUpdate<'_>,
 ) -> bool {
+    if update.panes.is_some() && version < 3 {
+        return false;
+    }
     let Ok(name) = CString::new(name) else {
         return false;
     };
@@ -111,9 +116,13 @@ pub(super) fn send(
         &Update {
             size: if version == 1 {
                 std::mem::offset_of!(Update, changed_runs)
+            } else if version == 2 {
+                std::mem::offset_of!(Update, pane_count)
             } else {
                 std::mem::size_of::<Update>()
             },
+            pane_count: if update.panes.is_some() { 2 } else { 0 },
+            panes: update.panes.unwrap_or_default(),
             generation: update.generation,
             sequence: update.sequence,
             kind,

@@ -25,6 +25,7 @@ enum Change {
 #[derive(Default)]
 struct Presenter {
     change: Option<Change>,
+    panes: Option<[super::super::Pane; 2]>,
     decline: bool,
     attempted: bool,
     flat: Vec<u8>,
@@ -99,6 +100,7 @@ impl Presenter {
             assert_eq!(self.origin, update.origin);
         }
         self.clip = Some(update.clip);
+        self.panes = update.panes;
         self.origin = update.origin;
         self.offset = update.offset;
         self.generation = update.generation;
@@ -672,4 +674,78 @@ fn a_reflected_ancestor_retires_device_axis_motion() {
     presenter.render(&mut host, change);
     assert_eq!(presenter.change, Some(Change::Flat));
     assert!(!host.surfaces[SURFACE].has_feedback_scene());
+}
+
+#[test]
+fn pane_pair_reuses_pixels_and_falls_back_atomically() {
+    let doc = "<style>body{margin:0;background:white}div{position:absolute;inset:0;overflow:hidden}#a{background:red}#b{background:blue}</style><div id=a></div><div id=b></div>";
+    let mut host = placed(2., doc);
+    host.pane_layers = true;
+    let mut screen = Presenter::default();
+    screen.render(&mut host, vec![]);
+    let mut step = |screen: &mut Presenter, dy: f32, extra: &str| {
+        let effects = answer_delta(
+            &mut host,
+            json!([
+                {"op":"attr","t":"a","k":"style","v":format!("transform:translateY({dy}px);{extra}")},
+                {"op":"attr","t":"b","k":"style","v":format!("transform:translateY({}px)",dy-240.)}
+            ]),
+        );
+        screen.render(&mut host, effects);
+        screen.change.take()
+    };
+    assert_eq!(step(&mut screen, 20., ""), Some(Change::Promote));
+    assert_eq!(step(&mut screen, 100.25, ""), Some(Change::Pose));
+    assert_eq!(screen.panes.unwrap().map(|p| p.y), [200.5, -279.5]);
+    assert_eq!(step(&mut screen, 10., ""), Some(Change::Pose));
+    assert_eq!(
+        step(&mut screen, 30., "background:green"),
+        Some(Change::Flat)
+    );
+    assert_eq!(step(&mut screen, 35., ""), Some(Change::Promote));
+    screen.decline = true;
+    assert_eq!(step(&mut screen, 40., ""), Some(Change::Flat));
+    assert!(screen.attempted);
+    assert_eq!(&screen.flat[0..4], &[0, 0, 255, 255]);
+    assert_eq!(&screen.flat[800 * 4 * 81..][..4], &[255, 0, 0, 255]);
+}
+
+#[test]
+fn panes_restore_hit_geometry_and_flat_pixels() {
+    let doc = "<style>body{margin:0}div{position:absolute;inset:0;overflow:hidden}#a{background:red}#b{background:blue}</style><div id=a></div><div id=b></div>";
+    let changes = json!([
+        {"op":"attr","t":"a","k":"style","v":"transform:translateX(-150px)"},
+        {"op":"attr","t":"b","k":"style","v":"transform:translateX(250px)"}
+    ]);
+    let mut full = placed(1., doc);
+    let mut flat = Presenter::default();
+    let effects = answer_delta(&mut full, changes.clone());
+    flat.render(&mut full, effects);
+    assert!(!flat.attempted);
+    let mut layered = placed(1., doc);
+    layered.pane_layers = true;
+    let mut presenter = Presenter::default();
+    let effects = answer_delta(&mut layered, changes.clone());
+    presenter.render(&mut layered, effects);
+    assert_eq!(presenter.change, Some(Change::Promote));
+    assert_hit(&layered, &full, (249., 100.), Some("a"));
+    assert_hit(&layered, &full, (251., 100.), Some("b"));
+    layered.redeliver(SURFACE);
+    presenter.render(&mut layered, vec![]);
+    assert_eq!(presenter.change, Some(Change::Flat));
+    assert_eq!(presenter.flat, flat.flat);
+
+    for extra in [
+        "#a{overflow:visible}",
+        "#b{width:50%}",
+        "body{opacity:0.5}",
+        "aside{position:absolute;inset:0;z-index:2;background:yellow}",
+    ] {
+        let mut host = placed(1., &format!("{doc}<aside></aside><style>{extra}</style>"));
+        host.pane_layers = true;
+        let effects = answer_delta(&mut host, changes.clone());
+        presenter.render(&mut host, effects);
+        assert_eq!(presenter.change, Some(Change::Flat), "{extra}");
+        assert!(!presenter.attempted, "{extra}");
+    }
 }

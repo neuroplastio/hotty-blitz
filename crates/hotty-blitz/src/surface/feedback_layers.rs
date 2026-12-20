@@ -2,6 +2,8 @@
 //! the scale of the backing. Input and the presenter share the same pose.
 
 mod binding;
+mod panes;
+pub(crate) use panes::Pane;
 mod paint;
 #[cfg(test)]
 mod tests;
@@ -39,6 +41,7 @@ pub(crate) struct LayerUpdate<'a> {
     pub origin: (i32, i32),
     pub offset: (i32, i32),
     pub clip: Rect,
+    pub panes: Option<[Pane; 2]>,
     pub content: LayerContent<'a>,
 }
 
@@ -48,6 +51,8 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub(super) struct Presentation {
+    pair: Option<Box<panes::Pair>>,
+    candidates: Option<[NodeId; 2]>,
     scene: Option<Scene>,
     change: Change,
     /// Retry after this hold ends or changes, not on every ineligible move.
@@ -68,6 +73,7 @@ enum Change {
 
 impl Presentation {
     pub(super) fn document_changed(&mut self) {
+        self.candidates = None;
         self.change = Change::Document;
     }
 }
@@ -355,6 +361,7 @@ impl Scene {
             origin: self.backing.origin,
             offset: self.offset,
             clip: self.backing.clip,
+            panes: None,
             content,
         }
     }

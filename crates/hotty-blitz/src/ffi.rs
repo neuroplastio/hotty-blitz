@@ -656,7 +656,8 @@ pub unsafe extern "C" fn hotty_host_redeliver(h: *mut HottyHost, surface: *const
 }
 
 /// Register the optional intra-surface presenter. Version 2 additionally
-/// accepts damage for any of the runs. A NULL callback returns to flat frames.
+/// accepts damage for any of the runs. Version 3 adds two translated panes.
+/// A NULL callback returns to flat frames.
 ///
 /// # Safety
 /// `h` must be valid. The callback has the lifetime and borrowing rules
@@ -667,7 +668,7 @@ pub unsafe extern "C" fn hotty_host_set_feedback_layers(
     version: u32,
     callback: Option<feedback::Callback>,
 ) -> bool {
-    if !matches!(version, 1 | 2) {
+    if !matches!(version, 1..=3) {
         return false;
     }
     guard(h, false, |h| {
@@ -680,9 +681,11 @@ pub unsafe extern "C" fn hotty_host_set_feedback_layers(
         };
         if changed {
             for surface in h.host.surfaces.values_mut() {
+                surface.drop_panes();
                 surface.materialize_layer();
             }
         }
+        h.host.pane_layers = version == 3 && callback.is_some();
         h.feedback = callback.map(|f| (version, f));
         trace::instant(
             "blitz.feedback.capability",
@@ -2580,10 +2583,11 @@ mod tests {
         let h = surfaces(&["a"]);
         unsafe {
             assert!((*h).feedback.is_none());
-            assert!(!hotty_host_set_feedback_layers(h, 3, Some(decline)));
+            assert!(!hotty_host_set_feedback_layers(h, 4, Some(decline)));
             assert!((*h).feedback.is_none());
             assert!(hotty_host_set_feedback_layers(h, 1, Some(decline)));
             assert!(hotty_host_set_feedback_layers(h, 2, Some(decline)));
+            assert!(hotty_host_set_feedback_layers(h, 3, Some(decline)));
             assert!(!hotty_host_set_feedback_layers(h, 0, None));
             assert!((*h).feedback.is_some());
             assert!(hotty_host_set_feedback_layers(h, 1, None));
