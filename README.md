@@ -10,21 +10,23 @@ host and program shares:
 
 | crate | what |
 | --- | --- |
-| `crates/hotty-blitz` | the host of hotty 0.12 (and 0.11): surfaces, deltas and morph, `cid:` resources and the network policy (animated GIF, APNG and WebP play, and CSS animations and transitions run; an infinite one, once seen through its period, plays from memory with nothing restyled or painted, and one whose period shows nothing at all asks for no frames), damage-proportional rendering into a caller's buffer, input and events (their bodies msgpack), and a **C ABI** (`include/hotty_blitz.h`) for terminals to link |
+| `crates/hotty-blitz` | the host of hotty 0.13 (and 0.12 and 0.11): surfaces, deltas and morph, `cid:` resources and the network policy (animated GIF, APNG and WebP play, and CSS animations and transitions run; an infinite one, once seen through its period, plays from memory with nothing restyled or painted, and one whose period shows nothing at all asks for no frames), damage-proportional rendering into a caller's buffer, input and events (their bodies msgpack), and a **C ABI** (`include/hotty_blitz.h`) for terminals to link |
 | `crates/hotty` | the `hotty` CLI (package `hotty-cli`): `render` and `show` a page, `run` (the kitty graphics polyfill), `send`, `dump`, `replay`, `bench`, `css` |
 | [`mods/`](mods/) | our patches on Blitz, parley (its text layout), vello_cpu (its renderer), glifo (vello_cpu's glyph renderer) and Stylo (its style engine), one set each, every patch with a page on what it changes, why we carry it and whether upstream might want it (gov P-7; neuroplast.io/modding lists them) |
 
-The host speaks hotty 0.12, and 0.11 as well (SPEC §15, HOST.md §5). It
-answers a query listing either (`a=q:n=1:v=0.11,0.12`, SPEC §4) in the
-highest version the two share, and speaks that version until the session
+The host speaks hotty 0.13, and 0.12 and 0.11 as well (SPEC §15, HOST.md §5). It
+answers a query listing any of them (`a=q:n=1:v=0.11,0.12,0.13`, SPEC §4) in the
+highest version both share, and speaks that version until the session
 ends. Other queries, one with no `v` too, get `EVERSION`, its detail
-`0.11,0.12`. A 0.11 session hears what 0.11 sends: no local feedback, none
+`0.11,0.12,0.13`. A 0.11 session hears what 0.11 sends: no local feedback, none
 of 0.12's fields, a gesture's `angle` for its `rotation`, `view` only once
 a scroll rests, and no `data-view-margin`. The media features of §8 follow
-the device in either.
+the device in each. Only a program that asked for 0.13 has
+[motion stages and native cells](docs/motion.md), variable ink and
+`data-pan-gain`.
 
-0.12.x speaks hotty 0.12 and 0.11; the patch number is this repository's own.
-The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.12.4"`.
+0.13.x speaks hotty 0.13, 0.12 and 0.11; the patch number is this repository's own.
+The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.13.0"`.
 
 A program can scroll with a `scroll` delta op, by the steps a bound key
 would take from its target, or from the root without one. `a=hit` asks
@@ -42,7 +44,7 @@ tracking modes to `hotty_host_set_scroll_modes` for scroll chaining.
 ## Try it
 
 Needs [mise](https://mise.jdx.dev) and a checkout of `neuroplastio/hotty`
-next to this repository (or `HOTTY_DIR`) with the 0.12 conformance vectors.
+next to this repository (or `HOTTY_DIR`) with the 0.13 conformance vectors.
 
 ```
 mise install && make release       # also patches Blitz at ../blitz, parley at ../parley, vello_cpu at ../vello_cpu, glifo at ../glifo and Stylo at ../stylo
@@ -73,7 +75,7 @@ then its body as JSON with each value's type in sight, or what a program
 sent as its text.
 
 ```
-a=ok:n=1:re=q  {"v": "0.12", "cellcss": {"w": 10.0, "h": 21.0}, "scale": 2.0, …}
+a=ok:n=1:re=q  {"v": "0.13", "cellcss": {"w": 10.0, "h": 21.0}, "scale": 2.0, …}
 a=delta:s=form:q=2  {"ops": [{"op": "text", "t": "status", "v": "saved ✓"}]}
 a=ev:s=form:e=fit  {"r": 3}
 ```
@@ -231,7 +233,7 @@ rounds a surface keeps out is HOST.md §6's estimate; `HOTTY_TRACE` stamps
 
 ### Local feedback
 
-On a paced surface of a 0.12 session the host moves some things itself
+On a paced surface of a 0.12 or 0.13 session the host moves some things itself
 until the program's answer, the feature `feedback`
 ([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md)):
 
@@ -241,12 +243,22 @@ until the program's answer, the feature `feedback`
 | `data-wheel="move hold"` | holds the wheel's moves as a drag's, until `wheelend`'s answer |
 | `data-release` | settles or coasts it when it is let go |
 | `data-zoom` | bounds and snaps its scale |
-| `data-ink` | draws the stroke under the pointer |
+| `data-ink` | draws the stroke under the pointer; `data-ink="variable"` (0.13) as wide as the pen presses, or narrower the faster the pointer goes |
+| `data-pan-gain` (0.13) | scales what a precise plain scroll moves an element with `data-wheel="move"`, in the `wheel` events too |
 
 CSS styles what moves with the `--hotty-*` properties the host writes, and
 with `data-hotty-moving` and `aria-busy`. A coast, a bounce's ease, a held
 pointer's `aim` and the wheel's rest need frames: render by the deadline
 `hotty_host_next_frame` gives, as for an animation.
+
+### Motion stages and native cells
+
+In a 0.13 session a program can place a stage whose views the host moves
+from one arrangement to another on its own clock
+([docs/motion.md](docs/motion.md)). Tell the host where the cursor is with
+`hotty_host_set_cursor` before each `hotty_host_osc`. A terminal that can
+draw part of its own screen elsewhere sets `hotty_host_set_native_cells`
+and the effects' `cells`.
 
 ### Pointer buttons
 
