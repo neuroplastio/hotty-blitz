@@ -1,4 +1,4 @@
-//! The host speaks 0.11 and 0.12 (SPEC §4, §15; HOST.md §5), answers
+//! The host speaks 0.11, 0.12 and 0.13 (SPEC §4, §15; HOST.md §5), answers
 //! in the highest shared version, and reports each session's button events.
 
 mod common;
@@ -56,6 +56,8 @@ fn ask(h: &mut Host, v: &str) -> (String, Value) {
 #[test]
 fn a_query_is_answered_in_the_highest_version_it_shares() {
     for (v, want) in [
+        ("0.11,0.12,0.13", "0.13"),
+        ("0.13,0.11", "0.13"),
         ("0.11,0.12", "0.12"),
         ("0.12,0.11", "0.12"),
         ("0.12", "0.12"),
@@ -75,7 +77,7 @@ fn a_query_that_shares_no_version_is_eversion_with_the_versions_spoken_lowest_fi
         let mut h = host();
         assert_eq!(
             ask(&mut h, v),
-            ("err".into(), json!(["EVERSION", "0.11,0.12"])),
+            ("err".into(), json!(["EVERSION", "0.11,0.12,0.13"])),
             "{v:?}"
         );
     }
@@ -84,14 +86,14 @@ fn a_query_that_shares_no_version_is_eversion_with_the_versions_spoken_lowest_fi
     let fx = h.handle(&cmd(&[("a", "q"), ("n", "1")], ""));
     let r = replies(&fx);
     assert_eq!(r[0].0, "err");
-    assert_eq!(r[0].1["detail"], "0.11,0.12");
+    assert_eq!(r[0].1["detail"], "0.11,0.12,0.13");
 }
 
 #[test]
 fn the_host_names_the_highest_version_it_speaks() {
-    assert_eq!(hotty_blitz::VERSION, "0.12");
+    assert_eq!(hotty_blitz::VERSION, "0.13");
     assert_eq!(hotty_blitz::VERSION, hotty::VERSION);
-    assert_eq!(hotty::VERSIONS, ["0.11", "0.12"]);
+    assert_eq!(hotty::VERSIONS, ["0.11", "0.12", "0.13"]);
 }
 
 // Supported sessions.
@@ -148,8 +150,8 @@ fn press(h: &mut Host, c: u32, r: u32, mods: Mods) -> (bool, Vec<Effect>) {
 }
 
 #[test]
-fn both_supported_sessions_take_context_gestures() {
-    for v in ["0.11", "0.12", "0.11,0.12"] {
+fn every_supported_session_takes_context_gestures() {
+    for v in ["0.11", "0.12", "0.13", "0.11,0.12,0.13"] {
         let mut h = session(v);
         h.pointer("x", PointerKind::Move, 45.0, 30.0, none());
         let (taken, fx) = press(&mut h, 4, 1, none());
@@ -214,8 +216,8 @@ fn long_press(h: &mut Host, c: u32, r: u32, mods: Mods) -> (Touch, usize, Touch,
 }
 
 #[test]
-fn a_long_press_is_a_context_gesture_in_both_supported_sessions() {
-    for v in ["0.11", "0.12"] {
+fn a_long_press_is_a_context_gesture_in_every_supported_session() {
+    for v in ["0.11", "0.12", "0.13"] {
         let mut h = session(v);
         assert_eq!(
             long_press(&mut h, 4, 1, none()),

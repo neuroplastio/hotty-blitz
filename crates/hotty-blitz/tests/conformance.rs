@@ -1565,8 +1565,8 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
 
 /// The version is the spec's (gov P-5 rule 6): the package's MAJOR.MINOR,
 /// which the capabilities send in `version`, is the highest hotty version the
-/// host speaks and the one the vectors are for. hotty 0.12 is hotty-blitz
-/// 0.12.x, which speaks 0.11 as well (HOST.md §5).
+/// host speaks and the one the vectors are for. hotty 0.13 is hotty-blitz
+/// 0.13.x, which speaks 0.11 and 0.12 as well (HOST.md §5).
 #[test]
 fn the_version_is_the_specs() {
     let pkg = env!("CARGO_PKG_VERSION");

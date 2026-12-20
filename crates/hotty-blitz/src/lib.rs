@@ -50,9 +50,9 @@ pub use surface::{Damage, Frame, Look, Timings};
 /// and the one a session is in until a query says otherwise. It is a string
 /// literal on one line, which hottyterm's scripts/versions.sh reads; a test
 /// holds it to the hotty crate's, which also lists the lower ones it speaks
-/// ([`hotty::VERSIONS`]: 0.11 and 0.12, HOST.md §5). A query that
+/// ([`hotty::VERSIONS`]: 0.11, 0.12 and 0.13, HOST.md §5). A query that
 /// lists none of them is answered with `EVERSION`.
-pub const VERSION: &str = "0.12";
+pub const VERSION: &str = "0.13";
 
 /// The most bytes one command's payload decodes to, after base64 and zlib
 /// (SPEC §3.4): what the capabilities report as `limits.message` (§13). A
@@ -265,6 +265,9 @@ pub struct Rect {
 }
 
 pub struct Host {
+    /// The program's last query was answered in 0.13: a session that asked
+    /// nothing has none of what 0.13 added.
+    asked_013: bool,
     config: Config,
     css: String,
     store: Arc<net::Store>,
@@ -775,6 +778,7 @@ impl Host {
         let css = style::host_css(&config);
         fonts::warm();
         Host {
+            asked_013: false,
             store: net::Store::new(config.resource_quota),
             config,
             css,
@@ -1549,6 +1553,7 @@ impl Host {
     pub fn reset(&mut self) -> Vec<Effect> {
         self.areas = Default::default();
         self.version = VERSION;
+        self.asked_013 = false;
         self.inlet.lock().pacer.reset();
         self.mouse_tracking = false;
         self.button_hold = None;
@@ -1626,9 +1631,9 @@ impl Host {
             Some(name)
         } else {
             // The program goes on in the version it asked for.
-            let version = self.version;
+            let (version, asked) = (self.version, self.asked_013);
             let all = self.reset();
-            self.version = version;
+            (self.version, self.asked_013) = (version, asked);
             self.inlet.lock().pacer.set_session(self.version);
             self.lost.extend(all);
             None
@@ -2463,6 +2468,7 @@ impl Host {
                     return Err(("EVERSION", hotty::VERSIONS.join(",")));
                 };
                 self.version = v;
+                self.asked_013 = v == "0.13";
                 let mut pacer = self.inlet.lock();
                 pacer.pacer.set_session(self.version);
                 let paced: Vec<String> = self

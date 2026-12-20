@@ -160,6 +160,11 @@ impl Host {
         self.version != "0.11"
     }
 
+    /// The session is one that asked for 0.13.
+    pub(crate) fn v013(&self) -> bool {
+        self.asked_013
+    }
+
     /// One pointer input: a mouse's, a pen's or a touchpad's pointer and
     /// buttons, or a finger's touch (SPEC §9, §9.1). `surface` is the
     /// surface it is over, or the one that holds it (a drag, a finger's
