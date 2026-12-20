@@ -80,10 +80,15 @@ fn plays_as_painted_from(
         &[("a", "place"), ("s", "x"), ("c", cols), ("r", rows)],
         "",
     ));
+    // Put the first resolve on the synthetic clock too. With zero
+    // delay, a slow paint could otherwise let wall time overtake a
+    // step and compare two different phases of the animation.
+    let start = Instant::now() + AHEAD;
+    h.animate(start);
     render(&mut h);
     let fi = h.frame_interval();
     let per = (period.as_secs_f64() / fi.as_secs_f64()).round() as u32;
-    let mut t = Instant::now() + ahead;
+    let mut t = start + ahead;
     let mut step = |h: &mut Host| {
         t += fi;
         h.animate(t);
