@@ -320,14 +320,30 @@ impl Surface {
         Some((node, Zoom::new(value)?))
     }
 
-    /// CSS pixel `at` counted from the top left of the box of the element
-    /// with id `id`, as the document lays it out: no transform moves it,
-    /// the host's included.
-    pub(crate) fn in_box(&self, id: &str, at: [f64; 2]) -> [f64; 2] {
+    /// How far CSS pixel `at` is from the top left of the box of the
+    /// element with id `id`, as drawn: no transform but the root's moves
+    /// it, the host's included.
+    fn in_box(&self, id: &str, at: [f64; 2]) -> [f64; 2] {
         self.doc
             .get_element_by_id(id)
-            .and_then(|n| self.doc.get_client_bounding_rect(n))
-            .map_or(at, |r| [at[0] - r.x, at[1] - r.y])
+            .and_then(|n| scroll::corner(&self.doc, n))
+            .map_or(at, |p| [at[0] - p.x, at[1] - p.y])
+    }
+
+    /// `by`, a distance as drawn, in the CSS pixels of the element with id
+    /// `id`: less the root's scale.
+    fn unscaled(&self, id: &str, by: [f64; 2]) -> [f64; 2] {
+        let root = self
+            .doc
+            .get_element_by_id(id)
+            .map_or([1.0, 1.0], |n| scroll::root_scale(&self.doc, n));
+        [by[0] / root[0], by[1] / root[1]]
+    }
+
+    /// The `origin` of a gesture that began at CSS pixel `at` on the
+    /// element with id `id` (SPEC §9.8).
+    pub(crate) fn gesture_origin(&self, id: &str, at: [f64; 2]) -> [f64; 2] {
+        self.unscaled(id, self.in_box(id, at))
     }
 
     /// The `offset` of a `wheel` at CSS pixel `at` over the element with id
@@ -341,7 +357,7 @@ impl Surface {
             .wheel(id)
             .filter(|p| ctrl && p.hold)
             .map_or([0.0, 0.0], |p| p.held());
-        [x - held[0], y - held[1]]
+        self.unscaled(id, [x - held[0], y - held[1]])
     }
 
     /// Whether the element with id `id` has `data-wheel="move"` or

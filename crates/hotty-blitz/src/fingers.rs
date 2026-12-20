@@ -1031,7 +1031,7 @@ impl Host {
         let at = self.css(centre);
         let from = [f64::from(at.0), f64::from(at.1)];
         if let Some(s) = self.surfaces.get_mut(&name) {
-            let origin = s.in_box(&target, from);
+            let origin = s.gesture_origin(&target, from);
             s.gesture_began(&target, at);
             if let Some(g) = self.recogniser.as_mut() {
                 g.began = (from, origin);

@@ -774,24 +774,37 @@ fn laid_rect(doc: &BaseDocument, id: NodeId) -> Option<kurbo::Rect> {
 /// What the transforms of `id` and of the elements around it make of a
 /// point of [`laid_rect`]'s pixels.
 pub(crate) fn drawn_by(doc: &BaseDocument, id: NodeId) -> kurbo::Affine {
-    let scale = doc.viewport().scale_f64();
     let mut all = kurbo::Affine::IDENTITY;
     let mut cur = Some(id);
     while let Some(node) = cur.and_then(|n| doc.get_node(n)) {
-        // Blitz's transform is in device pixels, from the box's top left.
-        if let Some(t) = node.transform().as_deref()
-            && let Some(at) = laid_rect(doc, node.id)
-        {
-            let [a, b, c, d, e, f] = t.as_coeffs();
-            let at = at.origin().to_vec2();
-            all = kurbo::Affine::translate(at)
-                * kurbo::Affine::new([a, b, c, d, e / scale, f / scale])
-                * kurbo::Affine::translate(-at)
-                * all;
-        }
+        all = moved_by(doc, node) * all;
         cur = node.parent;
     }
     all
+}
+
+/// What the transform of `node` alone makes of a point of [`laid_rect`]'s
+/// pixels.
+fn moved_by(doc: &BaseDocument, node: &blitz_dom::Node) -> kurbo::Affine {
+    let (Some(t), Some(at)) = (node.transform().as_deref(), laid_rect(doc, node.id)) else {
+        return kurbo::Affine::IDENTITY;
+    };
+    // Blitz's transform is in device pixels, from the box's top left.
+    let scale = doc.viewport().scale_f64();
+    let [a, b, c, d, e, f] = t.as_coeffs();
+    let at = at.origin().to_vec2();
+    kurbo::Affine::translate(at)
+        * kurbo::Affine::new([a, b, c, d, e / scale, f / scale])
+        * kurbo::Affine::translate(-at)
+}
+
+/// The top left of an element's border box, in the client's CSS pixels,
+/// where the root's transform alone draws it: what a point in the element
+/// is counted from (SPEC §9.11).
+pub(crate) fn corner(doc: &BaseDocument, id: NodeId) -> Option<kurbo::Point> {
+    let at = laid_rect(doc, id)?.origin();
+    let root = doc.try_root_element().filter(|r| r.id != id);
+    Some(root.map_or(at, |r| moved_by(doc, r) * at))
 }
 
 /// The box around an element's border box as drawn, in the client's CSS
@@ -802,7 +815,7 @@ pub(crate) fn drawn_rect(doc: &BaseDocument, id: NodeId) -> Option<kurbo::Rect> 
 }
 
 /// The root element's scale across and down, for an element inside it: what
-/// `--hotty-translate-x/-y` leaves out (SPEC §9.11). 1 for the root itself,
+/// the properties, `origin` and `offset` leave out (SPEC §9.11). 1 for the root itself,
 /// which its own `translate` moves unscaled.
 pub(crate) fn root_scale(doc: &BaseDocument, id: NodeId) -> [f64; 2] {
     let root = doc.try_root_element().filter(|r| r.id != id);

@@ -187,7 +187,10 @@ impl Feedback {
                     set(name, css_number(v));
                 }
                 if let Some(origin) = moved.origin {
-                    for (name, v) in ORIGIN.into_iter().zip([origin.x, origin.y]) {
+                    for (name, v) in ORIGIN
+                        .into_iter()
+                        .zip([origin.x / root[0], origin.y / root[1]])
+                    {
                         set(name, css_number(v));
                     }
                     set("--hotty-scale", css_number(moved.scale));
