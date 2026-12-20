@@ -397,6 +397,8 @@ pub struct Host {
     away: BTreeMap<String, away::Away>,
     /// The embedder accepts two independently positioned textures (v3).
     pane_layers: bool,
+    /// The presenter accepts an ordered scene of source instances (v4).
+    scene_layers: bool,
     /// The embedder plays loops itself (`set_hand_over`).
     hand_over: bool,
     /// The surfaces whose loops it plays now: a surface replaced under the
@@ -809,6 +811,7 @@ impl Host {
             surfaces: BTreeMap::new(),
             away: BTreeMap::new(),
             pane_layers: false,
+            scene_layers: false,
             hand_over: false,
             handed: BTreeSet::new(),
             inlet: inlet::Shared::new(MAX_COMMAND_BYTES),
@@ -1769,7 +1772,7 @@ impl Host {
         // surface, not the frames of the others after it (Host::recover).
         let mut lost = Vec::new();
         let mut send = Vec::new();
-        self.render_motion(out, cells);
+        self.render_motion(out, cells, &mut feedback);
         for (name, s) in self.surfaces.iter_mut() {
             if s.motion.is_some() {
                 continue;

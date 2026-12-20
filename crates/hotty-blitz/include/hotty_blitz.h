@@ -218,13 +218,14 @@ void hotty_host_set_cursor(hotty_host *h, uint16_t col, uint16_t row);
 /* Optional feedback layers within one placed surface. A host that never
  * registers this capability continues to receive ordinary flat frames.
  * Register once for the lifetime of the presenter, or unregister with NULL.
- * Versions 1 through 3 are supported. An unsupported version returns false
+ * Versions 1 through 4 are supported. An unsupported version returns false
  * and leaves the presenter unchanged. */
-#define HOTTY_FEEDBACK_VERSION 3u
+#define HOTTY_FEEDBACK_VERSION 4u
 #define HOTTY_FEEDBACK_PROMOTE 1u
 #define HOTTY_FEEDBACK_POSE 2u
 #define HOTTY_FEEDBACK_TILES 3u
 #define HOTTY_FEEDBACK_PATCH_RUNS 4u
+#define HOTTY_FEEDBACK_VIEWS 5u
 typedef struct {
   uint32_t width, height;
   const uint8_t *rgba; /* premultiplied RGBA8, tightly packed */
@@ -234,6 +235,14 @@ typedef struct {
   size_t nrects;
 } hotty_feedback_damage;
 typedef struct { float x, y; } hotty_feedback_pane;
+typedef struct {
+  uint64_t key, revision;
+  hotty_feedback_pixels pixels;
+  float dest[4]; /* left, top, width, height in device pixels */
+  hotty_rect clip;
+  float alpha;
+  uint32_t cells[4]; /* source in terminal pixels for the snapshot */
+} hotty_feedback_view;
 typedef struct {
   size_t size;
   uint64_t generation, sequence;
@@ -253,6 +262,13 @@ typedef struct {
    * in fractional device pixels, clipped to the surface. No patches. */
   uint32_t pane_count;
   hotty_feedback_pane panes[2];
+  /* Version 4, VIEWS only. Draw ground then views in order. Within
+   * a generation, equal (key, revision) names the same immutable
+   * source image. Its borrowed bytes need only be read on a cache
+   * miss. Key zero draws the frozen terminal region instead. */
+  const hotty_feedback_view *views;
+  size_t nviews;
+  uint8_t ground[4];
 } hotty_feedback_update;
 /* Called during render with its ctx. All pointers are borrowed for this
  * call only. PROMOTE installs a new generation and all its nonempty runs.

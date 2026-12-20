@@ -1,5 +1,6 @@
-//! Borrowed descriptors for the optional feedback-layer presenter. Only
-//! promotion and tile damage carry pixels across this boundary.
+//! Borrowed descriptors for the optional feedback-layer presenter.
+//! Pose updates carry no pixels. Views borrow source frames so a
+//! presenter can fill its cache on a miss.
 
 use super::{HottyRect, rect};
 use crate::surface::Frame;
@@ -40,6 +41,17 @@ struct RunDamage {
 }
 
 #[repr(C)]
+struct View {
+    key: u64,
+    revision: u64,
+    pixels: Pixels,
+    dest: [f32; 4],
+    clip: HottyRect,
+    alpha: f32,
+    cells: [u32; 4],
+}
+
+#[repr(C)]
 pub struct Update {
     size: usize,
     generation: u64,
@@ -57,6 +69,9 @@ pub struct Update {
     run_damage: [RunDamage; 3],
     pane_count: u32,
     panes: [Pane; 2],
+    views: *const View,
+    nviews: usize,
+    ground: [u8; 4],
 }
 
 pub type Callback = extern "C" fn(*mut c_void, *const c_char, *const Update) -> bool;
@@ -78,7 +93,25 @@ pub(super) fn send(
     let mut damage = Vec::new();
     let mut changed_runs = 0;
     let mut run_damage: [Vec<HottyRect>; 3] = Default::default();
+    let mut views = Vec::new();
+    let mut ground = [0; 4];
     let kind = match update.content {
+        LayerContent::Views { ground: bg, draws } => {
+            if version < 4 {
+                return false;
+            }
+            ground = bg;
+            views.extend(draws.into_iter().map(|d| View {
+                key: d.key,
+                revision: d.frame.map_or(0, |f| f.generation),
+                pixels: d.frame.map_or(Pixels::EMPTY, Pixels::of),
+                dest: d.dest,
+                clip: rect(d.clip),
+                alpha: d.alpha,
+                cells: d.cells,
+            }));
+            5
+        }
         LayerContent::Promote {
             below,
             moving,
@@ -118,11 +151,20 @@ pub(super) fn send(
                 std::mem::offset_of!(Update, changed_runs)
             } else if version == 2 {
                 std::mem::offset_of!(Update, pane_count)
+            } else if version == 3 {
+                std::mem::offset_of!(Update, views)
             } else {
                 std::mem::size_of::<Update>()
             },
             pane_count: if update.panes.is_some() { 2 } else { 0 },
             panes: update.panes.unwrap_or_default(),
+            views: if views.is_empty() {
+                std::ptr::null()
+            } else {
+                views.as_ptr()
+            },
+            nviews: views.len(),
+            ground,
             generation: update.generation,
             sequence: update.sequence,
             kind,

@@ -69,6 +69,7 @@ impl Presenter {
     fn layers(&mut self, update: LayerUpdate<'_>) -> bool {
         assert!(self.change.is_none(), "one publication per render");
         let change = match update.content {
+            LayerContent::Views { .. } => panic!("unexpected views"),
             LayerContent::Promote {
                 below,
                 moving,

@@ -22,6 +22,10 @@ const MARGIN: u32 = 128;
 /// A fresh group includes all three backings. After promotion a pose has
 /// no pixel payload and a tile update borrows just the moving run.
 pub(crate) enum LayerContent<'a> {
+    Views {
+        ground: [u8; 4],
+        draws: Vec<Draw<'a>>,
+    },
     Promote {
         below: &'a Frame,
         moving: &'a Frame,
@@ -33,6 +37,16 @@ pub(crate) enum LayerContent<'a> {
         damage: &'a [Rect],
     },
     PatchRuns([Option<(&'a Frame, &'a [Rect])>; 3]),
+}
+
+/// One instance of a source, or a terminal snapshot at its paint order.
+pub(crate) struct Draw<'a> {
+    pub key: u64,
+    pub frame: Option<&'a Frame>,
+    pub dest: [f32; 4],
+    pub clip: Rect,
+    pub alpha: f32,
+    pub cells: [u32; 4],
 }
 
 pub(crate) struct LayerUpdate<'a> {
@@ -47,7 +61,7 @@ pub(crate) struct LayerUpdate<'a> {
 
 pub(crate) type Presenter<'a> = dyn FnMut(&str, LayerUpdate<'_>) -> bool + 'a;
 
-static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+pub(crate) static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub(super) struct Presentation {

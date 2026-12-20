@@ -119,6 +119,8 @@ impl Flight {
 /// A stage's plan, the pose its views are in, and what moves it.
 #[derive(Default)]
 pub(crate) struct Stage {
+    /// Nonzero while the presenter holds a scene of this stage.
+    retained: u64,
     plan: Plan,
     pose: Vec<View>,
     flight: Option<Flight>,

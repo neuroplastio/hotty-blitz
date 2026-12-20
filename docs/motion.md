@@ -15,7 +15,7 @@ crate only calls into it.
 | `plan.rs` | a plan's body: its types, its limits, and what is refused |
 | `motion.rs` | the stage: the pose it is in, and the move from one to the next |
 | `input.rs` | gestures to actions, and the `motion` and `camera` events |
-| `render.rs`, `paint.rs` | a frame of a stage, composed in software from its sources' frames |
+| `render.rs`, `paint.rs` | ordered views of a stage and the software compositor |
 | `cells.rs` | cells surfaces, their place in a stage and the hole for them |
 
 `plan.rs` and `input.rs` know nothing of how a frame is made. A faster
@@ -55,13 +55,25 @@ enough where its renderer draws into the same buffer again.
 
 ## What a frame costs
 
-A moving stage is composed whole, on the CPU, at the display's scale, by at
-most four threads. A source is laid out and painted only when it changes,
+Version 4 of the optional feedback presenter can accept
+`HOTTY_FEEDBACK_VIEWS` during render. Draw the ground first, then each
+clipped source at its fractional destination and opacity, in order. A
+nonzero key and revision identify one image within this generation.
+Several views can share it. The pixels are borrowed only during the call.
+A presenter can keep its own texture and skip reading them again until the
+revision changes. Key zero draws the frozen terminal region in that order.
+Keep the snapshot across a switch to an HTML view so reversing the gesture
+shows the original cells.
+
+Initial placement, live holes, redelivery, older presenters and rejected
+updates use a whole software frame. The presenter can request redelivery
+after losing its textures. The CPU path uses up to four threads. A source
+is laid out and painted only when it changes,
 however many views show it and at whatever size. At rest nothing is drawn.
 Source frames are kept as long as the source, so memory is 4 bytes for
 each device pixel of every source.
 
-`examples/motion_bench.rs` measures two cases without a window:
+`examples/motion_bench.rs` measures the software path without a window:
 
 - **pin:** two panes of a split dragged by their divider for a while, then
   let go;

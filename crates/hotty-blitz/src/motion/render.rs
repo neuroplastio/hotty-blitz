@@ -1,13 +1,16 @@
-//! When a stage's next frame is due, and how one is made: its sources
-//! rendered once each, then composed (`paint`) in the pose it is in. This
-//! file and `paint` are all that draws motion; what they need of a stage is
-//! `Stage::advance` and what its cells show.
+//! When a stage's next frame is due and how to present it. Render each
+//! visible source once, then offer the ordered views to the presenter
+//! or compose a complete software frame with `paint`.
 
 use super::cells::CellPose;
 use super::{fits, paint};
 use crate::surface::Surface;
+use crate::surface::feedback_layers::{
+    Draw, LayerContent, LayerUpdate, NEXT_GENERATION, Presenter,
+};
 use crate::{Damage, Frame, Host};
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 impl Host {
@@ -47,6 +50,7 @@ impl Host {
         &mut self,
         out: &mut dyn FnMut(&str, &Frame, &Damage),
         cells: &mut dyn FnMut(CellPose),
+        feedback: &mut Option<&mut Presenter<'_>>,
     ) {
         let now = Instant::now();
         let names: Vec<_> = self
@@ -64,7 +68,7 @@ impl Host {
             .collect();
         for name in names {
             crate::enter(&mut self.working, &name);
-            self.render_stage(&name, now, out, cells);
+            self.render_stage(&name, now, out, cells, feedback);
         }
     }
 
@@ -74,6 +78,7 @@ impl Host {
         now: Instant,
         out: &mut dyn FnMut(&str, &Frame, &Damage),
         cells: &mut dyn FnMut(CellPose),
+        feedback: &mut Option<&mut Presenter<'_>>,
     ) {
         let interval = self.frame_interval();
         let m = self.config.metrics;
@@ -91,6 +96,13 @@ impl Host {
         let Some(mut stage) = s.motion.take() else {
             return;
         };
+        // First placement and recovery need real flat pixels. Live cells
+        // use the ordinary hole so the grid receives input and updates.
+        let offer = self.scene_layers
+            && !s.redeliver
+            && !s.unseen
+            && (s.frame.width, s.frame.height) == (w, h);
+        let sequence = s.frame.generation + 1;
         let mut pixels = std::mem::take(&mut s.frame.rgba);
         let action = stage.rest_wheel(now);
         self.owed.extend(stage.effects(name, action));
@@ -133,9 +145,58 @@ impl Host {
         } else {
             [0; 4]
         };
-        paint::compose(&mut pixels, w, h, m.scale, &shown, ground);
-        if let Some(pose) = stage.cell_pose(&layers, &m) {
-            cells(pose);
+        let grid = stage.cell_pose(&layers, &m);
+        let accepted = if offer
+            && !grid.as_ref().is_some_and(|p| p.live)
+            && let Some(present) = feedback.as_deref_mut()
+        {
+            if stage.retained == 0 {
+                stage.retained = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
+            let draws = shown
+                .iter()
+                .filter_map(|&(v, frame)| {
+                    let clip = paint::bounds(v, m.scale, w, h)?;
+                    let key = if frame.is_some() {
+                        self.surfaces[&v.src].doc_id() as u64 + 1
+                    } else {
+                        0
+                    };
+                    Some(Draw {
+                        key,
+                        frame,
+                        clip,
+                        dest: v.r.map(|n| n * m.scale),
+                        alpha: v.alpha,
+                        cells: if key == 0 {
+                            grid.as_ref()?.source
+                        } else {
+                            [0; 4]
+                        },
+                    })
+                })
+                .collect();
+            present(
+                name,
+                LayerUpdate {
+                    generation: stage.retained,
+                    sequence,
+                    clip: crate::Rect { x: 0, y: 0, w, h },
+                    origin: (0, 0),
+                    offset: (0, 0),
+                    panes: None,
+                    content: LayerContent::Views { ground, draws },
+                },
+            )
+        } else {
+            false
+        };
+        if !accepted {
+            stage.retained = 0;
+            paint::compose(&mut pixels, w, h, m.scale, &shown, ground);
+            if let Some(pose) = grid {
+                cells(pose);
+            }
         }
         stage.visible = visible;
         let Some(s) = self.surfaces.get_mut(name) else {
@@ -148,6 +209,8 @@ impl Host {
         s.frame.width = w;
         s.frame.height = h;
         s.frame.generation += 1;
-        out(name, &s.frame, &Damage::Full);
+        if !accepted {
+            out(name, &s.frame, &Damage::Full);
+        }
     }
 }

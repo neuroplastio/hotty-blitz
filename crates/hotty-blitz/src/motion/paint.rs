@@ -10,6 +10,27 @@ pub(super) fn visible(v: &View, s: f32, w: u32, h: u32) -> bool {
     v.alpha > 0. && x * s < w as f32 && y * s < h as f32 && x + a > 0. && y + b > 0.
 }
 
+/// Integer clip edges select exactly the pixel centres the CPU samples.
+/// Preserve fractional placement separately for texture sampling.
+pub(super) fn bounds(v: &View, s: f32, w: u32, h: u32) -> Option<crate::Rect> {
+    let [x, y, a, b] = v.r.map(|n| n * s);
+    let [cx, cy, cw, ch] = v.clip.unwrap_or(v.r).map(|n| n * s);
+    let edge = |p: f32| (p - 0.5).ceil() as u32;
+    let x0 = edge(x.max(cx));
+    let y0 = edge(y.max(cy));
+    let x1 = edge((x + a).min(cx + cw)).min(w);
+    let y1 = edge((y + b).min(cy + ch)).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(crate::Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
 struct Blit<'a> {
     f: Option<&'a Frame>,
     x0: usize,
@@ -110,15 +131,10 @@ pub(super) fn compose(
             continue;
         }
         let [x, y, a, b] = v.r.map(|n| n * s);
-        let [cx, cy, cw, ch] = v.clip.unwrap_or(v.r).map(|n| n * s);
-        let edge = |x: f32| (x - 0.5).ceil() as usize;
-        let x0 = edge(x.max(cx));
-        let y0 = edge(y.max(cy));
-        let x1 = edge((x + a).min(cx + cw)).min(w as usize);
-        let y1 = edge((y + b).min(cy + ch)).min(h as usize);
-        if x1 <= x0 || y1 <= y0 {
+        let Some(r) = bounds(v, s, w, h) else {
             continue;
-        }
+        };
+        let [x0, y0, x1, y1] = [r.x, r.y, r.x + r.w, r.y + r.h].map(|n| n as usize);
         blits.push(Blit {
             f,
             x0,

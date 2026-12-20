@@ -488,3 +488,57 @@ fn every_commit_holds_the_stage_until_the_programs_answer() {
     }
     assert!(drag(&mut s, 10., 10., false).is_some());
 }
+
+#[test]
+fn retained_stage_reuses_a_source_and_recovers_a_complete_frame() {
+    use crate::surface::feedback_layers::LayerContent;
+    let mut h = host();
+    h.scene_layers = true;
+    sources(&mut h);
+    send(&mut h, &STAGE, &body(&plan()));
+    h.render_dirty(&mut |_, _, _| {});
+    let mut prior = None;
+    for accept in [true, true, false] {
+        h.surfaces.get_mut("stage").unwrap().set_dirty();
+        let mut presented = false;
+        let mut flat = false;
+        h.render_dirty_feedback(
+            &mut |_, frame, _| {
+                flat = true;
+                let at = |x: usize| frame.rgba[4 * (frame.width as usize * 10 + x)];
+                assert_eq!((at(10), at(66), at(75), at(83)), (255, 0, 255, 0));
+            },
+            &mut |_, _| false,
+            Some(&mut |name, u| {
+                assert_eq!(name, "stage");
+                let LayerContent::Views { draws, ground } = u.content else {
+                    panic!()
+                };
+                assert_eq!(ground, [0; 4]);
+                assert_eq!(draws.len(), 2);
+                assert_eq!(draws[0].key, draws[1].key);
+                assert!(std::ptr::eq(
+                    draws[0].frame.unwrap(),
+                    draws[1].frame.unwrap()
+                ));
+                assert_eq!(draws[1].clip.x, 70);
+                assert_eq!(draws[1].clip.w, 10);
+                let current = (
+                    u.generation,
+                    draws[0].key,
+                    draws[0].frame.unwrap().generation,
+                );
+                if let Some(old) = prior {
+                    assert_eq!(old, current);
+                }
+                prior = Some(current);
+                presented = true;
+                accept
+            }),
+            &mut |_| panic!(),
+        );
+        assert!(presented);
+        assert_ne!(flat, accept);
+    }
+    assert_eq!(h.surfaces["stage"].motion.as_ref().unwrap().retained, 0);
+}
