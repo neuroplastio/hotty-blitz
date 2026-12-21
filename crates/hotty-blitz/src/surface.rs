@@ -1262,6 +1262,9 @@ impl Surface {
     /// if one changed: the surface is then dirty.
     pub fn advance(&mut self, now: std::time::Instant) -> bool {
         // Before `tick` moves, which it is due after.
+        if self.camera_due().is_some_and(|t| t <= now) && !self.dirty {
+            self.set_dirty();
+        }
         let css = self.css_due().is_some_and(|t| t <= now);
         // Forward only: a render of a frame whose time a test set ahead
         // must not take the document's time back.
@@ -1377,6 +1380,7 @@ impl Surface {
             .chain(self.coasting().then(|| self.framed + self.frame_interval))
             .chain(self.wheel_rest_due())
             .chain(self.aim_due())
+            .chain(self.camera_due())
             .min()
     }
 
@@ -2940,6 +2944,7 @@ impl Surface {
         self.end_layer_delta(scene);
         if first.is_none() {
             self.note_panes(ops);
+            self.note_camera(ops);
         }
         first.map_or(Ok(()), Err)
     }

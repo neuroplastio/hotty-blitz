@@ -601,6 +601,180 @@ impl Recording {
 }
 
 impl Partition {
+    pub(crate) fn camera_safe(&self) -> bool {
+        self.recording.cmds.len() <= 65_536
+            && self.recording.glyphs.len() <= 262_144
+            && !self.filtered(Run::Moving)
+    }
+
+    /// Find a complete row-major repeating gradient on a uniform backdrop.
+    /// No reliance on DOM names, CSS text, or the number of visible tiles.
+    pub(crate) fn camera_repeat(&self) -> Option<kurbo::Rect> {
+        let below = &self.recording.cmds[self.range(Run::Below)];
+        let start = below.iter().position(|c| {
+            matches!(
+                c,
+                Cmd::Fill {
+                    brush: Paint::Gradient(_),
+                    ..
+                }
+            )
+        })?;
+        let Cmd::Fill {
+            brush,
+            transform,
+            shape,
+            fill,
+            brush_transform,
+        } = &below[start]
+        else {
+            return None;
+        };
+        let rect = |t: &Affine, g: &Geom| {
+            let [a, b, c, d, _, _] = t.as_coeffs();
+            if b != 0. || c != 0. || a <= 0. || d <= 0. {
+                return None;
+            }
+            Some(t.transform_rect_bbox(g.rect()?))
+        };
+        let first = rect(transform, shape)?;
+        let (w, h) = (first.width(), first.height());
+        if w < 1. || h < 1. || first.x0 > 0. || first.y0 > 0. || first.x1 <= 0. || first.y1 <= 0. {
+            return None;
+        }
+        let cols = ((self.clip.x1 - first.x0) / w).ceil() as usize;
+        let rows = ((self.clip.y1 - first.y0) / h).ceil() as usize;
+        let end = start.checked_add(cols.checked_mul(rows)?)?;
+        if end > below.len() || rows < 5 || cols < 5 {
+            return None;
+        }
+        for cmd in below[..start].iter().chain(&below[end..]) {
+            match cmd {
+                Cmd::Pop => (),
+                Cmd::Clip {
+                    transform, clip, ..
+                } if rect(transform, clip)?.contains_rect(self.clip) => (),
+                Cmd::Fill {
+                    transform,
+                    shape,
+                    brush: Paint::Solid(_),
+                    ..
+                } if rect(transform, shape)?.is_zero_area()
+                    || rect(transform, shape)?.contains_rect(self.clip) => {}
+                _ => return None,
+            }
+        }
+        for (i, c) in below[start..end].iter().enumerate() {
+            let Cmd::Fill {
+                brush: b,
+                transform: t,
+                shape: s,
+                fill: f,
+                brush_transform: bt,
+            } = c
+            else {
+                return None;
+            };
+            if b != brush || s != shape || f != fill || bt != brush_transform {
+                return None;
+            }
+            let delta = kurbo::Vec2::new((i % cols) as f64 * w, (i / cols) as f64 * h);
+            if t.as_coeffs()
+                .into_iter()
+                .zip(transform.then_translate(delta).as_coeffs())
+                .any(|(x, y)| !x.is_finite() || (x - y).abs() > 1e-5)
+            {
+                return None;
+            }
+        }
+        // Sample an interior block. Bound the number of quads even for
+        // sub-pixel patterns. No partially clipped tile enters the texture.
+        let nx = ((cols.div_ceil(8)).min(cols - 2)) as f64;
+        let ny = ((rows.div_ceil(8)).min(rows - 2)) as f64;
+        Some(kurbo::Rect::new(
+            first.x1,
+            first.y1,
+            first.x1 + nx * w,
+            first.y1 + ny * h,
+        ))
+    }
+
+    // Both runs have independently passed camera_repeat. The solid
+    // backdrop, gradient, and tile size must survive a phase change.
+    pub(crate) fn same_pattern(&self, other: &Self) -> bool {
+        let below = |p: &Self| p.range(Run::Below);
+        let mut a = self.recording.cmds[below(self)].iter();
+        let mut b = other.recording.cmds[below(other)].iter();
+        loop {
+            match (a.next(), b.next()) {
+                (
+                    Some(Cmd::Fill {
+                        brush: Paint::Gradient(g),
+                        transform: t,
+                        shape: s,
+                        brush_transform: bt,
+                        fill: f,
+                    }),
+                    Some(Cmd::Fill {
+                        brush: Paint::Gradient(h),
+                        transform: u,
+                        shape: r,
+                        brush_transform: bu,
+                        fill: k,
+                    }),
+                ) => {
+                    return g == h
+                        && s == r
+                        && f == k
+                        && bt == bu
+                        && t.as_coeffs()[..4] == u.as_coeffs()[..4]
+                        && a.filter(|cmd| {
+                            !matches!(
+                                cmd,
+                                Cmd::Fill {
+                                    brush: Paint::Gradient(_),
+                                    ..
+                                }
+                            )
+                        })
+                        .eq(b.filter(|cmd| {
+                            !matches!(
+                                cmd,
+                                Cmd::Fill {
+                                    brush: Paint::Gradient(_),
+                                    ..
+                                }
+                            )
+                        }));
+                }
+                (Some(x), Some(y)) if x == y => (),
+                _ => return false,
+            }
+        }
+    }
+
+    /// The fixed chrome may sit on opposite edges with nothing between.
+    pub(crate) fn camera_chrome(&self) -> [kurbo::Rect; 2] {
+        let r = self.clip;
+        if self.filtered(Run::Above) {
+            return [r, kurbo::Rect::ZERO];
+        }
+        let mid = r.center().y.floor();
+        [
+            kurbo::Rect::new(r.x0, r.y0, r.x1, mid),
+            kurbo::Rect::new(r.x0, mid, r.x1, r.y1),
+        ]
+        .map(|band| {
+            self.range(Run::Above)
+                .filter_map(|i| match self.recording.cmds[i] {
+                    Cmd::Clip { .. } | Cmd::Pop | Cmd::Mask { .. } | Cmd::Layer { .. } => None,
+                    _ => Some(self.recording.bounds[i].expand().intersect(band))
+                        .filter(|b| !b.is_zero_area()),
+                })
+                .reduce(|a, b| a.union(b))
+                .unwrap_or_default()
+        })
+    }
     fn range(&self, run: Run) -> Range<usize> {
         match run {
             Run::Below => 0..self.moving.start,

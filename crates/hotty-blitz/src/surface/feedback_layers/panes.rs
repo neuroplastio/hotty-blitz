@@ -40,7 +40,9 @@ impl Surface {
 
     pub(crate) fn drop_panes(&mut self) {
         self.layers.candidates = None;
-        if self.layers.pair.take().is_some() {
+        self.layers.zoom = None;
+        let camera = self.layers.camera.take();
+        if self.layers.pair.take().is_some() || camera.is_some() {
             // The flat cache still holds the frame from before promotion.
             self.damage.full = true;
             self.redeliver = true;
@@ -154,7 +156,8 @@ impl Surface {
         let Some(ids) = self.layers.candidates.take() else {
             return false;
         };
-        if !self.dirty
+        if self.layers.camera.is_some()
+            || !self.dirty
             || self.redeliver
             || self.unseen
             || self.has_feedback_scene()

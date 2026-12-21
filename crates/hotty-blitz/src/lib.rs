@@ -1808,7 +1808,11 @@ impl Host {
                 if self.pane_layers
                     && !took_off
                     && let Some(present) = feedback.as_deref_mut()
-                    && s.present_panes(&mut self.renderers, moving, &mut |u| present(name, u))
+                    && ((self.scene_layers
+                        && s.present_camera(&mut self.renderers, moving, &mut |u| {
+                            present(name, u)
+                        }))
+                        || s.present_panes(&mut self.renderers, moving, &mut |u| present(name, u)))
                 {
                     ready.retain(|(n, _, _)| n != name);
                     finish_events(&mut self.owed, &mut self.fits, &mut self.views, name, s);

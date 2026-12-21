@@ -125,6 +125,22 @@ fn raster_run(
     );
 }
 
+pub(super) fn block(rs: &mut Renderers, p: &Partition, r: KRect) -> Frame {
+    let size = (r.width().round() as u32, r.height().round() as u32);
+    let mut frame = empty_frame(size);
+    let (renderer, _) = rs.get(size, false);
+    renderer.reset();
+    let shift = Affine::scale_non_uniform(
+        f64::from(size.0) / r.width(),
+        f64::from(size.1) / r.height(),
+    ) * Affine::translate((-r.x0, -r.y0));
+    renderer.render(
+        |scene| p.replay(Run::Below, scene, r, shift),
+        &mut frame.rgba,
+    );
+    frame
+}
+
 pub(super) fn backing_frame(
     renderers: &mut Renderers,
     commands: &Partition,

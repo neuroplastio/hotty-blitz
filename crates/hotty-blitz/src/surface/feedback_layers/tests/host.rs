@@ -28,6 +28,7 @@ struct Presenter {
     panes: Option<[super::super::Pane; 2]>,
     decline: bool,
     attempted: bool,
+    views: Vec<(u64, u64, [f32; 4])>,
     flat: Vec<u8>,
     images: Option<[Frame; 3]>,
     clip: Option<Rect>,
@@ -69,7 +70,14 @@ impl Presenter {
     fn layers(&mut self, update: LayerUpdate<'_>) -> bool {
         assert!(self.change.is_none(), "one publication per render");
         let change = match update.content {
-            LayerContent::Views { .. } => panic!("unexpected views"),
+            LayerContent::Views { ground, draws } => {
+                assert_eq!(ground, [0; 4]);
+                self.views = draws
+                    .iter()
+                    .map(|d| (d.key, d.frame.unwrap().generation, d.dest))
+                    .collect();
+                Change::Promote
+            }
             LayerContent::Promote {
                 below,
                 moving,
@@ -749,4 +757,84 @@ fn panes_restore_hit_geometry_and_flat_pixels() {
         assert_eq!(presenter.change, Some(Change::Flat), "{extra}");
         assert!(!presenter.attempted, "{extra}");
     }
+}
+
+const ATLAS: &str = r#"<style>body{margin:0}#port,#grid{position:absolute;inset:0;overflow:hidden}#grid{background:radial-gradient(circle,#777 1px,transparent 1.5px) 0 0/24px 24px}#scene{position:absolute;left:0;top:0;width:800px;height:300px;transform-origin:0 0}#card{width:80px;height:60px;background:red}#bar{position:absolute;bottom:0;background:#ccc}</style><div id=port><div id=grid></div><div id=scene><div id=card></div></div></div><div id=bar>text</div>"#;
+
+fn camera_ops(x: f32, zoom: f32) -> Value {
+    json!([
+        {"op":"attr","t":"scene","k":"style","v":format!("transform:translate({x}px,10px) scale({zoom})")},
+        {"op":"attr","t":"grid","k":"style","v":format!("background-position:{x}px 0")},
+        {"op":"inner","t":"bar","v":format!("{zoom}")}
+    ])
+}
+
+#[test]
+fn camera_reuses_tiles_reverses_then_settles_at_exact_scale() {
+    let mut host = placed(2., ATLAS);
+    let mut full = placed(2., ATLAS);
+    host.scene_layers = true;
+    host.pane_layers = true;
+    let mut screen = Presenter::default();
+    let mut oracle = Presenter::default();
+    let mut generation = None;
+    for (x, k) in [(12., 1.), (60.25, 1.25), (18., 0.875)] {
+        let ops = camera_ops(x, k);
+        let effects = answer_delta(&mut host, ops.clone());
+        screen.render(&mut host, effects);
+        let effects = answer_delta(&mut full, ops);
+        oracle.render(&mut full, effects);
+        assert_eq!(screen.change, Some(Change::Promote));
+        assert_eq!(
+            *generation.get_or_insert(screen.generation),
+            screen.generation
+        );
+        assert!(screen.views.iter().filter(|(key, _, _)| *key == 1).count() > 1);
+        assert!(
+            screen
+                .views
+                .iter()
+                .any(|(key, rev, _)| *key >= 5 && *rev == 1)
+        );
+        assert_hit(&host, &full, (x + 15., 20.), Some("card"));
+    }
+    let due = host.surfaces[SURFACE].camera_due().unwrap();
+    host.animate(due);
+    screen.render(&mut host, vec![]);
+    assert_eq!(screen.change, Some(Change::Flat));
+    assert_eq!(screen.flat, oracle.flat);
+    assert!(host.surfaces[SURFACE].camera_due().is_none());
+}
+
+#[test]
+fn camera_content_change_and_rejection_are_atomic() {
+    let mut host = placed(1., ATLAS);
+    host.scene_layers = true;
+    host.pane_layers = true;
+    let mut screen = Presenter::default();
+    for (i, color) in ["red", "blue", "green"].into_iter().enumerate() {
+        let mut ops = camera_ops(10. + i as f32, 1.);
+        ops.as_array_mut()
+            .unwrap()
+            .push(json!({"op":"attr","t":"card","k":"style","v":format!("background:{color}")}));
+        let effects = answer_delta(&mut host, ops);
+        screen.decline = i == 2;
+        screen.render(&mut host, effects);
+        assert!(screen.attempted);
+        if i < 2 {
+            assert_eq!(screen.change, Some(Change::Promote));
+            assert!(
+                screen
+                    .views
+                    .iter()
+                    .any(|(key, rev, _)| *key >= 5 && *rev == i as u64 + 1)
+            );
+        }
+    }
+    assert_eq!(screen.change, Some(Change::Flat));
+    assert_eq!(
+        screen.flat.as_chunks::<4>().0[400 * 20 + 20],
+        [0, 128, 0, 255]
+    );
+    assert!(host.surfaces[SURFACE].camera_due().is_none());
 }

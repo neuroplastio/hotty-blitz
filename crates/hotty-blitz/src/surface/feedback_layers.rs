@@ -2,6 +2,7 @@
 //! the scale of the backing. Input and the presenter share the same pose.
 
 mod binding;
+mod camera;
 mod panes;
 pub(crate) use panes::Pane;
 mod paint;
@@ -65,6 +66,8 @@ pub(crate) static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub(super) struct Presentation {
+    camera: Option<Box<camera::Camera>>,
+    zoom: Option<NodeId>,
     pair: Option<Box<panes::Pair>>,
     candidates: Option<[NodeId; 2]>,
     scene: Option<Scene>,
