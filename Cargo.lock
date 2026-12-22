@@ -777,8 +777,8 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hotty"
-version = "0.13.0"
-source = "git+https://github.com/neuroplastio/hotty-rs?rev=55ac6f5f504b450260fbefaa8c554cd5a969e8ca#55ac6f5f504b450260fbefaa8c554cd5a969e8ca"
+version = "0.13.1"
+source = "git+https://github.com/neuroplastio/hotty-rs?rev=e9ba928358ac0aa5545cd0d1681025d098474cde#e9ba928358ac0aa5545cd0d1681025d098474cde"
 dependencies = [
  "flate2",
  "unicode-segmentation",
