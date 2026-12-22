@@ -1017,3 +1017,281 @@ fn a_second_finger_cuts_a_swipe_into_a_gesture_and_a_third_joins_it() {
     );
     assert_eq!(finger(&mut h, 1, Phase::Move, at(18.0, 5.0)), []);
 }
+
+// Fingers on a surface over a gesture zone (§9.13).
+
+/// Cells of 15×30 device pixels at 1.5 device pixels a CSS pixel, a
+/// 0.13 session with `both` zones, and surface `x` holding `body`, placed
+/// so its top left is at device pixel `ORIGIN` of the screen's cells:
+/// neither cells nor whole.
+fn passive(body: &str) -> Host {
+    let mut h = Host::new(Config {
+        metrics: Metrics {
+            cell_w: 15,
+            cell_h: 30,
+            scale: 1.5,
+        },
+        ..Config::default()
+    });
+    h.set_zones(true, false);
+    h.handle(&cmd(&[("a", "q"), ("v", "0.13")], b""));
+    h.set_scroll_modes(true, true);
+    let html = format!("<style>body{{margin:0}}div{{position:absolute}}</style>{body}");
+    h.handle(&cmd(
+        &[("a", "doc"), ("s", "x"), ("q", "2")],
+        html.as_bytes(),
+    ));
+    h.handle(&cmd(
+        &[
+            ("a", "place"),
+            ("s", "x"),
+            ("c", "30"),
+            ("r", "8"),
+            ("q", "2"),
+        ],
+        b"",
+    ));
+    h.render_dirty(&mut |_, _, _| {});
+    assert_eq!(zones(&mut h, Some(both())), None);
+    h
+}
+
+const ORIGIN: (f32, f32) = (37.5, 52.5);
+
+/// A finger on surface `x` at its device pixel `local`, the terminal
+/// telling where that is on the screen (`ORIGIN` from it) or not: whose
+/// it is, and every event told, kind, `t` and body.
+fn on_x(
+    h: &mut Host,
+    id: u64,
+    phase: Phase,
+    local: (f32, f32),
+    screen: bool,
+) -> (hotty_blitz::Touch, Vec<(String, String, Value)>) {
+    let out = h.input_cells(
+        Some("x"),
+        &PointerInput {
+            device: Device::Touch,
+            id,
+            phase,
+            x: local.0,
+            y: local.1,
+            reports: true,
+            at_screen: true,
+            ..PointerInput::default()
+        },
+        &CellsInput {
+            screen: screen.then_some((local.0 + ORIGIN.0, local.1 + ORIGIN.1)),
+            ..CellsInput::default()
+        },
+    );
+    (out.touch, told(h, out.effects))
+}
+
+/// What of `got` is not the terminal's `pointer`: kind and `t`.
+fn heard(got: &[(String, String, Value)]) -> Vec<(String, String)> {
+    got.iter()
+        .filter(|(a, _, _)| a != "pointer")
+        .map(|(a, t, _)| (a.clone(), t.clone()))
+        .collect()
+}
+
+/// Two fingers on `x`, 180 device pixels apart on its row 1, the second
+/// then moving halfway in: the events of each step after the downs.
+fn pinch_on_x(h: &mut Host, screen: bool) -> Vec<Vec<(String, String, Value)>> {
+    let mut steps = Vec::new();
+    steps.push(on_x(h, 0, Phase::Down, (20.0, 30.0), screen).1);
+    steps.push(on_x(h, 1, Phase::Down, (200.0, 30.0), screen).1);
+    steps.push(on_x(h, 1, Phase::Move, (110.0, 30.0), screen).1);
+    steps.push(on_x(h, 1, Phase::Up, (110.0, 30.0), screen).1);
+    steps.push(on_x(h, 0, Phase::Up, (20.0, 30.0), screen).1);
+    steps
+}
+
+#[test]
+fn two_fingers_on_a_passive_surface_pinch_the_gesture_zone_beneath_at_their_screen_cells() {
+    let mut h = passive("<div id=a data-on=click style='inset:0'>a</div>");
+    let steps = pinch_on_x(&mut h, true);
+    assert!(heard(&steps[0]).is_empty(), "{:?}", steps[0]);
+    assert!(heard(&steps[1]).is_empty(), "{:?}", steps[1]);
+    // Its first finger is at screen pixel (57.5, 82.5), cell (3, 2), and on
+    // the surface's own cell (1, 1), outside the zone: the zone is hit
+    // where the fingers are on the screen. Halfway in, the centre is at
+    // screen pixel (102.5, 82.5), cell (6, 2), and the spread halved.
+    assert_eq!(
+        heard(&steps[2]),
+        [ev("gesturestart", "work"), ev("gesture", "work")]
+    );
+    let gesture = &steps[2][steps[2].len() - 1].2;
+    assert_eq!(
+        (gesture["c"].clone(), gesture["r"].clone()),
+        (json!(6), json!(2))
+    );
+    assert_eq!(gesture["scale"], json!(0.5));
+    assert_eq!(heard(&steps[3]), [ev("gestureend", "work")]);
+    // The surface heard nothing of them: the first finger's lift is no tap.
+    assert!(heard(&steps[4]).is_empty(), "{:?}", steps[4]);
+}
+
+#[test]
+fn without_its_screen_point_a_finger_on_a_surface_reaches_no_zone() {
+    let mut h = passive("<div id=a data-on=click style='inset:0'>a</div>");
+    let steps = pinch_on_x(&mut h, false);
+    assert!(
+        steps.iter().flatten().all(|(_, t, _)| t != "work"),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn a_gesture_listener_on_the_surface_keeps_its_fingers() {
+    let mut h = passive("<div id=g data-on=gesture style='inset:0'>g</div>");
+    let steps = pinch_on_x(&mut h, true);
+    assert_eq!(
+        heard(&steps[2]),
+        [ev("gesturestart", "g"), ev("gesture", "g")]
+    );
+    assert_eq!(heard(&steps[3]), [ev("gestureend", "g")]);
+    assert!(
+        steps.iter().flatten().all(|(_, t, _)| t != "work"),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn a_drag_or_a_pan_already_under_way_keeps_its_finger_from_the_zone() {
+    use hotty_blitz::Touch;
+    for body in [
+        // Nothing scrolls: the finger drags on the surface.
+        "<div id=a data-on='click drag' style='inset:0'>a</div>",
+        // It scrolls: the finger pans it.
+        "<div id=a style='inset:0;overflow:auto'><div style='height:2000px'>a</div></div>",
+    ] {
+        let mut h = passive(body);
+        on_x(&mut h, 0, Phase::Down, (20.0, 30.0), true);
+        let (first, _) = on_x(&mut h, 0, Phase::Move, (20.0, 90.0), true);
+        assert_ne!(first, Touch::Undecided, "{body}");
+        let mut got = Vec::new();
+        got.extend(on_x(&mut h, 1, Phase::Down, (200.0, 30.0), true).1);
+        got.extend(on_x(&mut h, 1, Phase::Move, (110.0, 30.0), true).1);
+        let (again, more) = on_x(&mut h, 0, Phase::Move, (20.0, 120.0), true);
+        got.extend(more);
+        got.extend(on_x(&mut h, 1, Phase::Up, (110.0, 30.0), true).1);
+        got.extend(on_x(&mut h, 0, Phase::Up, (20.0, 120.0), true).1);
+        assert!(got.iter().all(|(_, t, _)| t != "work"), "{body}: {got:?}");
+        assert_eq!(again, first, "{body}");
+    }
+}
+
+#[test]
+fn a_quick_second_finger_on_a_passive_surface_leaves_the_first_its_tap() {
+    let mut h = passive("<div id=a data-on=click style='inset:0'>a</div>");
+    on_x(&mut h, 0, Phase::Down, (20.0, 30.0), true);
+    on_x(&mut h, 1, Phase::Down, (200.0, 30.0), true);
+    let lift = on_x(&mut h, 1, Phase::Up, (200.0, 30.0), true).1;
+    assert!(heard(&lift).is_empty(), "{lift:?}");
+    let tap = on_x(&mut h, 0, Phase::Up, (20.0, 30.0), true).1;
+    assert!(heard(&tap).contains(&ev("click", "a")), "{tap:?}");
+}
+
+#[test]
+fn a_stage_keeps_the_fingers_on_it_from_the_zone_beneath() {
+    let mut h = staged();
+    open_stage(&mut h);
+    assert_eq!(zones(&mut h, Some(both())), None);
+    let mut got = Vec::new();
+    for (id, phase, cell) in [
+        (0, Phase::Down, (11.0, 5.0)),
+        (1, Phase::Down, (19.0, 5.0)),
+        (1, Phase::Move, (15.0, 5.0)),
+        (1, Phase::Up, (15.0, 5.0)),
+        (0, Phase::Up, (11.0, 5.0)),
+    ] {
+        let screen = at(cell.0, cell.1);
+        // The stage is placed at cell (10, 4).
+        let local = (screen.0 - 100.0, screen.1 - 80.0);
+        let out = h.input_cells(
+            Some("stage"),
+            &PointerInput {
+                device: Device::Touch,
+                id,
+                phase,
+                x: local.0,
+                y: local.1,
+                reports: true,
+                at_screen: true,
+                ..PointerInput::default()
+            },
+            &CellsInput {
+                screen: Some(screen),
+                ..CellsInput::default()
+            },
+        );
+        assert_eq!(out.touch, hotty_blitz::Touch::Surface);
+        got.extend(zone_events(&mut h, out.effects));
+    }
+    assert!(got.iter().all(|(_, t)| t != "work"), "{got:?}");
+}
+
+/// A finger at `screen`, a device pixel of the screen's cells, on the
+/// cells or on surface `x` (whose top left is at `ORIGIN`): every event
+/// told.
+fn mixed(
+    h: &mut Host,
+    on_surface: bool,
+    id: u64,
+    phase: Phase,
+    screen: (f32, f32),
+) -> Vec<(String, String, Value)> {
+    if on_surface {
+        let local = (screen.0 - ORIGIN.0, screen.1 - ORIGIN.1);
+        return on_x(h, id, phase, local, true).1;
+    }
+    let out = h.input_cells(
+        None,
+        &PointerInput {
+            device: Device::Touch,
+            id,
+            phase,
+            x: screen.0,
+            y: screen.1,
+            reports: true,
+            at_screen: true,
+            ..PointerInput::default()
+        },
+        &CellsInput::default(),
+    );
+    told(h, out.effects)
+}
+
+#[test]
+fn a_finger_on_the_cells_and_one_on_a_passive_surface_pinch_the_zone_in_either_order() {
+    // Row 4 of the screen, under the surface; cells 3 and 15, the second
+    // moving to 9: the centre at cell (6, 4), the spread halved.
+    let (a, b, b2) = ((57.5, 135.0), (237.5, 135.0), (147.5, 135.0));
+    for first_on_surface in [false, true] {
+        let mut h = passive("<div id=a data-on=click style='inset:0'>a</div>");
+        let second = !first_on_surface;
+        let down = [
+            mixed(&mut h, first_on_surface, 0, Phase::Down, a),
+            mixed(&mut h, second, 1, Phase::Down, b),
+        ];
+        assert!(down.iter().all(|got| heard(got).is_empty()), "{down:?}");
+        let got = mixed(&mut h, second, 1, Phase::Move, b2);
+        assert_eq!(
+            heard(&got),
+            [ev("gesturestart", "work"), ev("gesture", "work")],
+            "first on the surface: {first_on_surface}"
+        );
+        let g = &got[got.len() - 1].2;
+        assert_eq!((g["c"].clone(), g["r"].clone()), (json!(6), json!(4)));
+        assert_eq!(g["scale"], json!(0.5));
+        // The first finger's moves are the gesture's now, and nothing else's.
+        let got = mixed(&mut h, first_on_surface, 0, Phase::Move, (42.5, 135.0));
+        assert_eq!(heard(&got), [ev("gesture", "work")], "{got:?}");
+        let got = mixed(&mut h, second, 1, Phase::Up, b2);
+        assert_eq!(heard(&got), [ev("gestureend", "work")]);
+        let got = mixed(&mut h, first_on_surface, 0, Phase::Up, (42.5, 135.0));
+        assert!(heard(&got).is_empty(), "{got:?}");
+    }
+}

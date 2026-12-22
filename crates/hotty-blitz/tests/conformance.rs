@@ -764,7 +764,9 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
         if !f.cells && f.surface.is_empty() {
             return Touch::Terminal;
         }
-        let out = host.input(
+        // A surface here is placed at the top left of the screen's cells:
+        // a finger's point on it is its point on the screen (§9.13).
+        let out = host.input_cells(
             (!f.cells).then_some(f.surface.as_str()),
             &PointerInput {
                 device: Device::Touch,
@@ -776,6 +778,10 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
                 reports,
                 at_screen: true,
                 ..PointerInput::default()
+            },
+            &CellsInput {
+                screen: (!f.cells).then_some(f.at),
+                ..CellsInput::default()
             },
         );
         keep(host.pace(out.effects), sent);

@@ -44,6 +44,9 @@ pub(crate) struct Zones {
     drain_pinch: bool,
     /// Fingers whose input a zone ended early: nothing until they lift.
     pub drained: Vec<u64>,
+    /// Where on the screen's cells, in device pixels, the touch being
+    /// handled is, as `Host::input_cells` tells it.
+    pub touch_screen: Option<(f32, f32)>,
 }
 
 /// A swipe (SPEC §9.13): the zone it began in, the screen cell it began
@@ -463,6 +466,38 @@ impl Host {
     /// joins a gesture under way. None when it is no gesture's.
     pub(crate) fn zone_finger_down(&mut self, p: &PointerInput) -> Option<Vec<Effect>> {
         let at = (p.x, p.y);
+        if let Some(effects) = self.zone_gesture_joined(p) {
+            return Some(effects);
+        }
+        let first = self.cells_finger.as_ref()?;
+        let id = first.zone_gesture.clone()?;
+        // A pan the terminal took, or an area's drag, keeps its finger; a
+        // swipe gives way to the gesture.
+        let taken = match first.touch {
+            CellsTouch::Mouse if first.zoned => false,
+            CellsTouch::Terminal | CellsTouch::Mouse => !first.tap,
+            CellsTouch::Undecided => false,
+        };
+        if taken || self.zones.drained.contains(&first.id) {
+            return None;
+        }
+        if self
+            .gesture_zone(at.0, at.1, p.reports, p.at_screen)
+            .as_deref()
+            != Some(&id)
+        {
+            return None;
+        }
+        let first = (first.id, first.at);
+        self.zone_pinch_pending(id, first, p);
+        Some(Vec::new())
+    }
+
+    /// Another finger down while a gesture over cells is under way or
+    /// pending: a third joins it inside its zone once it has started, and
+    /// goes nowhere until it lifts otherwise (§9.8). None with no gesture.
+    pub(crate) fn zone_gesture_joined(&mut self, p: &PointerInput) -> Option<Vec<Effect>> {
+        let at = (p.x, p.y);
         if let Some((id, alt, started)) = self
             .zones
             .gesture
@@ -487,26 +522,14 @@ impl Host {
             self.pinch_owe();
             return Some(Vec::new());
         }
-        let first = self.cells_finger.as_ref()?;
-        let id = first.zone_gesture.clone()?;
-        // A pan the terminal took, or an area's drag, keeps its finger; a
-        // swipe gives way to the gesture.
-        let taken = match first.touch {
-            CellsTouch::Mouse if first.zoned => false,
-            CellsTouch::Terminal | CellsTouch::Mouse => !first.tap,
-            CellsTouch::Undecided => false,
-        };
-        if taken || self.zones.drained.contains(&first.id) {
-            return None;
-        }
-        if self
-            .gesture_zone(at.0, at.1, p.reports, p.at_screen)
-            .as_deref()
-            != Some(&id)
-        {
-            return None;
-        }
-        let members = vec![(first.id, first.at), (p.id, at)];
+        None
+    }
+
+    /// A second finger, at `p`, with `first` (id and where it is now) in
+    /// gesture zone `id`: a gesture, once one goes past the slop.
+    fn zone_pinch_pending(&mut self, id: String, first: (u64, (f32, f32)), p: &PointerInput) {
+        let at = (p.x, p.y);
+        let members = vec![first, (p.id, at)];
         self.zones.gesture = Some(Pinch {
             id,
             alt: self.menu.on_alt,
@@ -526,7 +549,45 @@ impl Host {
             owed: false,
             told: None,
         });
+    }
+
+    /// A second finger at `p`, on the screen's cells, while `first` (its
+    /// id and screen point) is down on a surface (SPEC §9.13): a gesture,
+    /// pending, when both are in one gesture zone. The caller has seen
+    /// that no element under either asks for `gesture` and that nothing
+    /// of `first` was delivered yet. Some when the zone has `p`.
+    pub(crate) fn zone_surface_pinch(
+        &mut self,
+        first: (u64, (f32, f32)),
+        p: &PointerInput,
+    ) -> Option<Vec<Effect>> {
+        if self.zones.drained.contains(&first.0) {
+            return None;
+        }
+        let id = self.gesture_zone(p.x, p.y, p.reports, p.at_screen)?;
+        if self
+            .gesture_zone(first.1.0, first.1.1, p.reports, p.at_screen)
+            .as_deref()
+            != Some(&id)
+        {
+            return None;
+        }
+        self.zone_pinch_pending(id, first, p);
         Some(Vec::new())
+    }
+
+    /// Whether a gesture of fingers over cells is pending or under way.
+    pub(crate) fn zone_gesture_of_fingers(&self) -> bool {
+        self.zones.gesture.as_ref().is_some_and(|g| !g.touchpad)
+    }
+
+    /// The fingers of the gesture over cells.
+    pub(crate) fn zone_gesture_members(&self) -> Vec<u64> {
+        self.zones
+            .gesture
+            .as_ref()
+            .map(|g| g.members.iter().map(|m| m.0).collect())
+            .unwrap_or_default()
     }
 
     /// Whether finger `id` is in the gesture over cells.

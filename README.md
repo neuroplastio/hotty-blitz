@@ -397,8 +397,14 @@ asks for the wheel or a gesture first.
 needs in a `hotty_cells_input`: a direct scroll (`HOTTY_CELLS_DIRECT`, its
 begin after the fingers touched, never guessed from a pause), a cancel, the
 scrollback shown, and over a surface the pointer's point on the screen.
-`hotty_host_scroll` and `hotty_host_pinch` keep 0.13.0's layout and
-behaviour.
+`hotty_host_input_cells` is `hotty_host_input` with the same struct: for a
+finger on a surface, `HOTTY_CELLS_SCREEN` with its point on the screen
+lets two fingers there, under no element that asks for a gesture and with
+nothing of the first delivered yet, make a gesture of the zone beneath,
+as on the cells. One finger on the cells and one on a surface make one as
+well, in either order. `hotty_host_scroll`, `hotty_host_pinch` and
+`hotty_host_input` keep 0.13.0's layout and behaviour: without the screen
+point a finger on a surface reaches no zone.
 
 ## Text fields
 

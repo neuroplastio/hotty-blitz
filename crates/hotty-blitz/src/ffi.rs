@@ -1036,6 +1036,35 @@ pub unsafe extern "C" fn hotty_host_input(
     unsafe { hotty_host_input_moves(h, surface, input, 1, mouse, nmouse, fx) }
 }
 
+/// `hotty_host_input`, with what the terminal tells for the input over
+/// cells (SPEC §9.13; `Host::input_cells`): with `HOTTY_CELLS_SCREEN`,
+/// where on the screen's cells a finger on a surface is, so that a gesture
+/// zone beneath can take it. See include/hotty_blitz.h.
+///
+/// # Safety
+/// As `hotty_host_input`; `cells` may be null, which is `hotty_host_input`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_input_cells(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    input: *const HottyInput,
+    cells: *const HottyCellsInput,
+    mouse: *mut HottyMouse,
+    nmouse: *mut usize,
+    fx: *const HottyEffects,
+) -> u32 {
+    let cells = cells_input(unsafe { cells.as_ref() });
+    let screen = cells.screen.filter(|_| !cells.scrollback);
+    if let Some(h) = unsafe { h.as_mut() } {
+        h.host.zones.touch_screen = screen;
+    }
+    let whose = unsafe { hotty_host_input(h, surface, input, mouse, nmouse, fx) };
+    if let Some(h) = unsafe { h.as_mut() } {
+        h.host.zones.touch_screen = None;
+    }
+    whose
+}
+
 /// The moves of one pointer since the last call, oldest first, taken as
 /// one (SPEC §9.1, §9.4; `Host::input_moves`): each one's point reaches a
 /// drag's path, its ink and its velocity, and the last is handled once for
@@ -2867,6 +2896,83 @@ mod tests {
         };
         // Over the scrollback no zone takes it.
         assert!(!unsafe { hotty_host_scroll_cells(h, std::ptr::null(), &pad, &cells, &fx) });
+        // Two fingers on a surface with no gesture element, its top left at
+        // screen pixel (64, 68), told through hotty_host_input_cells: the
+        // zone beneath's. Through hotty_host_input, none.
+        host.handle(&hotty::Message::new(
+            [("a", "doc"), ("s", "x"), ("q", "2")].into_iter().collect(),
+            b"<style>body{margin:0}</style><p data-on=click style='margin:0;height:100vh'>p</p>"
+                .to_vec(),
+        ));
+        host.handle(&hotty::Message::new(
+            [
+                ("a", "place"),
+                ("s", "x"),
+                ("c", "12"),
+                ("r", "3"),
+                ("q", "2"),
+            ]
+            .into_iter()
+            .collect(),
+            Vec::new(),
+        ));
+        host.render_dirty(&mut |_, _, _| {});
+        events();
+        let x = c"x";
+        for told in [false, true] {
+            let mut zoned = Vec::new();
+            for (id, phase, lx) in [
+                (1, HOTTY_PHASE_DOWN, 10.0),
+                (2, HOTTY_PHASE_DOWN, 150.0),
+                (2, HOTTY_PHASE_MOVE, 80.0),
+                (2, HOTTY_PHASE_UP, 80.0),
+                (1, HOTTY_PHASE_UP, 10.0),
+            ] {
+                let input = HottyInput {
+                    kind: HOTTY_POINTER_TOUCH,
+                    id,
+                    phase,
+                    x: lx,
+                    y: 10.0,
+                    pressure: -1.0,
+                    ..HottyInput::default()
+                };
+                let cells = HottyCellsInput {
+                    flags: HOTTY_CELLS_SCREEN,
+                    sx: lx + 64.0,
+                    sy: 78.0,
+                };
+                unsafe {
+                    if told {
+                        hotty_host_input_cells(
+                            h,
+                            x.as_ptr(),
+                            &input,
+                            &cells,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            &fx,
+                        );
+                    } else {
+                        hotty_host_input(
+                            h,
+                            x.as_ptr(),
+                            &input,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            &fx,
+                        );
+                    }
+                }
+                zoned.extend(events().into_iter().filter(|e| e.1 == "work").map(|e| e.0));
+            }
+            let want: &[&str] = if told {
+                &["gesturestart", "gesture", "gestureend"]
+            } else {
+                &[]
+            };
+            assert_eq!(zoned, want, "told {told}");
+        }
         unsafe { hotty_host_free(h) };
     }
 

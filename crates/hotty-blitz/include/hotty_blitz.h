@@ -608,6 +608,20 @@ bool hotty_host_scroll_cells(hotty_host *h, const char *surface, const hotty_scr
 bool hotty_host_pinch_cells(hotty_host *h, const char *surface, const hotty_pinch *pinch,
                             const hotty_cells_input *cells, const hotty_effects *fx);
 
+/* hotty_host_input with what the terminal tells for the input over cells
+ * (cells may be NULL, which is hotty_host_input). For a finger on a surface,
+ * pass HOTTY_CELLS_SCREEN with where it is on the screen's cells, at least
+ * when it touches: two fingers on a surface where no element under either
+ * has gesture in its data-on, the first not yet a tap's, a pan's or a drag's,
+ * go to a gesture zone beneath both (SPEC 9.13), as on the cells, and the
+ * surface hears nothing more of them. A third joins a gesture under way.
+ * Without the screen point a finger on a surface never reaches a zone.
+ * Fingers split between the cells and a surface make no gesture of a zone
+ * together, unless one joins a gesture already under way. */
+uint32_t hotty_host_input_cells(hotty_host *h, const char *surface, const hotty_input *input,
+                                const hotty_cells_input *cells, hotty_mouse *mouse,
+                                size_t *nmouse, const hotty_effects *fx);
+
 /* The terminal offers input over cells (SPEC 9.13): a 0.13 session's
  * features list zones, and padswipe with it where the terminal passes
  * HOTTY_CELLS_DIRECT. Off by default; turning it off ends what the zones

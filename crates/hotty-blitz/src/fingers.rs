@@ -37,6 +37,10 @@ pub(crate) struct Finger {
     /// When it touched: a drag it becomes counts its points from then
     /// (§9.1).
     pub down: input::Stamp,
+    /// Its screen point less its point on the surface, in device pixels,
+    /// when the terminal told where it is (`Host::input_cells`): input
+    /// zones beneath are hit there (§9.13).
+    pub offset: Option<(f32, f32)>,
 }
 
 impl Finger {
@@ -132,6 +136,15 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f64 {
     f64::from(b.0 - a.0).hypot(f64::from(b.1 - a.1))
 }
 
+/// `p` at the screen point its surface point is `offset` from.
+fn on_screen(p: &PointerInput, offset: (f32, f32)) -> PointerInput {
+    PointerInput {
+        x: p.x + offset.0,
+        y: p.y + offset.1,
+        ..*p
+    }
+}
+
 /// Whether `a` and `b` come from one pointer: the mouse, the pen and a
 /// touchpad's pointer are one, a finger is its own by its id.
 pub(crate) fn same_pointer(a: &PointerInput, b: &PointerInput) -> bool {
@@ -203,6 +216,23 @@ impl Host {
     ///   the reports the terminal makes of it.
     pub fn input(&mut self, surface: Option<&str>, p: &PointerInput) -> InputOutcome {
         self.input_at(surface, p, input::Stamp::of(p))
+    }
+
+    /// [`Host::input`], with what the terminal tells for input over cells
+    /// (SPEC §9.13): `cells.screen`, where on the screen's cells a finger
+    /// on a surface is, lets a gesture zone beneath that surface take two
+    /// fingers no element of it asks `gesture` for. Without it a finger on
+    /// a surface never reaches a zone, as with [`Host::input`].
+    pub fn input_cells(
+        &mut self,
+        surface: Option<&str>,
+        p: &PointerInput,
+        cells: &crate::CellsInput,
+    ) -> InputOutcome {
+        self.zones.touch_screen = cells.screen.filter(|_| !cells.scrollback);
+        let out = self.input(surface, p);
+        self.zones.touch_screen = None;
+        out
     }
 
     /// [`Host::input`] for an input that happened at `stamp`: one that
@@ -401,8 +431,10 @@ impl Host {
         enter(&mut self.working, surface);
         // A tap is a click of its own (SPEC §9).
         self.click_run = None;
+        let zoned = |h: &Self| h.in_zone_gesture(p.id) || h.zones.drained.contains(&p.id);
         let out = match p.phase {
             Phase::Down => self.finger_down(surface, p),
+            _ if zoned(self) => self.zone_surface_finger(p),
             Phase::Move => self.finger_move(p),
             Phase::Up => self.finger_up(p),
             Phase::Cancel | Phase::Leave => self.finger_cancel(p.id),
@@ -500,7 +532,18 @@ impl Host {
             idle: false,
             gesture,
             down: input::stamp(),
+            offset: self.zones.touch_screen.map(|(x, y)| (x - p.x, y - p.y)),
         };
+        if let Some(effects) = self.zone_surface_down(&f, p) {
+            // A gesture zone beneath has it: the surface keeps it idle.
+            out.effects.extend(effects);
+            f.idle = true;
+            f.touch = Touch::Surface;
+            f.tap = false;
+            out.touch = Touch::Undecided;
+            self.fingers.push(f);
+            return out;
+        }
         if !self.fingers.is_empty() {
             if let Some(g) = self
                 .recogniser
@@ -567,6 +610,111 @@ impl Host {
         out.touch = f.touch;
         self.fingers.push(f);
         out
+    }
+
+    /// A finger touched a surface (SPEC §9.13): a gesture zone beneath has
+    /// it when the element under it asks for no `gesture`, and either a
+    /// gesture over cells is pending or under way, or one other finger is
+    /// down, on the cells or on a surface under no such element either,
+    /// with nothing of it delivered yet. Some when a zone has it.
+    fn zone_surface_down(&mut self, f: &Finger, p: &PointerInput) -> Option<Vec<Effect>> {
+        let offset = f.offset?;
+        if f.gesture.is_some() || p.mods.alt {
+            return None;
+        }
+        // The gate as for a pinch over a surface: the program reads the
+        // mouse, and the terminal shows the screen (`Host::input_cells`).
+        let at = PointerInput {
+            reports: self.mouse_tracking,
+            at_screen: true,
+            ..on_screen(p, offset)
+        };
+        if self.zone_gesture_of_fingers() || self.fingers.is_empty() {
+            // Joining, or with a finger on the cells: as on the cells.
+            return self.zone_finger_down(&at);
+        }
+        let first = self.fresh_surface_finger()?;
+        self.zone_surface_pinch(first, &at)
+    }
+
+    /// A finger touched the cells while none is down there (SPEC §9.13):
+    /// a gesture of fingers under way takes it as it takes one on a
+    /// surface, and one other finger down on a surface, under no element
+    /// with `gesture` and with nothing of it delivered yet, makes a
+    /// gesture of a zone beneath both with it. Some when a zone has it.
+    pub(crate) fn zone_cells_down(&mut self, p: &PointerInput) -> Option<Vec<Effect>> {
+        if self.cells_finger.is_some() || p.mods.alt {
+            return None;
+        }
+        if self.zone_gesture_of_fingers() {
+            return self.zone_gesture_joined(p);
+        }
+        let first = self.fresh_surface_finger()?;
+        self.zone_surface_pinch(first, p)
+    }
+
+    /// The one finger down on a surface, by its id and its screen point,
+    /// when the terminal told where it is and nothing of it was delivered
+    /// yet: no element with `gesture` under it, no pan, drag or context
+    /// gesture, nothing idle.
+    fn fresh_surface_finger(&self) -> Option<(u64, (f32, f32))> {
+        let [o] = self.fingers.as_slice() else {
+            return None;
+        };
+        let fresh = o.tap
+            && !o.idle
+            && !o.context_menu
+            && o.gesture.is_none()
+            && matches!(o.touch, Touch::Undecided | Touch::Terminal);
+        let off = o.offset.filter(|_| fresh)?;
+        Some((o.id, (o.at.0 + off.0, o.at.1 + off.1)))
+    }
+
+    /// A finger on a surface that a gesture zone has, or ended early
+    /// (§9.13): before the gesture starts it goes on as it was on the
+    /// surface; once it starts, and after, the surface keeps it idle and
+    /// its input is the zone's until it lifts.
+    fn zone_surface_finger(&mut self, p: &PointerInput) -> TouchOutcome {
+        let Some(i) = self.finger_at(p.id) else {
+            return TouchOutcome::default();
+        };
+        let at = on_screen(p, self.fingers[i].offset.unwrap_or_default());
+        let effects = if self.in_zone_gesture(p.id) {
+            self.zone_finger(&at)
+        } else {
+            Vec::new()
+        };
+        if self.zones_gesture_started() {
+            let members = self.zone_gesture_members();
+            for f in self.fingers.iter_mut().filter(|f| members.contains(&f.id)) {
+                f.idle = true;
+                f.touch = Touch::Surface;
+                f.tap = false;
+            }
+        }
+        let drained = self.zones.drained.contains(&p.id);
+        let held = drained || self.in_zone_gesture(p.id) && self.zones_gesture_started();
+        if !held {
+            let mut out = match p.phase {
+                Phase::Move => self.finger_move(p),
+                Phase::Up => self.finger_up(p),
+                Phase::Cancel | Phase::Leave => self.finger_cancel(p.id),
+                Phase::Hold => self.finger_hold(p),
+                Phase::Down => TouchOutcome::default(),
+            };
+            out.effects.splice(0..0, effects);
+            return out;
+        }
+        if drained {
+            self.finger_drained(&at);
+        }
+        if matches!(p.phase, Phase::Up | Phase::Cancel | Phase::Leave) {
+            self.forget_finger(p.id);
+        }
+        TouchOutcome {
+            touch: Touch::Surface,
+            effects,
+        }
     }
 
     /// A finger that touched while others are down, as none of them makes
@@ -1376,6 +1524,13 @@ impl Host {
         };
         match p.phase {
             Phase::Down => {
+                if let Some(effects) = self.zone_cells_down(p) {
+                    return crate::CellsTouchOutcome {
+                        touch: CellsTouch::Undecided,
+                        effects,
+                        ..Default::default()
+                    };
+                }
                 if self.cells_finger.as_ref().is_some_and(|f| f.id != p.id)
                     && let Some(effects) = self.zone_finger_down(p)
                 {
