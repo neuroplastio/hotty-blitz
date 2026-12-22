@@ -2034,18 +2034,21 @@ impl Host {
                 break;
             }
             let effects = match q {
-                Queued::Move(p, stamp) => {
+                Queued::Move(p, stamp, screen) => {
                     // A run of one pointer's moves is taken as one, as a
                     // frame's are (Host::input_moves): each one's point, its
                     // last's events.
                     let next = queued.get(i + 1);
                     if next.is_some_and(
-                        |n| matches!(n, Queued::Move(next, _) if fingers::same_pointer(p, next)),
+                        |n| matches!(n, Queued::Move(next, ..) if fingers::same_pointer(p, next)),
                     ) {
                         self.trail_at(Some(name), p, *stamp);
                         continue;
                     }
-                    self.input_at(Some(name), p, *stamp).effects
+                    let told = std::mem::replace(&mut self.zones.touch_screen, *screen);
+                    let out = self.input_at(Some(name), p, *stamp);
+                    self.zones.touch_screen = told;
+                    out.effects
                 }
                 Queued::Wheel(step) => self.wheel_step(name, step),
             };
@@ -2114,7 +2117,7 @@ impl Host {
         };
         if !paced {
             a.queued.retain(|q| match q {
-                Queued::Move(q, _) => {
+                Queued::Move(q, ..) => {
                     (q.device == Device::Touch) != (p.device == Device::Touch) || q.id != p.id
                 }
                 Queued::Wheel(_) => true,
@@ -2124,7 +2127,11 @@ impl Host {
         {
             a.queued.remove(last);
         }
-        a.queued.push(Queued::Move(*p, input::Stamp::of(p)));
+        a.queued.push(Queued::Move(
+            *p,
+            input::Stamp::of(p),
+            self.zones.touch_screen,
+        ));
         true
     }
 
@@ -5340,7 +5347,7 @@ mod away_tests {
             .queued
             .iter()
             .filter_map(|q| match q {
-                Queued::Move(p, _) => Some((p.id, p.x)),
+                Queued::Move(p, ..) => Some((p.id, p.x)),
                 Queued::Wheel(_) => None,
             })
             .collect();

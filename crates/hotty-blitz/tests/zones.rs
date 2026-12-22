@@ -1295,3 +1295,77 @@ fn a_finger_on_the_cells_and_one_on_a_passive_surface_pinch_the_zone_in_either_o
         assert!(heard(&got).is_empty(), "{got:?}");
     }
 }
+
+#[test]
+fn a_pinch_follows_the_screen_points_told_after_its_surface_moves() {
+    // Cells 10×20 at one device pixel a CSS pixel; one gesture zone over
+    // the first 60×20 cells. Contacts at screen x 175 and 375; the second
+    // moves to 325, then the surface moves right by 50 and the second goes
+    // to 275 on the screen, 225 on the surface. The pinch is the screen's:
+    // centre 225 (cell 22), spread 100 of 200, translation -50.
+    for first_on_surface in [true, false] {
+        let mut h = session(false);
+        let html = "<style>body{margin:0}div{position:absolute;inset:0}</style>\
+                    <div id=a data-on=click>a</div>";
+        h.handle(&cmd(
+            &[("a", "doc"), ("s", "x"), ("q", "2")],
+            html.as_bytes(),
+        ));
+        h.handle(&cmd(
+            &[
+                ("a", "place"),
+                ("s", "x"),
+                ("c", "60"),
+                ("r", "10"),
+                ("q", "2"),
+            ],
+            b"",
+        ));
+        h.render_dirty(&mut |_, _, _| {});
+        let wide = json!([{"id": "wide", "c": 0, "r": 0, "w": 60, "h": 20, "gesture": true}]);
+        assert_eq!(zones(&mut h, Some(wide)), None);
+        let y = 50.0;
+        // A finger at screen x `sx` while the surface's left edge is at
+        // `origin`: on the surface, or (`cells`) on the cells.
+        let mut step = |h: &mut Host, id: u64, phase: Phase, sx: f32, origin: f32, cells: bool| {
+            let out = h.input_cells(
+                (!cells).then_some("x"),
+                &PointerInput {
+                    device: Device::Touch,
+                    id,
+                    phase,
+                    x: if cells { sx } else { sx - origin },
+                    y,
+                    reports: true,
+                    at_screen: true,
+                    ..PointerInput::default()
+                },
+                &CellsInput {
+                    screen: (!cells).then_some((sx, y)),
+                    ..CellsInput::default()
+                },
+            );
+            told(h, out.effects)
+        };
+        let a_cells = !first_on_surface;
+        step(&mut h, 0, Phase::Down, 175.0, 0.0, a_cells);
+        step(&mut h, 1, Phase::Down, 375.0, 0.0, false);
+        let got = step(&mut h, 1, Phase::Move, 325.0, 0.0, false);
+        assert!(heard(&got).contains(&ev("gesturestart", "wide")), "{got:?}");
+        // The surface moved: the first finger, still, tells nothing.
+        let got = step(&mut h, 1, Phase::Move, 275.0, 50.0, false);
+        let g = &got.last().expect("a gesture").2;
+        assert_eq!(g["scale"], json!(0.5), "{got:?}");
+        let got = step(&mut h, 1, Phase::Up, 275.0, 50.0, false);
+        let end = got
+            .iter()
+            .find(|(a, _, _)| a == "gestureend")
+            .map(|(_, _, b)| b.clone())
+            .expect("gestureend");
+        assert_eq!(end["c"], json!(22), "{end}");
+        assert_eq!(end["scale"], json!(0.5), "{end}");
+        assert_eq!(end["translation"], json!([-50.0, 0.0]), "{end}");
+        let got = step(&mut h, 0, Phase::Up, 175.0, 50.0, a_cells);
+        assert!(heard(&got).is_empty(), "{got:?}");
+    }
+}

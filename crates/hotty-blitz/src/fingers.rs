@@ -38,7 +38,7 @@ pub(crate) struct Finger {
     /// (§9.1).
     pub down: input::Stamp,
     /// Its screen point less its point on the surface, in device pixels,
-    /// when the terminal told where it is (`Host::input_cells`): input
+    /// as the terminal last told where it is (`Host::input_cells`): input
     /// zones beneath are hit there (§9.13).
     pub offset: Option<(f32, f32)>,
 }
@@ -431,6 +431,14 @@ impl Host {
         enter(&mut self.working, surface);
         // A tap is a click of its own (SPEC §9).
         self.click_run = None;
+        // Where the finger is on the screen, told again: its surface may
+        // have moved since it touched (SPEC §9.13).
+        if p.phase != Phase::Down
+            && let Some((x, y)) = self.zones.touch_screen
+            && let Some(i) = self.finger_at(p.id)
+        {
+            self.fingers[i].offset = Some((x - p.x, y - p.y));
+        }
         let zoned = |h: &Self| h.in_zone_gesture(p.id) || h.zones.drained.contains(&p.id);
         let out = match p.phase {
             Phase::Down => self.finger_down(surface, p),

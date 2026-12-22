@@ -63,7 +63,13 @@ pub(crate) enum Queued {
     /// A move of the pointer or of a dragging finger, with when it came:
     /// each one's latest, or every one on a paced surface, whose precise
     /// drags carry each point (SPEC §9.1).
-    Move(crate::PointerInput, crate::input::Stamp),
+    Move(
+        crate::PointerInput,
+        crate::input::Stamp,
+        /// Where on the screen's cells it was, as the terminal told it
+        /// (`Host::input_cells`).
+        Option<(f32, f32)>,
+    ),
     /// A step of the wheel gesture under way, whose element it already
     /// named (SPEC §9.9).
     Wheel(crate::fingers::WheelStep),

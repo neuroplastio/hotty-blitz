@@ -40,6 +40,11 @@ struct Mouse {
     alt_taken: Vec<String>,
     /// The fingers of touch steps, by the vectors' labels.
     fingers: std::collections::BTreeMap<u64, Finger>,
+    /// The terminal's cursor, column and row from 0, as `CSI r;c H` moved
+    /// it, and the cell each surface was last placed at: a finger on a
+    /// surface is there on the screen (SPEC §9.13).
+    cursor: (u16, u16),
+    origins: std::collections::BTreeMap<String, (u16, u16)>,
     /// A touchpad's pinch under way (pinch steps): the surface, where its
     /// centre has moved to, in device pixels, and its last transform.
     pinch: Option<(String, (f32, f32), f64, f64)>,
@@ -758,14 +763,20 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
     let reports = mouse.reports;
     let label = step["finger"].as_u64().unwrap_or(0);
     let m = Config::default().metrics;
+    let origins = mouse.origins.clone();
     // A phase of the finger: what the program hears of it, and whose the
     // touch is then, the program's mouse counting as a surface's.
     let mut phase_of = |host: &mut Host, f: &Finger, phase: Phase, sent: &mut Vec<u8>| {
         if !f.cells && f.surface.is_empty() {
             return Touch::Terminal;
         }
-        // A surface here is placed at the top left of the screen's cells:
-        // a finger's point on it is its point on the screen (§9.13).
+        // A finger's point on a surface is its point on the screen less
+        // the cell the surface was placed at (§9.13).
+        let (oc, or) = origins.get(&f.surface).copied().unwrap_or_default();
+        let origin = (
+            f32::from(oc) * m.cell_w as f32,
+            f32::from(or) * m.cell_h as f32,
+        );
         let out = host.input_cells(
             (!f.cells).then_some(f.surface.as_str()),
             &PointerInput {
@@ -780,7 +791,7 @@ fn touch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
                 ..PointerInput::default()
             },
             &CellsInput {
-                screen: (!f.cells).then_some(f.at),
+                screen: (!f.cells).then_some((f.at.0 + origin.0, f.at.1 + origin.1)),
                 ..CellsInput::default()
             },
         );
@@ -1014,12 +1025,30 @@ fn write_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
     // calls hotty_host_reset. The vectors also use writes for mouse modes.
     if text.contains("\x1bc") {
         host.reset();
+        host.set_cursor(0, 0);
         *mouse = Mouse {
             pressed: mouse.pressed,
             middle_paste: mouse.middle_paste,
             control_click: mouse.control_click,
             ..Mouse::default()
         };
+    }
+    // The cursor's moves (`CSI r;c H`), where the next placement goes.
+    let mut csi = text;
+    while let Some(i) = csi.find("\x1b[") {
+        csi = &csi[i + 2..];
+        let end = csi
+            .find(|c: char| !(c.is_ascii_digit() || c == ';'))
+            .unwrap_or(csi.len());
+        if csi[end..].starts_with('H') {
+            let mut n = csi[..end]
+                .split(';')
+                .map(|v| v.parse::<u16>().unwrap_or(1).max(1) - 1);
+            let row = n.next().unwrap_or(0);
+            let col = n.next().unwrap_or(0);
+            mouse.cursor = (col, row);
+            host.set_cursor(col, row);
+        }
     }
     let mut rest = text;
     while let Some(i) = rest.find("\x1b[?") {
@@ -1477,6 +1506,10 @@ fn run_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), Stri
                 .as_bytes()
                 .to_vec(),
         };
+        // A placement is at the cursor.
+        if let (Some("place"), Some(s)) = (control.get("a"), control.get("s")) {
+            mouse.origins.insert(s.to_string(), mouse.cursor);
+        }
         // Through the wire, as a program sends it.
         let (cmds, _) = decode(hotty::encode(&control, &payload).as_bytes());
         let mut sent = Vec::new();
