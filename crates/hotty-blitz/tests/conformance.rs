@@ -9,8 +9,9 @@ use common::read_body;
 use hotty::host::{Output, Splitter};
 use hotty::{Control, Message};
 use hotty_blitz::{
-    Config, CopyKey, Device, Effect, Host, Key, KeyName, KeySettings, Mods, MouseReport, Phase,
-    PinchInput, PinchPhase, PointerInput, PointerKind, ScrollInput, ScrollPhase, ScrollUnit, Touch,
+    CellsInput, Config, CopyKey, Device, Effect, Host, Key, KeyName, KeySettings, Mods,
+    MouseReport, Phase, PinchInput, PinchPhase, PointerInput, PointerKind, ScrollInput,
+    ScrollPhase, ScrollUnit, Touch,
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -362,7 +363,8 @@ fn pointer_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), 
     };
     let kind = match step["pointer"].as_str().unwrap() {
         "move" => {
-            let s = step["s"].as_str().unwrap().to_string();
+            // No `s`: over the cells (SPEC §9.13).
+            let s = step["s"].as_str().unwrap_or_default().to_string();
             let at = &step["at"];
             let (x, y) = if let Some(id) = at.as_str() {
                 let (x, y) = host
@@ -587,6 +589,15 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
     let mut sent = Vec::new();
     // A touchpad's pixels, or a notched wheel's lines (SPEC §9.9).
     let precise = step.get("precise").and_then(Value::as_bool);
+    // The platform's phase, where the step gives it (conformance/README).
+    let given = match step.get("phase").and_then(Value::as_str) {
+        None => None,
+        Some("begin") => Some(ScrollPhase::Begin),
+        Some("update") => Some(ScrollPhase::Update),
+        Some("end") => Some(ScrollPhase::End),
+        Some("cancel") => Some(ScrollPhase::End),
+        Some(other) => return Err(format!("unknown phase {other}")),
+    };
     let (cw, ch) = (
         f64::from(m.cell_w) / f64::from(m.scale),
         f64::from(m.cell_h) / f64::from(m.scale),
@@ -618,12 +629,19 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
         } else {
             (c * cw, r * ch)
         };
-        let phase = match precise {
-            Some(true) if i == 0 && !mouse.wheeling => ScrollPhase::Begin,
-            Some(true) => ScrollPhase::Update,
+        let phase = match (given, precise) {
+            (Some(phase), _) => phase,
+            (None, Some(true)) if i == 0 && !mouse.wheeling => ScrollPhase::Begin,
+            (None, Some(true)) => ScrollPhase::Update,
             _ => ScrollPhase::None,
         };
-        let out = host.scroll(&surface, &wheel(dx, dy, phase));
+        // A phased step is a direct touchpad scroll (SPEC §9.13).
+        let cells = CellsInput {
+            direct: given.is_some(),
+            cancel: step["phase"] == "cancel",
+            ..CellsInput::default()
+        };
+        let out = host.scroll_cells(&surface, &wheel(dx, dy, phase), &cells);
         terminal |= !out.taken;
         for e in host.pace(out.effects) {
             if let Effect::Reply(b) = e {
@@ -632,8 +650,8 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
         }
     }
     // The gesture ends before the next step, and a wheel the host shows
-    // comes to rest.
-    let rests = step.get("rest").and_then(Value::as_bool) != Some(false);
+    // comes to rest; a phased step ends only at its own end or cancel.
+    let rests = given.is_none() && step.get("rest").and_then(Value::as_bool) != Some(false);
     if rests {
         let end = host.scroll(&surface, &wheel(0.0, 0.0, ScrollPhase::End));
         for e in host.pace(end.effects) {
@@ -645,7 +663,10 @@ fn wheel_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
             std::thread::sleep(Duration::from_millis(170));
         }
     }
-    mouse.wheeling = !rests;
+    mouse.wheeling = match given {
+        Some(phase) => phase != ScrollPhase::End,
+        None => !rests,
+    };
     host.render_dirty(&mut |_, _, _| {});
     let fx = host.take_events();
     for e in host.pace(fx) {
@@ -869,6 +890,7 @@ fn pinch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
         "begin" => PinchPhase::Begin,
         "update" => PinchPhase::Update,
         "end" => PinchPhase::End,
+        "cancel" => PinchPhase::Cancel,
         other => return Err(format!("unknown pinch {other}")),
     };
     if phase == PinchPhase::Begin {
@@ -899,27 +921,28 @@ fn pinch_step(host: &mut Host, mouse: &mut Mouse, step: &Value) -> Result<(), St
         }
         _ => (scale, angle, moved),
     };
-    if !surface.is_empty() {
-        let out = host.pinch(
-            &surface,
-            &PinchInput {
-                phase,
-                x: mouse.x,
-                y: mouse.y,
-                scale,
-                angle,
-                dx: now.0 - moved.0,
-                dy: now.1 - moved.1,
-                mods: mods(step),
-            },
-        );
-        for e in host.pace(out.effects) {
-            if let Effect::Reply(b) = e {
-                sent.extend(b);
-            }
+    // Over the cells too, where a gesture zone may take it (SPEC §9.13).
+    let out = host.pinch_cells(
+        &surface,
+        &PinchInput {
+            phase,
+            x: mouse.x,
+            y: mouse.y,
+            scale,
+            angle,
+            dx: now.0 - moved.0,
+            dy: now.1 - moved.1,
+            mods: mods(step),
+        },
+        &CellsInput::default(),
+    );
+    for e in host.pace(out.effects) {
+        if let Effect::Reply(b) = e {
+            sent.extend(b);
         }
     }
-    mouse.pinch = (phase != PinchPhase::End).then_some((surface, now, scale, angle));
+    mouse.pinch = (!matches!(phase, PinchPhase::End | PinchPhase::Cancel))
+        .then_some((surface, now, scale, angle));
     host.render_dirty(&mut |_, _, _| {});
     let fx = host.take_events();
     for e in host.pace(fx) {
@@ -1627,6 +1650,8 @@ fn protocol_vectors() {
                         | "feedback"
                         | "motion"
                         | "cells"
+                        | "zones"
+                        | "padswipe"
                 )
             )
         };
@@ -1668,6 +1693,11 @@ fn protocol_vectors() {
             ..Mouse::default()
         };
         host.set_middle_paste(mouse.middle_paste);
+        // Input over cells, where the vector requires it (SPEC §9.13).
+        host.set_zones(
+            requires("zones") || requires("padswipe"),
+            requires("padswipe"),
+        );
         host.set_context_menu_on_release(false);
         for (i, step) in vector["steps"].as_array().unwrap().iter().enumerate() {
             if let Err(e) = run_step(&mut host, &mut mouse, step) {

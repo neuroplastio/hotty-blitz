@@ -560,6 +560,26 @@ pub struct ScrollInput {
     pub mods: Mods,
 }
 
+/// What the terminal tells of a scroll or a pinch for the input over
+/// cells (SPEC §9.13), beyond [`ScrollInput`] and [`PinchInput`]
+/// ([`crate::Host::scroll_cells`], [`crate::Host::pinch_cells`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CellsInput {
+    /// A touchpad's direct scroll whose `Begin` and `End` the platform
+    /// tells, never guessed from a pause: one that may swipe over cells
+    /// (`padswipe`).
+    pub direct: bool,
+    /// The platform cancelled the scroll or the pinch: a swipe or a
+    /// gesture over cells ends with `cut`. With [`ScrollPhase::End`].
+    pub cancel: bool,
+    /// The terminal shows its scrollback, not the screen: no zone takes it.
+    pub scrollback: bool,
+    /// Over a surface, where the pointer is in device pixels of the
+    /// screen's cells, for the zones beneath; none where the terminal does
+    /// not say. Over the cells, the input's `x` and `y` are that.
+    pub screen: Option<(f32, f32)>,
+}
+
 /// A touchpad's pinch's phase ([`PinchInput`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PinchPhase {

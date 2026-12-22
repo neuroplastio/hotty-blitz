@@ -30,6 +30,7 @@ mod scroll;
 pub mod style;
 mod surface;
 pub mod trace;
+mod zones;
 
 use away::Queued;
 use body::Detail;
@@ -39,9 +40,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub use input::{
-    ButtonOutcome, CellsTouch, CellsTouchOutcome, Device, Event, InputOutcome, Key, KeyName,
-    KeyOutcome, Mods, MouseReport, Phase, PinchInput, PinchPhase, PointerInput, PointerKind,
-    Pointers, ScrollInput, ScrollPhase, ScrollUnit, Touch, TouchOutcome, TouchPhase, WheelOutcome,
+    ButtonOutcome, CellsInput, CellsTouch, CellsTouchOutcome, Device, Event, InputOutcome, Key,
+    KeyName, KeyOutcome, Mods, MouseReport, Phase, PinchInput, PinchPhase, PointerInput,
+    PointerKind, Pointers, ScrollInput, ScrollPhase, ScrollUnit, Touch, TouchOutcome, TouchPhase,
+    WheelOutcome,
 };
 pub use menu::{MENU, Shown};
 pub use surface::{Damage, Frame, Look, Timings};
@@ -356,6 +358,8 @@ pub struct Host {
     /// The touch areas of the main screen and the alternate screen
     /// (`a=touch`, SPEC §9.6), on the screen `menu.on_alt` says.
     areas: [Vec<hotty::TouchArea>; 2],
+    /// The input over cells (`a=zones`, SPEC §9.13).
+    zones: zones::Zones,
     frame_log: Option<FrameLog>,
     /// The surface whose document the host is working in (empty: none),
     /// so that a panic there costs that surface alone ([`Host::recover`]).
@@ -636,6 +640,13 @@ struct CellsFinger {
     pans: Option<(bool, bool)>,
     touch: CellsTouch,
     tap: bool,
+    /// A zone's (SPEC §9.13), `touch` then `Mouse` with no reports: a
+    /// swipe, a gesture, or what is left of one that ended early.
+    zoned: bool,
+    /// The swipe zone it may swipe in and the gesture zone it may make a
+    /// gesture in with another finger (SPEC §9.13).
+    zone_swipe: Option<String>,
+    zone_gesture: Option<String>,
 }
 
 /// How far a finger moves, in CSS pixels, before its touch is a pan or a
@@ -845,6 +856,7 @@ impl Host {
             slot: (surface::MOUSE_SLOT, None),
             pointers: Pointers::default(),
             cells_finger: None,
+            zones: Default::default(),
             areas: Default::default(),
             frame_log: FrameLog::open(),
             working: String::new(),
@@ -898,6 +910,9 @@ impl Host {
             ("feedback", self.v012()),
             ("motion", self.has_motion()),
             ("cells", self.has_cells()),
+            // Input over cells (SPEC §9.13), only in a 0.13 session.
+            ("zones", self.zones_offered()),
+            ("padswipe", self.zones_offered() && self.zones.padswipe),
         ];
         Heard {
             cellcss: cellcss(&self.config.metrics),
@@ -1066,9 +1081,13 @@ impl Host {
         if alt == self.menu.on_alt {
             return;
         }
+        // What a zone holds ends with its screen (SPEC §9.13).
+        let cut = self.cut_zones();
+        self.owed.extend(cut);
         if self.menu.on_alt {
             self.menu.alt = None;
             self.areas[1].clear();
+            self.zones.lists[1].clear();
             self.cells_unplaced();
         }
         self.end_gesture();
@@ -1084,6 +1103,11 @@ impl Host {
         if self.mouse_tracking != mouse_tracking {
             self.mouse_tracking = mouse_tracking;
             self.end_gesture();
+            // The zones work only while the program reads the mouse.
+            if !mouse_tracking {
+                let cut = self.cut_zones();
+                self.owed.extend(cut);
+            }
         }
     }
 
@@ -1586,6 +1610,7 @@ impl Host {
     /// session is in [`VERSION`].
     pub fn reset(&mut self) -> Vec<Effect> {
         self.areas = Default::default();
+        self.reset_zones();
         self.version = VERSION;
         self.asked_013 = false;
         self.inlet.lock().pacer.reset();
@@ -2538,6 +2563,12 @@ impl Host {
                 };
                 self.version = v;
                 self.asked_013 = v == "0.13";
+                // A session without input over cells loses its zones.
+                if !self.zones_offered() {
+                    let cut = self.cut_zones();
+                    self.owed.extend(cut);
+                    self.zones.lists = Default::default();
+                }
                 if !self.has_motion() {
                     self.end_motion();
                 }
@@ -3076,6 +3107,13 @@ impl Host {
                 self.areas[usize::from(self.menu.on_alt)] = areas;
                 Ok((Vec::new(), None))
             }
+            // The rectangles of the screen where the program takes a
+            // swipe, a gesture or a modified wheel (SPEC §9.13), in place of
+            // the last; what they no longer ask for is cut.
+            "zones" => {
+                effects.extend(self.zones_command(cmd)?);
+                Ok((Vec::new(), None))
+            }
             "" => Err(("EINVAL", "missing a=<action>".into())),
             other => Err(("EINVAL", format!("unknown action a={other}"))),
         }
@@ -3501,6 +3539,7 @@ impl Host {
                 // released.
                 if let Some(f) = self.cells_finger.take()
                     && f.touch == CellsTouch::Mouse
+                    && !f.zoned
                 {
                     out.mouse.push(self.report(PointerKind::Up, f.at, f.mods));
                 }
@@ -3515,7 +3554,19 @@ impl Host {
                     use hotty::TouchDrag::{X, Xy, Y};
                     (!matches!(a.drag, X | Xy), !matches!(a.drag, Y | Xy))
                 });
-                out.touch = if pans.is_some() {
+                // Outside an area, a swipe zone may take the touch past
+                // the slop, and a gesture zone a second finger (§9.13).
+                let zone_swipe = if area.is_none() && !mods.alt {
+                    self.swipe_zone(x, y, mods, reports, at_screen)
+                } else {
+                    None
+                };
+                let zone_gesture = if area.is_none() && !mods.alt {
+                    self.gesture_zone(x, y, reports, at_screen)
+                } else {
+                    None
+                };
+                out.touch = if pans.is_some() || zone_swipe.is_some() {
                     CellsTouch::Undecided
                 } else {
                     CellsTouch::Terminal
@@ -3528,6 +3579,9 @@ impl Host {
                     pans,
                     touch: out.touch,
                     tap: true,
+                    zoned: false,
+                    zone_swipe,
+                    zone_gesture,
                 });
             }
             TouchPhase::Move => {
@@ -3542,11 +3596,27 @@ impl Host {
                 }
                 match f.touch {
                     CellsTouch::Terminal => {}
+                    CellsTouch::Mouse if f.zoned => {
+                        out.touch = CellsTouch::Mouse;
+                        let start = f.start;
+                        self.swipe_moved(start, (x, y));
+                    }
                     CellsTouch::Mouse => {
                         out.touch = CellsTouch::Mouse;
                         out.mouse.push(self.report(PointerKind::Move, (x, y), mods));
                     }
                     CellsTouch::Undecided if f.tap => out.touch = CellsTouch::Undecided,
+                    // Past the slop in a swipe zone, outside an area: a
+                    // swipe, whichever way it goes (SPEC §9.13).
+                    CellsTouch::Undecided if f.pans.is_none() && f.zone_swipe.is_some() => {
+                        f.touch = CellsTouch::Mouse;
+                        f.zoned = true;
+                        out.touch = CellsTouch::Mouse;
+                        let (id, start, finger) =
+                            (f.zone_swipe.clone().expect("checked above"), f.start, f.id);
+                        out.effects
+                            .extend(self.swipe_begins(id, finger, start, (x, y)));
+                    }
                     CellsTouch::Undecided => {
                         // In an area a tie pans, whichever way it drags
                         // (SPEC §9.6).
@@ -3573,6 +3643,11 @@ impl Host {
                     return out;
                 };
                 match f.touch {
+                    CellsTouch::Mouse if f.zoned => {
+                        out.touch = CellsTouch::Mouse;
+                        self.swipe_moved(f.start, (x, y));
+                        out.effects.extend(self.swipe_ends());
+                    }
                     CellsTouch::Mouse => {
                         out.touch = CellsTouch::Mouse;
                         out.mouse.push(self.report(PointerKind::Up, (x, y), mods));
@@ -3589,6 +3664,15 @@ impl Host {
                 }
             }
             TouchPhase::Cancel => {
+                if self.cells_finger.as_ref().is_some_and(|f| f.zoned) {
+                    out.touch = CellsTouch::Mouse;
+                    out.effects.extend(self.cut_swipe());
+                    // The finger is gone: nothing is left to drain.
+                    if let Some(id) = self.cells_finger.as_ref().map(|f| f.id) {
+                        self.zones.drained.retain(|d| *d != id);
+                    }
+                    return out;
+                }
                 if let Some(f) = self.cells_finger.as_mut() {
                     let dragged = f.touch == CellsTouch::Mouse;
                     let at = f.at;

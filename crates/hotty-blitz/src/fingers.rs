@@ -6,7 +6,7 @@
 
 use crate::body::Detail;
 use crate::input::{
-    self, CellsTouch, Device, Event, InputOutcome, Mods, Phase, PinchInput, PinchPhase,
+    self, CellsInput, CellsTouch, Device, Event, InputOutcome, Mods, Phase, PinchInput, PinchPhase,
     PointerInput, PointerKind, ScrollInput, ScrollPhase, ScrollUnit, Touch, TouchOutcome,
     TouchPhase, WheelOutcome,
 };
@@ -434,7 +434,7 @@ impl Host {
     }
 
     /// The cell of device pixel (`x`, `y`) of a surface, outside it too.
-    fn cell_of(&self, (x, y): (f32, f32)) -> (i32, i32) {
+    pub(crate) fn cell_of(&self, (x, y): (f32, f32)) -> (i32, i32) {
         let m = self.config.metrics;
         (
             (x / m.cell_w.max(1) as f32).floor() as i32,
@@ -442,7 +442,7 @@ impl Host {
         )
     }
 
-    fn css(&self, (x, y): (f32, f32)) -> (f32, f32) {
+    pub(crate) fn css(&self, (x, y): (f32, f32)) -> (f32, f32) {
         let scale = self.config.metrics.scale.max(f32::EPSILON);
         (x / scale, y / scale)
     }
@@ -1186,6 +1186,32 @@ impl Host {
     /// from `Begin` to `End` or `Cancel`, and it is the program's
     /// gesture; otherwise the host's (a zoom), and the program hears none.
     pub fn pinch(&mut self, surface: &str, p: &PinchInput) -> WheelOutcome {
+        self.pinch_cells(surface, p, &CellsInput::default())
+    }
+
+    /// [`Host::pinch`], with what the terminal tells for the input over
+    /// cells (SPEC §9.13): over the cells (`surface` empty), or over a
+    /// surface where no element with `gesture` is, a gesture zone takes the
+    /// pinch. A pinch a zone holds goes on to its end; otherwise a stage
+    /// comes first (§9.12).
+    pub fn pinch_cells(
+        &mut self,
+        surface: &str,
+        p: &PinchInput,
+        cells: &CellsInput,
+    ) -> WheelOutcome {
+        if let Some(out) = self.zone_held_pinch(p, cells) {
+            return out;
+        }
+        if self.motion_stage(surface).is_none()
+            && let Some(out) = self.zone_fresh_pinch(surface, p, cells)
+        {
+            return out;
+        }
+        // Over the cells and no zone's: the terminal's.
+        if surface.is_empty() {
+            return WheelOutcome::default();
+        }
         if let Some(stage) = self.motion_stage(surface) {
             let action = stage.pinch(p);
             return WheelOutcome {
@@ -1304,7 +1330,43 @@ impl Host {
     /// the one an area takes; another ends its drag, and the rest of the
     /// gesture is the terminal's.
     fn cells_input(&mut self, p: &PointerInput) -> crate::CellsTouchOutcome {
+        // What a zone ended early goes nowhere until it lifts (§9.13).
+        if p.phase != Phase::Down && self.finger_drained(p) {
+            return crate::CellsTouchOutcome {
+                touch: CellsTouch::Mouse,
+                ..Default::default()
+            };
+        }
         let mine = self.cells_finger.as_ref().is_some_and(|f| f.id == p.id);
+        // A finger of a gesture over cells (§9.13). The first goes on as it
+        // was until the gesture starts.
+        if p.phase != Phase::Down && self.in_zone_gesture(p.id) {
+            let effects = self.zone_finger(p);
+            let member = self.in_zone_gesture(p.id);
+            let started = member && self.zones_gesture_started();
+            let drained = self.zones.drained.contains(&p.id);
+            if mine && !started && !drained {
+                let mut out = self.cells_touch_of(p, mine);
+                out.effects.splice(0..0, effects);
+                return out;
+            }
+            if drained && matches!(p.phase, Phase::Up | Phase::Cancel | Phase::Leave) {
+                self.finger_drained(p);
+            }
+            return crate::CellsTouchOutcome {
+                touch: if member && !started {
+                    CellsTouch::Undecided
+                } else {
+                    CellsTouch::Mouse
+                },
+                effects,
+                ..Default::default()
+            };
+        }
+        self.cells_touch_of(p, mine)
+    }
+
+    fn cells_touch_of(&mut self, p: &PointerInput, mine: bool) -> crate::CellsTouchOutcome {
         let phase = match p.phase {
             Phase::Down => TouchPhase::Down,
             Phase::Move => TouchPhase::Move,
@@ -1314,6 +1376,15 @@ impl Host {
         };
         match p.phase {
             Phase::Down => {
+                if self.cells_finger.as_ref().is_some_and(|f| f.id != p.id)
+                    && let Some(effects) = self.zone_finger_down(p)
+                {
+                    return crate::CellsTouchOutcome {
+                        touch: CellsTouch::Undecided,
+                        effects,
+                        ..Default::default()
+                    };
+                }
                 if let Some(f) = self.cells_finger.as_ref().filter(|f| f.id != p.id) {
                     let at = f.at;
                     let mut out =
@@ -1367,6 +1438,37 @@ impl Host {
     /// step's feedback and its `wheel` come when the surface is back, in
     /// the order the input came. Anything else brings the surface home.
     pub fn scroll(&mut self, surface: &str, w: &ScrollInput) -> WheelOutcome {
+        self.scroll_cells(surface, w, &CellsInput::default())
+    }
+
+    /// [`Host::scroll`], with what the terminal tells for the input over
+    /// cells (SPEC §9.13): what a zone holds goes on to its end, and its
+    /// momentum goes nowhere, whatever is under the pointer; then a stage
+    /// (§9.12); then a touchpad's direct scroll over the cells may swipe in
+    /// a swipe zone, and a modified wheel no element takes goes to a zone
+    /// that asks for its keys.
+    pub fn scroll_cells(
+        &mut self,
+        surface: &str,
+        w: &ScrollInput,
+        cells: &CellsInput,
+    ) -> WheelOutcome {
+        let carried = match self.zone_held_scroll(surface, w, cells) {
+            Ok(out) => return out,
+            Err(effects) => effects,
+        };
+        let mut out = match self.motion_stage(surface) {
+            Some(_) => self.scroll_unzoned(surface, w),
+            None => match self.zone_fresh_scroll(surface, w, cells) {
+                Some(out) => out,
+                None => self.scroll_unzoned(surface, w),
+            },
+        };
+        out.effects.splice(0..0, carried);
+        out
+    }
+
+    fn scroll_unzoned(&mut self, surface: &str, w: &ScrollInput) -> WheelOutcome {
         if self.motion_stage(surface).is_some() {
             let delta = self.scroll_css(surface, w, None);
             if let Some(stage) = self.motion_stage(surface) {
@@ -1673,6 +1775,7 @@ impl Host {
     /// gesture's transform (SPEC §9.8, §9.9), at most one each a frame.
     pub(crate) fn owed_input(&self) -> bool {
         self.wheel_owed()
+            || self.zones_owed()
             || self
                 .recogniser
                 .as_ref()
@@ -1701,7 +1804,7 @@ impl Host {
     /// waits for the first frame after it is back, so the frame never
     /// waits for the paint.
     pub(crate) fn take_input(&mut self) -> Vec<Effect> {
-        let mut effects = Vec::new();
+        let mut effects = self.take_zones();
         if self.wheel_owed() {
             effects.extend(self.flush_wheel());
         }
