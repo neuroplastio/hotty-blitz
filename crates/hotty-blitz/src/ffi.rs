@@ -6,8 +6,9 @@
 use crate::motion::cells::CellPose;
 use crate::trace::{self, Arg};
 use crate::{
-    Config, CopyKey, Damage, Device, Effect, Host, Metrics, Mods, Phase, PinchInput, PinchPhase,
-    PointerInput, PointerKind, Pointers, Rgb, ScrollInput, ScrollPhase, ScrollUnit, Theme, Touch,
+    CellsInput, Config, CopyKey, Damage, Device, Effect, Host, Metrics, Mods, Phase, PinchInput,
+    PinchPhase, PointerInput, PointerKind, Pointers, Rgb, ScrollInput, ScrollPhase, ScrollUnit,
+    Theme, Touch,
 };
 use hotty::Message;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -1155,11 +1156,70 @@ pub unsafe extern "C" fn hotty_host_scroll(
     scroll: *const HottyScroll,
     fx: *const HottyEffects,
 ) -> bool {
+    unsafe { scroll_with(h, surface, scroll, None, fx) }
+}
+
+/// What a terminal tells of a scroll or a pinch for the input over cells:
+/// see `hotty_host_scroll_cells` and include/hotty_blitz.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HottyCellsInput {
+    pub flags: u32,
+    pub sx: f32,
+    pub sy: f32,
+}
+
+/// `hotty_cells_input` flags.
+pub const HOTTY_CELLS_DIRECT: u32 = 1;
+pub const HOTTY_CELLS_CANCEL: u32 = 2;
+pub const HOTTY_CELLS_SCROLLBACK: u32 = 4;
+pub const HOTTY_CELLS_SCREEN: u32 = 8;
+
+fn cells_input(c: Option<&HottyCellsInput>) -> CellsInput {
+    let Some(c) = c else {
+        return CellsInput::default();
+    };
+    CellsInput {
+        direct: c.flags & HOTTY_CELLS_DIRECT != 0,
+        cancel: c.flags & HOTTY_CELLS_CANCEL != 0,
+        scrollback: c.flags & HOTTY_CELLS_SCROLLBACK != 0,
+        screen: (c.flags & HOTTY_CELLS_SCREEN != 0).then_some((c.sx, c.sy)),
+    }
+}
+
+/// `hotty_host_scroll`, with what the terminal tells for the input over
+/// cells (SPEC §9.13): see include/hotty_blitz.h and `Host::scroll_cells`.
+///
+/// # Safety
+/// `h` and `scroll` must be valid; `surface` NUL-terminated or null;
+/// `cells` and `fx` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_scroll_cells(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    scroll: *const HottyScroll,
+    cells: *const HottyCellsInput,
+    fx: *const HottyEffects,
+) -> bool {
+    let cells = unsafe { cells.as_ref() };
+    unsafe { scroll_with(h, surface, scroll, cells, fx) }
+}
+
+/// # Safety
+/// As `hotty_host_scroll_cells`.
+unsafe fn scroll_with(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    scroll: *const HottyScroll,
+    cells: Option<&HottyCellsInput>,
+    fx: *const HottyEffects,
+) -> bool {
     let Some(w) = (unsafe { scroll.as_ref() }).copied() else {
         return false;
     };
     let surface = unsafe { name(surface) }.unwrap_or("");
     let fx = unsafe { fx.as_ref() };
+    let cells = cells_input(cells);
     let input = ScrollInput {
         device: device(w.kind),
         x: w.x,
@@ -1187,7 +1247,7 @@ pub unsafe extern "C" fn hotty_host_scroll(
     // lock. Anything else brings it home.
     guard_at(h, false, Home::None, |h| {
         let t0 = trace::now();
-        let out = h.host.scroll(surface, &input);
+        let out = h.host.scroll_cells(surface, &input, &cells);
         run_paced(h, out.effects, fx);
         trace::span(
             "blitz.wheel",
@@ -1229,13 +1289,46 @@ pub unsafe extern "C" fn hotty_host_pinch(
     pinch: *const HottyPinch,
     fx: *const HottyEffects,
 ) -> bool {
+    if unsafe { name(surface) }.is_none() {
+        return false;
+    }
+    unsafe { pinch_with(h, surface, pinch, None, fx) }
+}
+
+/// `hotty_host_pinch`, with what the terminal tells for the input over
+/// cells (SPEC §9.13): over the cells too (`surface` null). See
+/// include/hotty_blitz.h and `Host::pinch_cells`.
+///
+/// # Safety
+/// `h` and `pinch` must be valid; `surface` NUL-terminated or null;
+/// `cells` and `fx` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_pinch_cells(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    pinch: *const HottyPinch,
+    cells: *const HottyCellsInput,
+    fx: *const HottyEffects,
+) -> bool {
+    let cells = unsafe { cells.as_ref() };
+    unsafe { pinch_with(h, surface, pinch, cells, fx) }
+}
+
+/// # Safety
+/// As `hotty_host_pinch_cells`.
+unsafe fn pinch_with(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    pinch: *const HottyPinch,
+    cells: Option<&HottyCellsInput>,
+    fx: *const HottyEffects,
+) -> bool {
     let Some(p) = (unsafe { pinch.as_ref() }).copied() else {
         return false;
     };
-    let Some(surface) = (unsafe { name(surface) }) else {
-        return false;
-    };
+    let surface = unsafe { name(surface) }.unwrap_or("");
     let fx = unsafe { fx.as_ref() };
+    let cells = cells_input(cells);
     let input = PinchInput {
         phase: match p.phase {
             0 => PinchPhase::Begin,
@@ -1251,8 +1344,13 @@ pub unsafe extern "C" fn hotty_host_pinch(
         dy: p.dy,
         mods: mods(p.mods),
     };
-    guard_at(h, false, Home::Named(surface), |h| {
-        let out = h.host.pinch(surface, &input);
+    let home = if surface.is_empty() {
+        Home::None
+    } else {
+        Home::Named(surface)
+    };
+    guard_at(h, false, home, |h| {
+        let out = h.host.pinch_cells(surface, &input, &cells);
         run_paced(h, out.effects, fx);
         out.taken
     })
@@ -1726,6 +1824,33 @@ pub unsafe extern "C" fn hotty_host_set_waker(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_set_passthrough(h: *mut HottyHost, on: bool) {
     guard(h, (), |h| h.host.set_passthrough(on))
+}
+
+/// The terminal offers input over cells (SPEC §9.13): the capabilities of
+/// a 0.13 session list `zones`, and `padswipe` with it where the terminal
+/// tells a direct touchpad scroll's begin and stop (`HOTTY_CELLS_DIRECT`).
+/// Turning it off ends what the zones hold (`Host::set_zones`).
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_zones(h: *mut HottyHost, on: bool, padswipe: bool) {
+    guard(h, (), |h| h.host.set_zones(on, padswipe))
+}
+
+/// The terminal's window lost focus: a swipe or a gesture a zone holds
+/// ends with `cut`, its events to `fx`, and the rest of what the zones
+/// hold goes nowhere (SPEC §9.13).
+///
+/// # Safety
+/// `h` must be valid; `fx` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_cancel_cells_input(h: *mut HottyHost, fx: *const HottyEffects) {
+    let fx = unsafe { fx.as_ref() };
+    guard_at(h, (), Home::None, |h| {
+        let effects = h.host.cancel_cells_input();
+        run_paced(h, effects, fx);
+    })
 }
 
 /// The terminal passes its platform's count of each press to
@@ -2629,6 +2754,119 @@ mod tests {
         assert!(render(h).is_empty());
         unsafe { hotty_host_set_pointers(h, HOTTY_POINTER_NONE, false, false, false) };
         assert_eq!(render(h).len(), 2);
+        unsafe { hotty_host_free(h) };
+    }
+
+    #[test]
+    fn zones_through_the_c_abi_and_the_old_entry_points_unchanged() {
+        // Cells 16×34 device pixels: cell (7, 4)'s centre is (120, 153).
+        let h = host_new();
+        let host = unsafe { &mut (*h).host };
+        unsafe { hotty_host_set_zones(h, true, true) };
+        host.handle(&hotty::Message::new(
+            [("a", "q"), ("v", "0.13")].into_iter().collect(),
+            Vec::new(),
+        ));
+        host.set_scroll_modes(true, true);
+        let areas = serde_json::json!({"areas": [
+            {"id": "work", "c": 2, "r": 1, "w": 20, "h": 10, "gesture": true, "wheel": [8]}
+        ]});
+        host.handle(&hotty::Message::new(
+            [("a", "zones")].into_iter().collect(),
+            rmp_serde::to_vec_named(&areas).unwrap(),
+        ));
+        let mut sent: Vec<u8> = Vec::new();
+        let sp = &mut sent as *mut Vec<u8>;
+        let fx = HottyEffects {
+            ctx: sp as *mut c_void,
+            reply: Some(collect),
+            place: None,
+            remove: None,
+            hide: None,
+            clipboard: None,
+            paste: None,
+            edit: None,
+            menu: None,
+            cells: None,
+        };
+        let events = || {
+            unsafe { hotty_host_events(h, &fx) };
+            let mut out = Vec::new();
+            let bytes = std::mem::take(unsafe { &mut *sp });
+            hotty::host::Splitter::with_max(crate::MAX_COMMAND_BYTES).feed(&bytes, &mut |o| {
+                if let hotty::host::Output::Command(c) = o
+                    && c.get("a") == Some("ev")
+                {
+                    let body: serde_json::Value = rmp_serde::from_slice(&c.payload).unwrap();
+                    out.push((
+                        c.get("e").unwrap_or("").to_string(),
+                        c.get("t").unwrap_or("").to_string(),
+                        body,
+                    ));
+                }
+            });
+            out
+        };
+        // A Super notch over the cells: the zone's, by either entry point.
+        let notch = HottyScroll {
+            kind: HOTTY_POINTER_MOUSE,
+            x: 120.0,
+            y: 153.0,
+            dy: 1.0,
+            unit: HOTTY_SCROLL_LINES,
+            mods: 8,
+            ..HottyScroll::default()
+        };
+        assert!(unsafe { hotty_host_scroll(h, std::ptr::null(), &notch, &fx) });
+        let ev = events();
+        let wheel: Vec<_> = ev.iter().filter(|e| e.0 == "wheel").collect();
+        assert_eq!(wheel.len(), 1, "{ev:?}");
+        assert_eq!(
+            (wheel[0].1.as_str(), &wheel[0].2["mods"]),
+            ("work", &8.into())
+        );
+        // A pinch over the cells: none through hotty_host_pinch, as in
+        // 0.13.0; a gesture zone's through hotty_host_pinch_cells.
+        let p = HottyPinch {
+            phase: 0,
+            x: 120.0,
+            y: 153.0,
+            scale: 1.0,
+            ..HottyPinch::default()
+        };
+        assert!(!unsafe { hotty_host_pinch(h, std::ptr::null(), &p, &fx) });
+        assert!(unsafe { hotty_host_pinch_cells(h, std::ptr::null(), &p, std::ptr::null(), &fx) });
+        let ev = events();
+        assert!(
+            ev.iter().any(|e| e.0 == "gesturestart" && e.1 == "work"),
+            "{ev:?}"
+        );
+        // Focus lost: cut once.
+        unsafe { hotty_host_cancel_cells_input(h, &fx) };
+        let ev = events();
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(
+            (ev[0].0.as_str(), &ev[0].2["cut"]),
+            ("gestureend", &true.into())
+        );
+        // A direct touchpad scroll told cancelled: its swipe cut, here with
+        // no swipe zone, nothing; the flags reach the host.
+        let cells = HottyCellsInput {
+            flags: HOTTY_CELLS_DIRECT | HOTTY_CELLS_SCROLLBACK,
+            ..HottyCellsInput::default()
+        };
+        let pad = HottyScroll {
+            kind: HOTTY_POINTER_TOUCHPAD,
+            x: 120.0,
+            y: 153.0,
+            dy: 3.0,
+            precise: true,
+            phase: HOTTY_SCROLL_BEGIN,
+            mods: 8,
+            ..HottyScroll::default()
+        };
+        // Over the scrollback no zone takes it.
+        assert!(!unsafe { hotty_host_scroll_cells(h, std::ptr::null(), &pad, &cells, &fx) });
         unsafe { hotty_host_free(h) };
     }
 

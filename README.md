@@ -376,6 +376,30 @@ own to its end. With `data-wheel="move"` on a paced surface the host also
 moves the element, and sends `wheelend` once the wheel rests (Local
 feedback, above).
 
+### Input over cells
+
+A terminal that offers input zones (SPEC §9.13) says so with
+`hotty_host_set_zones(h, true, padswipe)`, `padswipe` where it tells a
+touchpad's touch and lift: a 0.13 session then lists `zones`, and
+`padswipe` with it. The program names rectangles of the screen with
+`a=zones`, a list per screen as `a=touch`'s. While it reads the mouse and
+the screen shows, a finger past the slop in a swipe zone, two fingers in a
+gesture zone, a touchpad's pinch, a touchpad's direct scroll in a swipe
+zone, or a wheel with exactly the keys a zone lists become that zone's
+`swipestart`, `swipe`, `swipeend`, `gesture*` and `wheel`, with no `s`.
+What a zone takes it holds to the end, momentum included, through a stage
+that opens under it; the zone going, a screen change, the mouse no longer
+read or `hotty_host_cancel_cells_input` (focus lost) cut it once and drain
+the rest. Fresh input respects a stage, a touch area and an element that
+asks for the wheel or a gesture first.
+
+`hotty_host_scroll_cells` and `hotty_host_pinch_cells` take what that
+needs in a `hotty_cells_input`: a direct scroll (`HOTTY_CELLS_DIRECT`, its
+begin after the fingers touched, never guessed from a pause), a cancel, the
+scrollback shown, and over a surface the pointer's point on the screen.
+`hotty_host_scroll` and `hotty_host_pinch` keep 0.13.0's layout and
+behaviour.
+
 ## Text fields
 
 A focused text field types and edits only as its program's keymap says

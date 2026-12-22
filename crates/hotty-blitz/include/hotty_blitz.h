@@ -566,6 +566,59 @@ typedef struct {
 bool hotty_host_pinch(hotty_host *h, const char *surface, const hotty_pinch *pinch,
                       const hotty_effects *fx);
 
+/* What the terminal tells of a scroll or a pinch for the input over cells
+ * (SPEC 9.13), beside hotty_scroll and hotty_pinch, whose layout stays.
+ * flags:
+ *   HOTTY_CELLS_DIRECT     a touchpad's scroll whose begin and stop the
+ *                          platform tells (a begin after the fingers came
+ *                          down, an end when they lift), never guessed from
+ *                          a pause: it may swipe in a zone (padswipe);
+ *   HOTTY_CELLS_CANCEL     with HOTTY_SCROLL_END or pinch phase 2: the
+ *                          platform cancelled it, and a swipe or a gesture
+ *                          over cells ends cut;
+ *   HOTTY_CELLS_SCROLLBACK the terminal shows its scrollback: no zone takes
+ *                          it;
+ *   HOTTY_CELLS_SCREEN     over a surface, sx, sy are where the pointer is in
+ *                          device pixels of the screen's cells, for the zones
+ *                          beneath. Over the cells, x and y are that. */
+#define HOTTY_CELLS_DIRECT 1
+#define HOTTY_CELLS_CANCEL 2
+#define HOTTY_CELLS_SCROLLBACK 4
+#define HOTTY_CELLS_SCREEN 8
+typedef struct {
+  uint32_t flags;
+  float sx, sy;
+} hotty_cells_input;
+
+/* hotty_host_scroll with what the terminal tells for the input over cells
+ * (cells may be NULL). What a zone holds goes on to its end, its momentum
+ * nowhere, wherever the pointer is; then a stage (SPEC 9.12); then over the
+ * cells a touchpad's direct scroll, unmodified, swipes in a swipe zone, and
+ * a modified wheel no element takes (Super included) goes to the last zone
+ * that asks for exactly its keys. Returns true when taken, by a zone too:
+ * then the terminal neither scrolls nor zooms. Offer a scroll with Ctrl or
+ * Super held here before any binding of the terminal's. */
+bool hotty_host_scroll_cells(hotty_host *h, const char *surface, const hotty_scroll *scroll,
+                             const hotty_cells_input *cells, const hotty_effects *fx);
+
+/* hotty_host_pinch with what the terminal tells for the input over cells
+ * (cells may be NULL), and over the cells too (surface NULL): a gesture zone
+ * under the pointer takes a pinch where no element with gesture in its
+ * data-on is (SPEC 9.13), and holds it to its end. Returns true when taken. */
+bool hotty_host_pinch_cells(hotty_host *h, const char *surface, const hotty_pinch *pinch,
+                            const hotty_cells_input *cells, const hotty_effects *fx);
+
+/* The terminal offers input over cells (SPEC 9.13): a 0.13 session's
+ * features list zones, and padswipe with it where the terminal passes
+ * HOTTY_CELLS_DIRECT. Off by default; turning it off ends what the zones
+ * hold. */
+void hotty_host_set_zones(hotty_host *h, bool on, bool padswipe);
+
+/* The terminal's window lost focus: a swipe or a gesture a zone holds ends
+ * cut, its events through fx, and the rest of what the zones hold goes
+ * nowhere until it ends (SPEC 9.13). */
+void hotty_host_cancel_cells_input(hotty_host *h, const hotty_effects *fx);
+
 /* The pointers of the device the terminal draws on (SPEC 8, HOST.md 4.2), for
  * the media features pointer, any-pointer, hover and any-hover, in every
  * surface and every session. primary: HOTTY_POINTER_MOUSE or _TOUCHPAD where
