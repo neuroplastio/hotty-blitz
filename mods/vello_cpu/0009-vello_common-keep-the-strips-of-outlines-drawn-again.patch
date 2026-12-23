@@ -1,0 +1,970 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 24 Dec 2026 00:36:41 +0100
+Subject: [PATCH] vello_common: keep the strips of outlines drawn again
+
+A strip generator keeps the strips of glyph outlines, by outline,
+transform and exact position within a tile, and copies them to where the
+glyph is drawn next, rather than flattening and rasterising it each time.
+They are made near the origin, so where an outline was first drawn does
+not change its coverage. What was not drawn lately goes past 512 KB.
+---
+ Cargo.lock                                    |   1 +
+ vello_common/Cargo.toml                       |   1 +
+ vello_common/src/lib.rs                       |   1 +
+ vello_common/src/outline_strips.rs            | 487 ++++++++++++++++++
+ vello_common/src/strip_generator.rs           | 127 +++++
+ vello_cpu/src/dispatch/mod.rs                 |   3 +
+ vello_cpu/src/dispatch/multi_threaded.rs      |   5 +
+ .../src/dispatch/multi_threaded/worker.rs     |  29 +-
+ vello_cpu/src/dispatch/single_threaded.rs     |  18 +-
+ vello_cpu/src/render.rs                       |  10 +
+ vello_cpu/src/text.rs                         |   6 +
+ 11 files changed, 677 insertions(+), 11 deletions(-)
+ create mode 100644 vello_common/src/outline_strips.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 12d2ff0d..20700f45 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4644,6 +4644,7 @@ dependencies = [
+  "fearless_simd",
+  "fearless_simd_macros",
+  "guillotiere",
++ "hashbrown 0.17.1",
+  "libm",
+  "log",
+  "peniko",
+diff --git a/vello_common/Cargo.toml b/vello_common/Cargo.toml
+index b9dd3cea..e5ca5aec 100644
+--- a/vello_common/Cargo.toml
++++ b/vello_common/Cargo.toml
+@@ -26,6 +26,7 @@ roxmltree = { version = "0.20.0", optional = true }
+ smallvec = { workspace = true }
+ thiserror = { workspace = true, default-features = false }
+ guillotiere = { workspace = true }
++hashbrown = { workspace = true }
+ libm = { version = "0.2.16", optional = true }
+ log = { workspace = true }
+ 
+diff --git a/vello_common/src/lib.rs b/vello_common/src/lib.rs
+index 8cf9c3aa..2e0139a3 100644
+--- a/vello_common/src/lib.rs
++++ b/vello_common/src/lib.rs
+@@ -72,6 +72,7 @@ pub mod image_cache;
+ pub mod mask;
+ pub mod math;
+ pub mod multi_atlas;
++pub mod outline_strips;
+ pub mod paint;
+ #[doc(hidden)]
+ #[cfg(feature = "pico_svg")]
+diff --git a/vello_common/src/outline_strips.rs b/vello_common/src/outline_strips.rs
+new file mode 100644
+index 00000000..7c6b539e
+--- /dev/null
++++ b/vello_common/src/outline_strips.rs
+@@ -0,0 +1,487 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! Strips of outlines that are drawn again and again, such as glyphs.
++//!
++//! Strips are aligned to tiles, so those of an outline drawn a whole number of
++//! tiles away are the same, moved. They are made near the origin and moved from
++//! there, so where an outline is first drawn doesn't change its coverage.
++
++use crate::kurbo::{Affine, PathEl, Point, Rect};
++use crate::peniko::Fill;
++use crate::strip::Strip;
++use crate::tile::Tile;
++use alloc::boxed::Box;
++use alloc::vec::Vec;
++use core::num::NonZeroU64;
++use hashbrown::HashMap;
++
++/// Names an outline: two paths filled with the same identifier are the same.
++pub type OutlineId = NonZeroU64;
++
++/// Past this many bytes, the strips not used lately go.
++const BUDGET: usize = 512 * 1024;
++
++/// The largest width or height, in pixels, of an outline whose strips are kept.
++const MAX_SIZE: f64 = 256.0;
++
++/// Which strips an outline has, wherever it is drawn: the outline, the linear
++/// part of its transform, where in a tile its origin lies, and its fill rule.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct Key {
++    outline: OutlineId,
++    linear: [u32; 4],
++    in_tile: [u32; 2],
++    even_odd: bool,
++}
++
++/// The pixel a tile starts at.
++type Origin = (i32, i32);
++
++impl Key {
++    /// The key of an outline drawn with `transform`, and the tile its origin is
++    /// in. `None` where that is too far out to be in any viewport.
++    pub(crate) fn new(
++        outline: OutlineId,
++        transform: Affine,
++        fill_rule: Fill,
++    ) -> Option<(Self, Origin)> {
++        let [a, b, c, d, x, y] = transform.as_coeffs();
++        let limit = f64::from(u16::MAX);
++        if !(x.abs() <= limit && y.abs() <= limit) {
++            return None;
++        }
++        let (tile_x, tile_y) = (tile_start(x), tile_start(y));
++        let key = Self {
++            outline,
++            linear: [a, b, c, d].map(bits),
++            in_tile: [bits(x - f64::from(tile_x)), bits(y - f64::from(tile_y))],
++            even_odd: fill_rule == Fill::EvenOdd,
++        };
++        Some((key, (tile_x, tile_y)))
++    }
++}
++
++/// The strips of an outline, as if its origin's tile started at (0, 0).
++#[derive(Debug)]
++pub(crate) struct OutlineStrips {
++    /// The tiles they take, in pixels.
++    bounds: Bounds,
++    strips: Box<[RelativeStrip]>,
++    alphas: Box<[u8]>,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct Bounds {
++    x0: i32,
++    y0: i32,
++    x1: i32,
++    y1: i32,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct RelativeStrip {
++    /// `None` for the sentinel.
++    x: Option<i16>,
++    y: i16,
++    alpha_idx: u32,
++    fill_gap: bool,
++}
++
++impl OutlineStrips {
++    /// Keeps `strips`, made with the origin's tile at `origin`.
++    #[expect(
++        clippy::cast_possible_truncation,
++        reason = "an outline is at most `MAX_SIZE` wide and tall, near its origin's tile"
++    )]
++    pub(crate) fn new(strips: &[Strip], alphas: &[u8], origin: Origin) -> Self {
++        let mut bounds = Bounds {
++            x0: i32::MAX,
++            y0: i32::MAX,
++            x1: i32::MIN,
++            y1: i32::MIN,
++        };
++        for pair in strips.windows(2) {
++            let (x, y) = (
++                i32::from(pair[0].x) - origin.0,
++                i32::from(pair[0].y) - origin.1,
++            );
++            bounds.x0 = bounds.x0.min(x);
++            bounds.y0 = bounds.y0.min(y);
++            bounds.x1 = bounds.x1.max(x + i32::from(pair[0].width_to(&pair[1])));
++            bounds.y1 = bounds.y1.max(y + i32::from(Tile::HEIGHT));
++        }
++        Self {
++            bounds,
++            strips: strips
++                .iter()
++                .map(|strip| RelativeStrip {
++                    x: (!strip.is_sentinel()).then(|| (i32::from(strip.x) - origin.0) as i16),
++                    y: (i32::from(strip.y) - origin.1) as i16,
++                    alpha_idx: strip.alpha_idx(),
++                    fill_gap: strip.fill_gap(),
++                })
++                .collect(),
++            alphas: alphas.into(),
++        }
++    }
++
++    /// The pixels the strips take with the origin's tile at `origin`; `None` if
++    /// they take none.
++    pub(crate) fn bounds_at(&self, origin: Origin) -> Option<Rect> {
++        (self.strips.len() > 1).then(|| {
++            Rect::new(
++                f64::from(self.bounds.x0 + origin.0),
++                f64::from(self.bounds.y0 + origin.1),
++                f64::from(self.bounds.x1 + origin.0),
++                f64::from(self.bounds.y1 + origin.1),
++            )
++        })
++    }
++
++    /// Adds the strips with the origin's tile at `origin`, where `bounds_at` must
++    /// lie within the viewport.
++    #[expect(
++        clippy::cast_possible_truncation,
++        clippy::cast_sign_loss,
++        reason = "the strips are within the viewport"
++    )]
++    pub(crate) fn place(&self, origin: Origin, strips: &mut Vec<Strip>, alphas: &mut Vec<u8>) {
++        let base = alphas.len() as u32;
++        alphas.extend_from_slice(&self.alphas);
++        strips.extend(self.strips.iter().map(|strip| {
++            let y = (i32::from(strip.y) + origin.1) as u16;
++            let alpha_idx = base + strip.alpha_idx;
++            match strip.x {
++                Some(x) => {
++                    let x = (i32::from(x) + origin.0) as u16;
++                    Strip::new(x, y, alpha_idx, strip.fill_gap)
++                }
++                None => Strip::sentinel(y, alpha_idx),
++            }
++        }));
++    }
++
++    fn bytes(&self) -> usize {
++        size_of::<(Key, Self)>() + size_of_val::<[RelativeStrip]>(&self.strips) + self.alphas.len()
++    }
++}
++
++/// Outlines' strips. Those used since the last sweep, and those used before it:
++/// a sweep drops what wasn't used since the one before.
++#[derive(Debug, Default)]
++pub(crate) struct OutlineStripCache {
++    recent: HashMap<Key, OutlineStrips>,
++    older: HashMap<Key, OutlineStrips>,
++    /// What `recent` takes.
++    bytes: usize,
++}
++
++impl OutlineStripCache {
++    pub(crate) fn contains(&mut self, key: &Key) -> bool {
++        if self.recent.contains_key(key) {
++            return true;
++        }
++        let Some(strips) = self.older.remove(key) else {
++            return false;
++        };
++        self.insert(*key, strips);
++        true
++    }
++
++    pub(crate) fn get(&self, key: &Key) -> Option<&OutlineStrips> {
++        self.recent.get(key)
++    }
++
++    pub(crate) fn insert(&mut self, key: Key, strips: OutlineStrips) {
++        if self.bytes > BUDGET {
++            core::mem::swap(&mut self.recent, &mut self.older);
++            self.recent.clear();
++            self.bytes = 0;
++        }
++        self.bytes += strips.bytes();
++        self.recent.insert(key, strips);
++    }
++}
++
++/// Where to make the strips of `path`, drawn with `transform`: the transform to
++/// use, and the origin's tile with it. `None` if they shouldn't be kept, or don't
++/// fit in a viewport of `width` by `height`.
++pub(crate) fn place_to_make(
++    path: impl IntoIterator<Item = PathEl>,
++    transform: Affine,
++    (tile_x, tile_y): Origin,
++    width: u16,
++    height: u16,
++) -> Option<(Affine, Origin)> {
++    let bounds = control_box(path, transform)?;
++    if !(bounds.width() <= MAX_SIZE && bounds.height() <= MAX_SIZE) {
++        return None;
++    }
++    // One tile from the edges, so that no rounding reaches past them.
++    let (margin_x, margin_y) = (i32::from(Tile::WIDTH), i32::from(Tile::HEIGHT));
++    let dx = margin_x - tile_start(bounds.x0);
++    let dy = margin_y - tile_start(bounds.y0);
++    let end_x = bounds.x1 + f64::from(dx + 2 * margin_x);
++    let end_y = bounds.y1 + f64::from(dy + 2 * margin_y);
++    (end_x <= f64::from(width) && end_y <= f64::from(height)).then(|| {
++        (
++            transform.then_translate((f64::from(dx), f64::from(dy)).into()),
++            (tile_x + dx, tile_y + dy),
++        )
++    })
++}
++
++/// Bounds of the path's points, control points included.
++fn control_box(path: impl IntoIterator<Item = PathEl>, transform: Affine) -> Option<Rect> {
++    let mut bounds: Option<Rect> = None;
++    let mut add = |p: Point| {
++        let p = transform * p;
++        bounds = Some(bounds.map_or(Rect::from_points(p, p), |b| b.union_pt(p)));
++    };
++    for el in path {
++        match el {
++            PathEl::MoveTo(p) | PathEl::LineTo(p) => add(p),
++            PathEl::QuadTo(a, p) => [a, p].into_iter().for_each(&mut add),
++            PathEl::CurveTo(a, b, p) => [a, b, p].into_iter().for_each(&mut add),
++            PathEl::ClosePath => {}
++        }
++    }
++    bounds
++}
++
++/// The start of the tile `v` is in; tiles are as wide as they are high.
++#[expect(
++    clippy::cast_possible_truncation,
++    reason = "callers pass coordinates near a viewport's; a cast saturates past `i32`"
++)]
++fn tile_start(v: f64) -> i32 {
++    const { assert!(Tile::WIDTH == Tile::HEIGHT, "tiles are square") };
++    // Truncated, then one less for a negative remainder: `floor` needs `std`.
++    let size = i32::from(Tile::WIDTH);
++    let whole = v as i32;
++    let floor = whole - i32::from(f64::from(whole) > v);
++    floor.div_euclid(size) * size
++}
++
++#[expect(
++    clippy::cast_possible_truncation,
++    reason = "flattening works in `f32` as well"
++)]
++fn bits(v: f64) -> u32 {
++    // 0 and -0 are the same transform.
++    (v as f32 + 0.0).to_bits()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{BUDGET, OutlineId};
++    use crate::clip::{ClipRef, ClipShape, PathDataRef};
++    use crate::fearless_simd::Level;
++    use crate::geometry::RectU16;
++    use crate::kurbo::{Affine, BezPath, Circle, Rect, Shape};
++    use crate::peniko::Fill;
++    use crate::strip::visit_strip_fill_segments;
++    use crate::strip_generator::{GenerationMode, StripGenerator, StripStorage};
++    use crate::tile::Tile;
++    use alloc::vec;
++    use alloc::vec::Vec;
++
++    const SIZE: u16 = 96;
++
++    fn id(n: u64) -> OutlineId {
++        OutlineId::new(n).unwrap()
++    }
++
++    /// A ring, which has curves, a hole and rows that are filled between strips.
++    fn ring(radius: f64) -> BezPath {
++        let mut path = Circle::new((0.0, 0.0), radius).to_path(0.01);
++        path.extend(
++            Circle::new((0.0, 0.0), radius / 2.0)
++                .to_path(0.01)
++                .reverse_subpaths(),
++        );
++        path
++    }
++
++    /// Each pixel's coverage.
++    fn coverage(storage: &StripStorage) -> Vec<u8> {
++        let (width, height) = (usize::from(SIZE), usize::from(SIZE));
++        let mut out = vec![0; width * height];
++        let bounds = RectU16::new(0, 0, SIZE / Tile::WIDTH, SIZE / Tile::HEIGHT);
++        visit_strip_fill_segments(
++            &storage.strips,
++            bounds,
++            &mut out,
++            |out, segment| {
++                let alphas = &storage.alphas[segment.alpha_idx as usize..];
++                for (i, x) in (segment.x0()..segment.x1()).enumerate() {
++                    for y in 0..usize::from(Tile::HEIGHT) {
++                        out[(usize::from(segment.y()) + y) * width + usize::from(x)] =
++                            alphas[i * usize::from(Tile::HEIGHT) + y];
++                    }
++                }
++            },
++            |out, segment| {
++                for x in segment.x0()..segment.x1() {
++                    for y in 0..usize::from(Tile::HEIGHT) {
++                        out[(usize::from(segment.y()) + y) * width + usize::from(x)] = 255;
++                    }
++                }
++            },
++        );
++        out
++    }
++
++    fn storage() -> StripStorage {
++        // Something is in it already, as in a frame.
++        let mut storage = StripStorage::new(GenerationMode::Append);
++        storage.alphas.extend([7; 64]);
++        storage
++    }
++
++    fn assert_close(kept: &StripStorage, plain: &StripStorage, what: Affine) {
++        for (i, (a, b)) in coverage(kept).iter().zip(coverage(plain)).enumerate() {
++            assert!(a.abs_diff(b) <= 1, "{what:?}, pixel {i}: {a} for {b}");
++        }
++    }
++
++    fn transforms() -> impl Iterator<Item = Affine> {
++        // Within the viewport, over its edges, and outside it.
++        [
++            -30.0, -3.3, 0.0, 9.75, 16.0, 40.0, 40.3, 44.3, 88.1, 95.0, 130.0,
++        ]
++        .into_iter()
++        .flat_map(|x| [-12.0, 10.5, 41.0, 45.0, 90.25].map(|y| Affine::translate((x, y))))
++        .flat_map(|t| {
++            [
++                t,
++                t * Affine::rotate(0.3),
++                t * Affine::scale_non_uniform(1.5, -0.8),
++            ]
++        })
++    }
++
++    #[test]
++    fn a_kept_outline_covers_what_the_path_does() {
++        let path = ring(9.0);
++        let mut generator = StripGenerator::new(SIZE, SIZE, Level::baseline());
++        // Twice, so that each is both made and found.
++        for transform in transforms().chain(transforms()) {
++            for fill in [Fill::NonZero, Fill::EvenOdd] {
++                let (mut kept, mut plain) = (storage(), storage());
++                generator.generate_filled_outline(
++                    id(1),
++                    &path,
++                    fill,
++                    transform,
++                    None,
++                    &mut kept,
++                    None,
++                );
++                generator.generate_filled_path(&path, fill, transform, None, &mut plain, None);
++                assert_close(&kept, &plain, transform);
++            }
++        }
++    }
++
++    #[test]
++    fn a_kept_outline_is_clipped() {
++        let path = ring(9.0);
++        let mut generator = StripGenerator::new(SIZE, SIZE, Level::baseline());
++        let rect = Rect::new(20.0, 20.0, 60.5, 60.5);
++        let mut strips = StripStorage::default();
++        let shape = generator.generate_filled_rect_fast(&rect, &mut strips, None);
++        let path_clip = PathDataRef {
++            strips: &strips.strips,
++            alphas: &strips.alphas,
++            bbox: RectU16::new(20, 20, 61, 61),
++        };
++        for shape in [shape, ClipShape::Path] {
++            let clip = Some(ClipRef {
++                path: path_clip,
++                shape,
++            });
++            for transform in transforms() {
++                let (mut kept, mut plain) = (storage(), storage());
++                generator.generate_filled_outline(
++                    id(1),
++                    &path,
++                    Fill::NonZero,
++                    transform,
++                    None,
++                    &mut kept,
++                    clip,
++                );
++                generator.generate_filled_path(
++                    &path,
++                    Fill::NonZero,
++                    transform,
++                    None,
++                    &mut plain,
++                    clip.map(|c| c.path),
++                );
++                assert_close(&kept, &plain, transform);
++            }
++        }
++    }
++
++    #[test]
++    fn where_an_outline_was_made_does_not_show() {
++        let path = ring(9.0);
++        let at = |generator: &mut StripGenerator, x: f64| {
++            let mut out = storage();
++            generator.generate_filled_outline(
++                id(1),
++                &path,
++                Fill::NonZero,
++                Affine::translate((x, 40.3)),
++                None,
++                &mut out,
++                None,
++            );
++            out
++        };
++        let mut there_first = StripGenerator::new(SIZE, SIZE, Level::baseline());
++        at(&mut there_first, 64.7);
++        let mut here_first = StripGenerator::new(SIZE, SIZE, Level::baseline());
++        assert_eq!(at(&mut there_first, 24.7), at(&mut here_first, 24.7));
++    }
++
++    #[test]
++    fn outlines_not_drawn_lately_go() {
++        let path = ring(20.0);
++        let mut generator = StripGenerator::new(SIZE, SIZE, Level::baseline());
++        let mut out = storage();
++        for n in 1..2000 {
++            // One is drawn throughout.
++            for outline in [id(5000), id(n)] {
++                generator.generate_filled_outline(
++                    outline,
++                    &path,
++                    Fill::NonZero,
++                    Affine::translate((40.0, 40.0)),
++                    None,
++                    &mut out,
++                    None,
++                );
++            }
++            let cache = generator.outlines();
++            let bytes: usize = cache
++                .recent
++                .values()
++                .chain(cache.older.values())
++                .map(|strips| strips.bytes())
++                .sum();
++            assert!(bytes < 2 * BUDGET + 16 * 1024, "{bytes} bytes after {n}");
++        }
++        let kept = |n| {
++            let cache = generator.outlines();
++            let mut keys = cache.recent.keys().chain(cache.older.keys());
++            keys.any(|key| key.outline == id(n))
++        };
++        assert!(kept(5000));
++        assert!(kept(1999));
++        assert!(!kept(1));
++    }
++}
+diff --git a/vello_common/src/strip_generator.rs b/vello_common/src/strip_generator.rs
+index 787fb977..726a8610 100644
+--- a/vello_common/src/strip_generator.rs
++++ b/vello_common/src/strip_generator.rs
+@@ -8,6 +8,7 @@ use crate::fearless_simd::Level;
+ use crate::flatten::{FlattenCtx, Line};
+ use crate::geometry::RectU16;
+ use crate::kurbo::{Affine, PathEl, Rect, Stroke};
++use crate::outline_strips::{self, OutlineId, OutlineStripCache, OutlineStrips};
+ use crate::peniko::Fill;
+ use crate::strip::Strip;
+ use crate::tile::Tiles;
+@@ -84,6 +85,7 @@ pub struct StripGenerator {
+     flatten_ctx: FlattenCtx,
+     stroke_ctx: StrokeCtx,
+     temp_storage: StripStorage,
++    outlines: OutlineStripCache,
+     tiles: Tiles,
+     width: u16,
+     height: u16,
+@@ -99,11 +101,17 @@ impl StripGenerator {
+             flatten_ctx: FlattenCtx::default(),
+             stroke_ctx: StrokeCtx::default(),
+             temp_storage: StripStorage::default(),
++            outlines: OutlineStripCache::default(),
+             width,
+             height,
+         }
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn outlines(&self) -> &OutlineStripCache {
++        &self.outlines
++    }
++
+     /// Get this strip generator's viewport width.
+     #[inline(always)]
+     pub fn width(&self) -> u16 {
+@@ -141,6 +149,125 @@ impl StripGenerator {
+         self.generate_with_clip(aliasing_threshold, strip_storage, fill_rule, clip_path);
+     }
+ 
++    /// Generate the strips for a filled path that is likely to be drawn again, `outline`
++    /// being the same whenever `path` is.
++    ///
++    /// The strips are kept, so drawing the path again with the same transform, but for a
++    /// translation by whole tiles, only copies them.
++    pub fn generate_filled_outline(
++        &mut self,
++        outline: OutlineId,
++        path: impl IntoIterator<Item = PathEl> + Clone,
++        fill_rule: Fill,
++        transform: Affine,
++        aliasing_threshold: Option<u8>,
++        strip_storage: &mut StripStorage,
++        clip: Option<ClipRef<'_>>,
++    ) {
++        let placed = aliasing_threshold.is_none()
++            && self.place_outline(
++                outline,
++                path.clone(),
++                fill_rule,
++                transform,
++                strip_storage,
++                clip,
++            );
++        if !placed {
++            self.generate_filled_path(
++                path,
++                fill_rule,
++                transform,
++                aliasing_threshold,
++                strip_storage,
++                clip.map(|clip| clip.path),
++            );
++        }
++    }
++
++    /// Place the kept strips of `outline`, making them if there are none yet. Returns
++    /// whether that was possible: they are only for small outlines within the viewport.
++    fn place_outline(
++        &mut self,
++        outline: OutlineId,
++        path: impl IntoIterator<Item = PathEl> + Clone,
++        fill_rule: Fill,
++        transform: Affine,
++        strip_storage: &mut StripStorage,
++        clip: Option<ClipRef<'_>>,
++    ) -> bool {
++        let Some((key, origin)) = outline_strips::Key::new(outline, transform, fill_rule) else {
++            return false;
++        };
++        if !self.outlines.contains(&key) {
++            let Some((transform, made_at)) = outline_strips::place_to_make(
++                path.clone(),
++                transform,
++                origin,
++                self.width,
++                self.height,
++            ) else {
++                return false;
++            };
++            self.temp_storage.clear();
++            flatten::fill(
++                self.level,
++                path,
++                transform,
++                &mut self.line_buf,
++                &mut self.flatten_ctx,
++                RectU16::new(0, 0, self.width, self.height),
++            );
++            self.tiles
++                .make_tiles_analytic_aa(self.level, &self.line_buf, self.width, self.height);
++            self.tiles.sort_tiles();
++            strip::render(
++                self.level,
++                &self.tiles,
++                &mut self.temp_storage.strips,
++                &mut self.temp_storage.alphas,
++                fill_rule,
++                None,
++                &self.line_buf,
++            );
++            let strips = OutlineStrips::new(
++                &self.temp_storage.strips,
++                &self.temp_storage.alphas,
++                made_at,
++            );
++            self.outlines.insert(key, strips);
++        }
++        let Some(outline) = self.outlines.get(&key) else {
++            return false;
++        };
++        let clip = match (outline.bounds_at(origin), clip) {
++            (Some(bounds), clip) => {
++                let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
++                if !viewport.contains_rect(bounds) {
++                    return false;
++                }
++                match clip {
++                    // Nothing to clip.
++                    Some(ClipRef {
++                        shape: ClipShape::AxisAlignedRect(rect),
++                        ..
++                    }) if rect.contains_rect(bounds) => None,
++                    clip => clip,
++                }
++            }
++            // Nothing to draw.
++            (None, _) => None,
++        };
++        render_with_clip(
++            self.level,
++            &mut self.temp_storage,
++            strip_storage,
++            clip.map(|clip| clip.path),
++            |strips, alphas| outline.place(origin, strips, alphas),
++        );
++        true
++    }
++
+     /// Generate the strips for a stroked path.
+     pub fn generate_stroked_path(
+         &mut self,
+diff --git a/vello_cpu/src/dispatch/mod.rs b/vello_cpu/src/dispatch/mod.rs
+index cbc78ac7..232c1339 100644
+--- a/vello_cpu/src/dispatch/mod.rs
++++ b/vello_cpu/src/dispatch/mod.rs
+@@ -12,14 +12,17 @@ use core::fmt::Debug;
+ use vello_common::encode::EncodedPaint;
+ use vello_common::filter::FilterData;
+ use vello_common::mask::Mask;
++use vello_common::outline_strips::OutlineId;
+ use vello_common::paint::{ImageResolver, Paint};
+ use vello_common::pixmap::PixmapMut;
+ 
+ pub(crate) trait Dispatcher: Debug + Send {
+     fn has_layers(&self) -> bool;
++    /// `outline`, if any, names the path, which is then likely to be filled again.
+     fn fill_path(
+         &mut self,
+         path: &BezPath,
++        outline: Option<OutlineId>,
+         fill_rule: Fill,
+         transform: Affine,
+         paint: Paint,
+diff --git a/vello_cpu/src/dispatch/multi_threaded.rs b/vello_cpu/src/dispatch/multi_threaded.rs
+index 3b4e5a8c..2a566ad0 100644
+--- a/vello_cpu/src/dispatch/multi_threaded.rs
++++ b/vello_cpu/src/dispatch/multi_threaded.rs
+@@ -30,6 +30,7 @@ use vello_common::fearless_simd::{Level, Simd, dispatch};
+ use vello_common::filter::FilterData;
+ use vello_common::geometry::RectU16;
+ use vello_common::mask::Mask;
++use vello_common::outline_strips::OutlineId;
+ use vello_common::paint::{ImageResolver, Paint, PremulColor};
+ use vello_common::pixmap::PixmapMut;
+ use vello_common::record::{CommandRecorder, LayerClip, LayerProps, PoppedLayer};
+@@ -466,6 +467,7 @@ impl Dispatcher for MultiThreadedDispatcher {
+     fn fill_path(
+         &mut self,
+         path: &BezPath,
++        outline: Option<OutlineId>,
+         fill_rule: Fill,
+         transform: Affine,
+         paint: Paint,
+@@ -478,6 +480,7 @@ impl Dispatcher for MultiThreadedDispatcher {
+         let end = self.allocation_group.path.len() as u32;
+         self.register_task(RenderTaskType::FillPath {
+             path_range: start..end,
++            outline,
+             transform,
+             paint,
+             fill_rule,
+@@ -843,6 +846,7 @@ pub(crate) enum RenderTaskType {
+     },
+     FillPath {
+         path_range: Range<u32>,
++        outline: Option<OutlineId>,
+         transform: Affine,
+         paint: Paint,
+         fill_rule: Fill,
+@@ -955,6 +959,7 @@ mod tests {
+         for _ in 0..20 {
+             dispatcher.fill_path(
+                 &Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1),
++                None,
+                 Fill::NonZero,
+                 Affine::IDENTITY,
+                 Paint::Solid(PremulColor::from_alpha_color(BLUE)),
+diff --git a/vello_cpu/src/dispatch/multi_threaded/worker.rs b/vello_cpu/src/dispatch/multi_threaded/worker.rs
+index 9c49abd9..586f508c 100644
+--- a/vello_cpu/src/dispatch/multi_threaded/worker.rs
++++ b/vello_cpu/src/dispatch/multi_threaded/worker.rs
+@@ -94,6 +94,7 @@ impl Worker {
+                 }
+                 RenderTaskType::FillPath {
+                     path_range,
++                    outline,
+                     transform,
+                     paint,
+                     fill_rule,
+@@ -105,14 +106,26 @@ impl Worker {
+                     let path = &render_task.allocation_group.path
+                         [path_range.start as usize..path_range.end as usize];
+ 
+-                    self.strip_generator.generate_filled_path(
+-                        path.iter().copied(),
+-                        fill_rule,
+-                        transform,
+-                        aliasing_threshold,
+-                        &mut self.strip_storage,
+-                        path_clip.map(|clip| clip.path),
+-                    );
++                    let path = path.iter().copied();
++                    match outline {
++                        Some(outline) => self.strip_generator.generate_filled_outline(
++                            outline,
++                            path,
++                            fill_rule,
++                            transform,
++                            aliasing_threshold,
++                            &mut self.strip_storage,
++                            path_clip,
++                        ),
++                        None => self.strip_generator.generate_filled_path(
++                            path,
++                            fill_rule,
++                            transform,
++                            aliasing_threshold,
++                            &mut self.strip_storage,
++                            path_clip.map(|clip| clip.path),
++                        ),
++                    }
+                     let end = self.strip_storage.strips.len() as u32;
+ 
+                     let recorded_command = RecordedCommand::RenderPath {
+diff --git a/vello_cpu/src/dispatch/single_threaded.rs b/vello_cpu/src/dispatch/single_threaded.rs
+index 01d803df..5335438d 100644
+--- a/vello_cpu/src/dispatch/single_threaded.rs
++++ b/vello_cpu/src/dispatch/single_threaded.rs
+@@ -19,6 +19,7 @@ use vello_common::fearless_simd::{Level, Simd};
+ use vello_common::filter::FilterData;
+ use vello_common::geometry::RectU16;
+ use vello_common::mask::Mask;
++use vello_common::outline_strips::OutlineId;
+ use vello_common::paint::{ImageResolver, Paint, PremulColor};
+ use vello_common::pixmap::{Pixmap, PixmapMut};
+ use vello_common::record::{
+@@ -291,6 +292,7 @@ impl Dispatcher for SingleThreadedDispatcher {
+     fn fill_path(
+         &mut self,
+         path: &BezPath,
++        outline: Option<OutlineId>,
+         fill_rule: Fill,
+         transform: Affine,
+         paint: Paint,
+@@ -301,15 +303,24 @@ impl Dispatcher for SingleThreadedDispatcher {
+         let strip_start = self.strip_storage.strips.len();
+         let strip_storage = &mut self.strip_storage;
+         self.viewport
+-            .with_generator_and_clip(|strip_generator, clip_path| {
+-                strip_generator.generate_filled_path(
++            .with_generator_and_clip(|strip_generator, clip_path| match outline {
++                Some(outline) => strip_generator.generate_filled_outline(
++                    outline,
++                    path,
++                    fill_rule,
++                    transform,
++                    aliasing_threshold,
++                    strip_storage,
++                    clip_path,
++                ),
++                None => strip_generator.generate_filled_path(
+                     path,
+                     fill_rule,
+                     transform,
+                     aliasing_threshold,
+                     strip_storage,
+                     clip_path.map(|clip| clip.path),
+-                );
++                ),
+             });
+         self.record_fill(strip_start, paint, blend_mode, mask);
+     }
+@@ -564,6 +575,7 @@ mod tests {
+         // Render a simple shape to populate internal buffers.
+         dispatcher.fill_path(
+             &Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1),
++            None,
+             Fill::NonZero,
+             Affine::IDENTITY,
+             Paint::Solid(PremulColor::from_alpha_color(BLUE)),
+diff --git a/vello_cpu/src/render.rs b/vello_cpu/src/render.rs
+index 97c7db2a..0303bf9f 100644
+--- a/vello_cpu/src/render.rs
++++ b/vello_cpu/src/render.rs
+@@ -27,6 +27,7 @@ use vello_common::filter::FilterData;
+ use vello_common::filter_effects::Filter;
+ use vello_common::kurbo::{Affine, BezPath, Rect, Stroke};
+ use vello_common::mask::Mask;
++use vello_common::outline_strips::OutlineId;
+ use vello_common::paint::{ImageId, ImageResolver, Paint, PaintType, Tint};
+ use vello_common::peniko::color::palette::css::BLACK;
+ use vello_common::peniko::{BlendMode, Fill};
+@@ -296,6 +297,11 @@ impl RenderContext {
+ 
+     /// Fill a path.
+     pub fn fill_path(&mut self, path: &BezPath) {
++        self.fill_path_or_outline(path, None);
++    }
++
++    /// Fill a path, which `outline`, if any, names.
++    pub(crate) fn fill_path_or_outline(&mut self, path: &BezPath, outline: Option<OutlineId>) {
+         if !self.paint_has_area() {
+             return;
+         }
+@@ -314,6 +320,7 @@ impl RenderContext {
+                 .effective_path_transform(ctx.transforms());
+             ctx.dispatcher.fill_path(
+                 path,
++                outline,
+                 ctx.state.fill_rule,
+                 transform,
+                 paint,
+@@ -384,6 +391,7 @@ impl RenderContext {
+                 ctx.rect_to_temp_path(rect);
+                 ctx.dispatcher.fill_path(
+                     &ctx.temp_path,
++                    None,
+                     ctx.state.fill_rule,
+                     transform,
+                     paint,
+@@ -460,6 +468,7 @@ impl RenderContext {
+ 
+         self.dispatcher.fill_path(
+             &self.temp_path,
++            None,
+             Fill::NonZero,
+             transform,
+             paint,
+@@ -518,6 +527,7 @@ impl RenderContext {
+         self.push_pending_clips();
+         self.dispatcher.fill_path(
+             path,
++            None,
+             self.state.fill_rule,
+             transform,
+             paint,
+diff --git a/vello_cpu/src/text.rs b/vello_cpu/src/text.rs
+index 7205efdd..fbe67581 100644
+--- a/vello_cpu/src/text.rs
++++ b/vello_cpu/src/text.rs
+@@ -31,6 +31,7 @@ use kurbo::{Affine, BezPath, Rect};
+ use peniko::BlendMode;
+ use peniko::color::{AlphaColor, Srgb};
+ use vello_common::fearless_simd::Level;
++use vello_common::outline_strips::OutlineId;
+ use vello_common::paint::ImageId;
+ 
+ #[derive(Debug)]
+@@ -419,6 +420,11 @@ impl DrawSink for RenderContext {
+ impl glifo::GlyphRenderer for RenderContext {
+     type SavedState = vello_common::render_state::RenderState;
+ 
++    #[inline]
++    fn fill_outline(&mut self, path: &BezPath, id: OutlineId) {
++        self.fill_path_or_outline(path, Some(id));
++    }
++
+     #[inline]
+     fn save_state(&mut self) -> Self::SavedState {
+         self.save_current_state()
+-- 
+2.56.1
+

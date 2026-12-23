@@ -2542,6 +2542,7 @@ dependencies = [
  "fearless_simd",
  "fearless_simd_macros",
  "guillotiere",
+ "hashbrown",
  "log",
  "peniko",
  "png 0.18.1",

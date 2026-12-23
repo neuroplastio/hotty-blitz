@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 24 Dec 2026 00:36:41 +0100
+Subject: [PATCH] glifo: tell the renderer which outline it fills
+
+GlyphRenderer::fill_outline also passes a number no other outline ever
+has, so that a renderer can keep what it makes of an outline. By default
+it calls fill_path.
+---
+ glifo/src/glyph.rs     | 20 +++++++++++++++++++-
+ glifo/src/interface.rs |  8 ++++++++
+ glifo/src/renderer.rs  |  6 +++++-
+ 3 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/glifo/src/glyph.rs b/glifo/src/glyph.rs
+index 76507ada..051f44d3 100644
+--- a/glifo/src/glyph.rs
++++ b/glifo/src/glyph.rs
+@@ -29,7 +29,9 @@ use alloc::boxed::Box;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ use core::fmt::{Debug, Formatter};
++use core::num::NonZeroU64;
+ use core::ops::RangeInclusive;
++use core::sync::atomic::{AtomicU64, Ordering};
+ #[cfg(not(feature = "std"))]
+ use core_maths::CoreFloat as _;
+ use hashbrown::hash_map::{Entry, RawEntryMut};
+@@ -217,6 +219,8 @@ pub(crate) struct PreparedGlyph<'a> {
+ /// A glyph defined by a path (its outline) and a local transform.
+ #[derive(Debug)]
+ pub(crate) struct GlyphOutline {
++    /// Names the path (see `GlyphRenderer::fill_outline`).
++    pub(crate) id: NonZeroU64,
+     /// The path of the glyph (shared with the outline cache via `Arc`).
+     pub(crate) path: Arc<BezPath>,
+     /// Precise bounding box of the path at the cached outline size.
+@@ -1257,6 +1261,7 @@ fn create_outline_glyph<'a>(
+     );
+ 
+     GlyphType::Outline(GlyphOutline {
++        id: cached.id,
+         path: Arc::clone(cached.path),
+         bbox: cached.bbox,
+         scale,
+@@ -1953,6 +1958,7 @@ fn f32_bits(value: f64) -> u32 {
+ }
+ 
+ struct OutlineEntry {
++    id: NonZeroU64,
+     path: Arc<BezPath>,
+     bbox: Rect,
+     serial: u32,
+@@ -1960,7 +1966,16 @@ struct OutlineEntry {
+ 
+ impl OutlineEntry {
+     fn new(path: Arc<BezPath>, bbox: Rect, serial: u32) -> Self {
+-        Self { path, bbox, serial }
++        // Never given again, so what a renderer keeps by it can't be another path's.
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++        let id = NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed))
++            .expect("fewer than 2^64 outlines are made");
++        Self {
++            id,
++            path,
++            bbox,
++            serial,
++        }
+     }
+ 
+     /// Takes the inner `BezPath` out of this entry if the `Arc` is uniquely owned.
+@@ -1972,6 +1987,7 @@ impl OutlineEntry {
+ 
+ /// A cached outline glyph path with its precise bounding box.
+ pub(crate) struct CachedOutline<'a> {
++    pub(crate) id: NonZeroU64,
+     pub(crate) path: &'a Arc<BezPath>,
+     pub(crate) bbox: Rect,
+ }
+@@ -2126,6 +2142,7 @@ impl<'a> OutlineCacheSession<'a> {
+                 entry.get_mut().serial = self.serial;
+                 let entry = entry.into_mut();
+                 CachedOutline {
++                    id: entry.id,
+                     path: &entry.path,
+                     bbox: entry.bbox,
+                 }
+@@ -2160,6 +2177,7 @@ impl<'a> OutlineCacheSession<'a> {
+                 ));
+                 *self.cached_count += 1;
+                 CachedOutline {
++                    id: entry.id,
+                     path: &entry.path,
+                     bbox: entry.bbox,
+                 }
+diff --git a/glifo/src/interface.rs b/glifo/src/interface.rs
+index 2a3c08e9..e8a763fc 100644
+--- a/glifo/src/interface.rs
++++ b/glifo/src/interface.rs
+@@ -7,6 +7,7 @@ use crate::atlas::{AtlasPaint, AtlasSlot};
+ use crate::color::{AlphaColor, Srgb};
+ use crate::kurbo::{Affine, BezPath, Rect, Shape};
+ use crate::peniko::BlendMode;
++use core::num::NonZeroU64;
+ use vello_common::paint::{Image, ImageSource, PaintType, Tint};
+ 
+ // TODO: This trait is only temporary and will hopefully be replaced once we have a better
+@@ -70,6 +71,13 @@ pub trait GlyphRenderer: DrawSink {
+     /// Restore the current state.
+     fn restore_state(&mut self, state: Self::SavedState);
+ 
++    /// Fill the outline of a glyph with the current paint and transform. `id` is the same
++    /// only for the same path, so that a renderer can keep what it makes of it.
++    fn fill_outline(&mut self, path: &BezPath, id: NonZeroU64) {
++        let _ = id;
++        self.fill_path(path);
++    }
++
+     /// Stroke a path with the current paint and stroke settings.
+     fn stroke_path(&mut self, path: &BezPath);
+ 
+diff --git a/glifo/src/renderer.rs b/glifo/src/renderer.rs
+index 3347cd68..1fe07c0c 100644
+--- a/glifo/src/renderer.rs
++++ b/glifo/src/renderer.rs
+@@ -16,6 +16,7 @@ use crate::util::AffineExt;
+ use crate::{kurbo, peniko};
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
++use core::num::NonZeroU64;
+ #[cfg(not(feature = "std"))]
+ use core_maths::CoreFloat as _;
+ use kurbo::{Affine, BezPath, Rect, Shape};
+@@ -55,6 +56,7 @@ pub(crate) fn fill_glyph(
+                 fill_uncached_outline_glyph(
+                     renderer,
+                     &glyph.path,
++                    glyph.id,
+                     glyph.scale,
+                     transform,
+                     paint_transform,
+@@ -98,6 +100,7 @@ pub(crate) fn fill_glyph(
+             fill_uncached_outline_glyph(
+                 renderer,
+                 &glyph.path,
++                glyph.id,
+                 glyph.scale,
+                 transform,
+                 paint_transform,
+@@ -205,6 +208,7 @@ pub(crate) fn stroke_glyph(
+ fn fill_uncached_outline_glyph(
+     renderer: &mut impl GlyphRenderer,
+     path: &BezPath,
++    id: NonZeroU64,
+     scale: f64,
+     outline_transform: Affine,
+     paint_transform: Affine,
+@@ -212,7 +216,7 @@ fn fill_uncached_outline_glyph(
+     let state = renderer.save_state();
+     renderer.set_transform(outline_transform.pre_scale(scale));
+     renderer.set_paint_transform(paint_transform);
+-    renderer.fill_path(path);
++    renderer.fill_outline(path, id);
+     renderer.restore_state(state);
+ }
+ 
+-- 
+2.56.1
+
