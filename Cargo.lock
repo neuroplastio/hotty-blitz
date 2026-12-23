@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "hotty-blitz"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "hotty-cli"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "base64 0.22.1",
  "flate2",

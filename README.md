@@ -26,7 +26,7 @@ the device in each. Only a program that asked for 0.13 has
 `data-pan-gain`.
 
 0.13.x speaks hotty 0.13, 0.12 and 0.11; the patch number is this repository's own.
-The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.13.3"`.
+The capabilities name it: `"host": "hotty-blitz"`, `"version": "0.13.4"`.
 
 A program can scroll with a `scroll` delta op, by the steps a bound key
 would take from its target, or from the root without one. `a=hit` asks
