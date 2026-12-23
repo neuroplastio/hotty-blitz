@@ -186,3 +186,39 @@ fn a_class_added_to_an_ancestor_and_a_descendant_in_one_delta() {
         assert!(!draws(&h, [255, 255, 255]), "{name}: no text drawn white");
     }
 }
+
+/// A theme class on the root, which over a hundred of the sheet's selectors
+/// name, as a kit's dark variants do: Stylo restyles all that is under it
+/// rather than testing each of them on each element.
+#[test]
+fn a_theme_class_many_selectors_name_restyles_as_a_fresh_document() {
+    let mut css = String::from(
+        "body{margin:0;font:14px sans-serif}.root{--ink:#222;color:var(--ink);background:#eee}
+         .root.dark{--ink:#eee;background:#222}",
+    );
+    for n in 0..120 {
+        css += &format!(
+            ".c{n}{{border:1px solid #aaa}}.c{n}:is(.dark *){{border-color:#5{:x}5;padding:1px}}",
+            n % 16
+        );
+    }
+    let page = |class: &str| {
+        let mut html = format!("<style>{css}</style><div id=root class='{class}'>");
+        for n in (0..120).step_by(7) {
+            html += &format!("<span class=c{n}><b>{n}</b></span>");
+        }
+        html + "</div>"
+    };
+    let fresh = |class: &str| {
+        let mut h = host();
+        show(&mut h, &page(class));
+        h.frame("x").unwrap().rgba.clone()
+    };
+    let mut h = host();
+    show(&mut h, &page("root"));
+    for class in ["root dark", "root", "root dark"] {
+        delta(&mut h, "attr", "root", Some("class"), class);
+        assert!(h.frame("x").unwrap().rgba == fresh(class), "{class}");
+    }
+    assert!(fresh("root") != fresh("root dark"));
+}

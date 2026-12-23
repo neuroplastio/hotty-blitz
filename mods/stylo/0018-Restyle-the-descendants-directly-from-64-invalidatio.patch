@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 24 Dec 2026 00:36:41 +0100
+Subject: [PATCH] Restyle the descendants directly from 64 invalidations
+
+Each invalidation is tested on every descendant, and restyling a
+descendant costs about as much as a few dozen of those tests. A theme
+class on the root, which a sheet's dark variants name, makes over a
+hundred, and stayed just under the limit of 150.
+---
+ style/invalidation/element/state_and_attributes.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/style/invalidation/element/state_and_attributes.rs b/style/invalidation/element/state_and_attributes.rs
+index be39c8448..d820b19fa 100644
+--- a/style/invalidation/element/state_and_attributes.rs
++++ b/style/invalidation/element/state_and_attributes.rs
+@@ -409,9 +409,14 @@ where
+         // This number is completely made-up, but the page that made us add this
+         // code generated 1960+ invalidations (bug 1420741).
+         //
++        // Each invalidation is tested on every descendant, and restyling a
++        // descendant costs about as much as a few dozen of those tests. A
++        // class such as `.dark` on the root, which a sheet's dark variants
++        // name, makes over a hundred.
++        //
+         // We don't look at slotted_descendants because those don't propagate
+         // down more than one level anyway.
+-        if descendant_invalidations.dom_descendants.len() > 150 {
++        if descendant_invalidations.dom_descendants.len() > 64 {
+             self.data.hint.insert(RestyleHint::RESTYLE_DESCENDANTS);
+         }
+ 
+-- 
+2.56.1
+
