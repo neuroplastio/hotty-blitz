@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 24 Dec 2026 00:36:41 +0100
+Subject: [PATCH] Render into a buffer smaller than the renderer
+
+A host that keeps renderers in rounded sizes, so that a resize need not
+make a new one, can then paint straight into the frame it shows. The
+renderer's right and bottom are cut off, as vello_cpu does for a smaller
+pixmap.
+---
+ .../anyrender_vello_cpu/src/image_renderer.rs | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/crates/anyrender_vello_cpu/src/image_renderer.rs b/crates/anyrender_vello_cpu/src/image_renderer.rs
+index e204451..93d9dad 100644
+--- a/crates/anyrender_vello_cpu/src/image_renderer.rs
++++ b/crates/anyrender_vello_cpu/src/image_renderer.rs
+@@ -38,6 +38,25 @@ impl VelloCpuImageRenderer {
+         self.scene.set_glyph_caching(enabled);
+     }
+ 
++    /// As [`ImageRenderer::render`], into a buffer of `width` by `height` pixels. No part of
++    /// it keeps what it held. It may be smaller than the renderer, whose right and bottom are
++    /// then cut off, so that one renderer serves buffers of several sizes.
++    pub fn render_to_size<F: FnOnce(&mut VelloCpuScenePainter)>(
++        &mut self,
++        draw_fn: F,
++        buffer: &mut [u8],
++        width: u32,
++        height: u32,
++    ) {
++        draw_fn(&mut self.scene);
++        self.scene.render_ctx.flush();
++        self.scene.render_ctx.render(
++            PixmapMut::new(width as u16, height as u16, buffer).unwrap(),
++            &mut self.scene.resources,
++        );
++        self.scene.maintain();
++    }
++
+     /// Drop all cached image conversions.
+     pub fn clear_image_cache(&mut self) {
+         self.scene.clear_image_cache();
+-- 
+2.56.1
+

@@ -2386,7 +2386,7 @@ impl Surface {
             return self.record(rects, full, redeliver, (w, h), scale, (t0, t1));
         }
         if full {
-            self.frame.rgba.clear();
+            // What it held is painted over, every pixel of it.
             self.frame.rgba.resize((w * h * 4) as usize, 0);
             self.frame.width = w;
             self.frame.height = h;
@@ -2746,7 +2746,9 @@ impl Surface {
         shared: Option<(u32, u32)>,
     ) -> bool {
         // Render into a context of the rectangle's size rounded up to 64 px,
-        // reused across frames; only `r` is copied out.
+        // reused across frames; only `r` is copied out. The whole frame is
+        // painted where it is kept instead. Either way every pixel is
+        // written, so what was there need not be cleared.
         let bucket = (r.w.div_ceil(64) * 64, r.h.div_ceil(64) * 64);
         let r_render = Rect {
             x: r.x,
@@ -2754,14 +2756,18 @@ impl Surface {
             w: bucket.0,
             h: bucket.1,
         };
-        self.scratch.clear();
-        self.scratch
-            .resize((r_render.w * r_render.h * 4) as usize, 0);
+        let ink_strokes = self.ink_strokes();
+        let whole = shared.is_none() && (r.x, r.y, r.w, r.h) == (0, 0, w, h);
+        let (into, size) = if whole {
+            (&mut self.frame.rgba, (w, h))
+        } else {
+            (&mut self.scratch, bucket)
+        };
+        into.resize((size.0 * size.1 * 4) as usize, 0);
         let p0 = trace::now();
         #[cfg(test)]
         let fault = self.fault;
         let mut scened = 0;
-        let ink_strokes = self.ink_strokes();
         let doc: &mut BaseDocument = &mut self.doc;
         // The root's scrollbars, over everything (Blitz draws elements'),
         // and ink under them.
@@ -2788,7 +2794,7 @@ impl Surface {
                     rec.replay_in(scene, view, kurbo::Affine::translate((-dx, -dy)));
                     scened = trace::now();
                 },
-                &mut self.scratch,
+                into,
             );
             self.copy_out(r, r_render.w, w, p0, scened);
             return single;
@@ -2799,13 +2805,10 @@ impl Surface {
         for single in [prefer_single, true] {
             #[cfg(test)]
             self.paint_modes.push(single);
-            if single {
-                self.scratch.fill(0);
-            }
             let (renderer, ink) = renderers.get(bucket, single);
             renderer.reset();
             let mut filtered = false;
-            renderer.render(
+            renderer.render_to_size(
                 |scene| {
                     filtered = draw_rect(
                         doc,
@@ -2821,14 +2824,20 @@ impl Surface {
                     assert!(fault != Some(Fault::Paint), "a fault while painting");
                     scened = trace::now();
                 },
-                &mut self.scratch,
+                into,
+                size.0,
+                size.1,
             );
             saw_filter |= filtered;
             if !filtered || single {
                 break;
             }
         }
-        self.copy_out(r, r_render.w, w, p0, scened);
+        if whole {
+            trace_paint(r, p0, scened);
+        } else {
+            self.copy_out(r, r_render.w, w, p0, scened);
+        }
         saw_filter
     }
 
@@ -2853,7 +2862,7 @@ impl Surface {
         renderers: &mut Renderers,
     ) -> bool {
         let bucket = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
-        self.scratch.clear();
+        // Every pixel of it is written.
         self.scratch.resize((bucket.0 * bucket.1 * 4) as usize, 0);
         let (ox, oy) = origin;
         let views: Vec<kurbo::Rect> = rects
@@ -2887,13 +2896,7 @@ impl Surface {
     }
 
     fn copy_out(&mut self, r: Rect, render_w: u32, w: u32, p0: u64, scened: u64) {
-        if trace::on() {
-            // The closure builds the scene; vello_cpu's workers raster it
-            // after (gov R-22).
-            let px = trace::Arg::U(r.w as u64 * r.h as u64);
-            trace::span_to("blitz.scene", p0, scened, &[]);
-            trace::span("blitz.raster", scened, &[("px", px)]);
-        }
+        trace_paint(r, p0, scened);
         let stride = (w * 4) as usize;
         let row = (r.w * 4) as usize;
         let src_stride = (render_w * 4) as usize;
@@ -7363,6 +7366,17 @@ pub(crate) fn bounds_of(rects: &[Rect]) -> Rect {
         y: y0,
         w: x1 - x0,
         h: y1 - y0,
+    }
+}
+
+/// Traces the painting of `r`, from `p0`, its scene built by `scened`.
+fn trace_paint(r: Rect, p0: u64, scened: u64) {
+    if trace::on() {
+        // The closure builds the scene; vello_cpu's workers raster it
+        // after (gov R-22).
+        let px = trace::Arg::U(r.w as u64 * r.h as u64);
+        trace::span_to("blitz.scene", p0, scened, &[]);
+        trace::span("blitz.raster", scened, &[("px", px)]);
     }
 }
 
