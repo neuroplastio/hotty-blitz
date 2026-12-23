@@ -1,0 +1,365 @@
+From b33d8aab0b8784f3c7727d12ff89d373f589023f Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 23 Dec 2026 21:31:51 +0100
+Subject: [PATCH] fontique: queries that take turns each keep what they matched
+
+Only the last query's families and fonts outlived it, so a document that
+changes between fonts or weights matched them again at nearly every
+layout. The collection keeps the 16 sets used last. A generic family can
+stand for nearly every font installed, about 1,100 families on one
+machine, so a set makes a family's fonts only when a match reaches it,
+and has a place of 8 bytes for each until then.
+---
+ fontique/src/collection/query.rs | 266 ++++++++++++++++++++++---------
+ 1 file changed, 192 insertions(+), 74 deletions(-)
+
+diff --git a/fontique/src/collection/query.rs b/fontique/src/collection/query.rs
+index 86c50d6..760d779 100644
+--- a/fontique/src/collection/query.rs
++++ b/fontique/src/collection/query.rs
+@@ -8,6 +8,7 @@ use crate::{Charmap, CharmapIndex};
+ use super::super::{Collection, SourceCache, matching::match_fonts};
+ use crate::CounterInt;
+ 
++use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ use parlance::Script;
+ use smallvec::SmallVec;
+@@ -17,36 +18,50 @@ use super::{
+     Inner,
+ };
+ 
+-/// The families a query matched and the fonts it loaded from them, kept for
+-/// the next query, which matches again only what it asks for differently:
+-/// other families, attributes or fallbacks. A text layout makes a query
+-/// for its shaping and one for its line metrics, so the many small layouts
+-/// of a document (inline blocks, table cells) each paid for the whole
+-/// match.
++/// The families that queries matched and the fonts they loaded from them,
++/// kept for later queries, which match again only what none of these asked
++/// for. A text layout makes a query for its shaping and one for its line
++/// metrics, so the many small layouts of a document (inline blocks, table
++/// cells) each paid for the whole match, and in a document that changes
++/// between fonts or weights, keeping the last match alone saves little.
+ #[derive(Clone, Default)]
+ pub(super) struct QueryState {
+-    families: Vec<CachedFamily>,
+-    fallback_families: Vec<CachedFamily>,
+-    /// The attributes the kept fonts were loaded for.
+-    attributes: Attributes,
+-    /// The key `fallback_families` were listed for.
+-    fallbacks: Option<FallbackKey>,
+-    /// Whether the query under way has set its families and its fallbacks:
+-    /// one that has not matches none.
++    /// What earlier queries matched, by font stack and attributes, oldest
++    /// first. A generic family can stand for nearly every font installed,
++    /// and a match seldom goes past the first few, so a family has a place
++    /// here and is made when a match reaches it.
++    family_sets: Vec<(SmallVec<[FamilyId; 16]>, Attributes, Families)>,
++    /// The same for fallbacks, by their key and attributes.
++    fallback_sets: Vec<(FallbackKey, Attributes, Vec<CachedFamily>)>,
++    want_families: SmallVec<[FamilyId; 16]>,
++    want_fallbacks: Option<FallbackKey>,
+     families_set: bool,
+     fallbacks_set: bool,
+-    /// The shared collection's version the state was made in.
++    /// The sets the settings under way resolve to.
++    active: Option<(Option<usize>, Option<usize>)>,
+     version: CounterInt,
+ }
+ 
++/// The families of a set, each once a match has reached it.
++type Families = Vec<Option<Box<CachedFamily>>>;
++
++/// Sets kept at most; past it the oldest goes.
++const KEPT: usize = 16;
++
+ impl QueryState {
+-    fn clear_fonts(&mut self) {
+-        for family in &mut self.families {
+-            family.clear_fonts();
+-        }
+-        for family in &mut self.fallback_families {
+-            family.clear_fonts();
+-        }
++    #[cfg(test)]
++    fn kept(&self) -> usize {
++        self.family_sets.len()
++    }
++
++    /// The families made in each set.
++    #[cfg(test)]
++    fn made(&self) -> Vec<usize> {
++        let made = |set: &Families| set.iter().flatten().count();
++        self.family_sets
++            .iter()
++            .map(|(_, _, set)| made(set))
++            .collect()
+     }
+ 
+     /// Forgets everything, after the collection changed.
+@@ -79,6 +94,7 @@ impl<'a> Query<'a> {
+         }
+         state.families_set = false;
+         state.fallbacks_set = false;
++        state.active = None;
+         Self {
+             collection: &mut collection.inner,
+             state,
+@@ -93,7 +109,8 @@ impl<'a> Query<'a> {
+         I: IntoIterator,
+         I::Item: Into<QueryFamily<'f>>,
+     {
+-        let mut ids: SmallVec<[FamilyId; 16]> = SmallVec::new();
++        let ids = &mut self.state.want_families;
++        ids.clear();
+         for family in families {
+             match family.into() {
+                 QueryFamily::Named(name) => ids.extend(self.collection.family_id(name)),
+@@ -104,48 +121,81 @@ impl<'a> Query<'a> {
+             }
+         }
+         self.state.families_set = true;
+-        // The same families as the last query's keep what it matched.
+-        if self
+-            .state
+-            .families
+-            .iter()
+-            .map(|f| f.id)
+-            .eq(ids.iter().copied())
+-        {
+-            return;
+-        }
+-        self.state.families.clear();
+-        self.state
+-            .families
+-            .extend(ids.into_iter().map(CachedFamily::new));
++        self.state.active = None;
+     }
+ 
+     /// Sets the primary attributes to match against.
+     pub fn set_attributes(&mut self, attributes: Attributes) {
+         self.attributes = attributes;
++        self.state.active = None;
+     }
+ 
+     /// Sets the script and locale for fallback fonts.
+     pub fn set_fallbacks(&mut self, key: impl Into<FallbackKey>) {
+-        let key = key.into();
++        self.state.want_fallbacks = Some(key.into());
+         self.state.fallbacks_set = true;
+-        if self.state.fallbacks != Some(key) {
+-            self.state.fallback_families.clear();
+-            self.state.fallback_families.extend(
+-                self.collection
+-                    .fallback_families(key)
+-                    .map(CachedFamily::new),
+-            );
+-            // HACK: always add a Han font to the fallback list to capture
+-            // punctuation in the common script
+-            // See <https://github.com/linebender/parley/issues/597>
+-            self.state.fallback_families.extend(
+-                self.collection
+-                    .fallback_families(FallbackKey::new(Script::from_bytes(*b"Hani"), None))
+-                    .map(CachedFamily::new),
+-            );
+-            self.state.fallbacks = Some(key);
++        self.state.active = None;
++    }
++
++    fn activate(&mut self) -> (Option<usize>, Option<usize>) {
++        if let Some(active) = self.state.active {
++            return active;
+         }
++        let attributes = self.attributes;
++        let state = &mut *self.state;
++        let families = state.families_set.then(|| {
++            let ids = &state.want_families;
++            if let Some(i) = state
++                .family_sets
++                .iter()
++                .position(|(k, a, _)| *a == attributes && k == ids)
++            {
++                return i;
++            }
++            if state.family_sets.len() == KEPT {
++                state.family_sets.remove(0);
++            }
++            let set = ids.iter().map(|_| None).collect();
++            state.family_sets.push((ids.clone(), attributes, set));
++            state.family_sets.len() - 1
++        });
++        let fallbacks = match state.want_fallbacks {
++            Some(key) if state.fallbacks_set => Some(
++                match state
++                    .fallback_sets
++                    .iter()
++                    .position(|(k, a, _)| *a == attributes && *k == key)
++                {
++                    Some(i) => i,
++                    None => {
++                        if state.fallback_sets.len() == KEPT {
++                            state.fallback_sets.remove(0);
++                        }
++                        let mut set: Vec<CachedFamily> = self
++                            .collection
++                            .fallback_families(key)
++                            .map(CachedFamily::new)
++                            .collect();
++                        // HACK: always add a Han font to the fallback list to capture
++                        // punctuation in the common script
++                        // See <https://github.com/linebender/parley/issues/597>
++                        set.extend(
++                            self.collection
++                                .fallback_families(FallbackKey::new(
++                                    Script::from_bytes(*b"Hani"),
++                                    None,
++                                ))
++                                .map(CachedFamily::new),
++                        );
++                        state.fallback_sets.push((key, attributes, set));
++                        state.fallback_sets.len() - 1
++                    }
++                },
++            ),
++            _ => None,
++        };
++        state.active = Some((families, fallbacks));
++        (families, fallbacks)
+     }
+ 
+     /// Invokes the given callback with all fonts that match the current
+@@ -154,23 +204,22 @@ impl<'a> Query<'a> {
+     /// Return [`QueryStatus::Stop`] to end iterating over the matching
+     /// fonts or [`QueryStatus::Continue`] to continue iterating.
+     pub fn matches_with<'q>(&'q mut self, mut f: impl FnMut(&'q QueryFont) -> QueryStatus) {
+-        // The fonts kept were loaded for the attributes of the query that
+-        // loaded them.
+-        if self.state.attributes != self.attributes {
+-            self.state.clear_fonts();
+-            self.state.attributes = self.attributes;
+-        }
+-        let families = if self.state.families_set {
+-            &mut self.state.families[..]
+-        } else {
+-            &mut []
++        let (families, fallbacks) = self.activate();
++        let (ids, families) = match families {
++            Some(i) => {
++                let (ids, _, set) = &mut self.state.family_sets[i];
++                (&ids[..], &mut set[..])
++            }
++            None => (&[][..], &mut [][..]),
+         };
+-        let fallbacks = if self.state.fallbacks_set {
+-            &mut self.state.fallback_families[..]
+-        } else {
+-            &mut []
++        let families = ids.iter().zip(families).map(|(id, family)| {
++            &mut **family.get_or_insert_with(|| Box::new(CachedFamily::new(*id)))
++        });
++        let fallbacks = match fallbacks {
++            Some(i) => &mut self.state.fallback_sets[i].2[..],
++            None => &mut [],
+         };
+-        for family in families.iter_mut().chain(fallbacks.iter_mut()) {
++        for family in families.chain(fallbacks) {
+             match &mut family.family {
+                 Entry::Error => continue,
+                 Entry::Ok(..) => {}
+@@ -413,11 +462,6 @@ impl CachedFamily {
+             default: Entry::Vacant,
+         }
+     }
+-
+-    fn clear_fonts(&mut self) {
+-        self.best = Entry::Vacant;
+-        self.default = Entry::Vacant;
+-    }
+ }
+ 
+ #[derive(Clone)]
+@@ -515,6 +559,80 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn queries_that_take_turns_each_match_their_own() {
++        let mut c = collection();
++        let mut cache = SourceCache::default();
++        let roboto = register(&mut c, ROBOTO, None);
++        let arimo = register(&mut c, ARIMO, None);
++        for _ in 0..3 {
++            assert_eq!(
++                first(&mut c, &mut cache, &["Roboto", "Arimo"], None),
++                Some((roboto, 0))
++            );
++            assert_eq!(
++                first(&mut c, &mut cache, &["Arimo", "Roboto"], None),
++                Some((arimo, 0))
++            );
++            assert_eq!(first(&mut c, &mut cache, &["None such"], None), None);
++        }
++        // Both were kept, and the change is seen by each.
++        let face = FontInfoOverride {
++            family_name: Some("Roboto"),
++            weight: Some(FontWeight::BOLD),
++            ..Default::default()
++        };
++        register(&mut c, ARIMO, Some(face));
++        let bold = Some(FontWeight::BOLD);
++        assert_eq!(
++            first(&mut c, &mut cache, &["Roboto", "Arimo"], bold),
++            Some((roboto, 1))
++        );
++        assert_eq!(
++            first(&mut c, &mut cache, &["Arimo", "Roboto"], bold),
++            Some((arimo, 0))
++        );
++    }
++
++    #[test]
++    fn more_kinds_of_query_than_are_kept_still_match() {
++        let mut c = collection();
++        let mut cache = SourceCache::default();
++        let roboto = register(&mut c, ROBOTO, None);
++        for round in 0..2 {
++            for weight in 0..=super::KEPT {
++                let weight = Some(FontWeight::new(100.0 + weight as f32));
++                assert_eq!(
++                    first(&mut c, &mut cache, &["Roboto"], weight),
++                    Some((roboto, 0)),
++                    "round {round}, {weight:?}"
++                );
++                assert!(c.query_state.kept() <= super::KEPT);
++            }
++        }
++    }
++
++    #[test]
++    fn a_match_makes_only_the_families_it_reaches() {
++        let mut c = collection();
++        let mut cache = SourceCache::default();
++        let roboto = register(&mut c, ROBOTO, None);
++        let arimo = register(&mut c, ARIMO, None);
++        let stack = ["Roboto", "Arimo"];
++        assert_eq!(first(&mut c, &mut cache, &stack, None), Some((roboto, 0)));
++        assert_eq!(c.query_state.made(), [1]);
++        let mut query = c.query(&mut cache);
++        query.set_families(stack.map(QueryFamily::Named));
++        let mut all = Vec::new();
++        query.matches_with(|font| {
++            all.push(font);
++            super::QueryStatus::Continue
++        });
++        let all: Vec<_> = all.iter().map(|font| font.family.0).collect();
++        assert_eq!(all, [roboto, arimo], "and the rest when it goes on");
++        assert_eq!(c.query_state.made(), [2]);
++    }
++
+     #[test]
+     fn a_font_registered_after_a_query_is_one_the_next_query_sees() {
+         let mut c = collection();
+-- 
+2.56.1
+
