@@ -62,3 +62,7 @@ phase-times = ["blitz-dom/log-phase-times"]
 [dev-dependencies]
 # An APNG for the tests (`image` writes their GIFs).
 png.workspace = true
+
+[build-dependencies]
+# Decodes the fonts: the version Blitz brings.
+wuff = "0.2"

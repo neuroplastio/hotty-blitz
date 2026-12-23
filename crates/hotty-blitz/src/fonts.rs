@@ -42,20 +42,34 @@ use std::sync::{Arc, OnceLock};
 /// The family's name, as a document names it.
 pub const FAMILY: &str = "AdwaitaMono Nerd Font Propo";
 
+/// Decoded by build.rs: a process maps them, and neither decodes them nor
+/// keeps a copy of its own.
 const FACES: [&[u8]; 4] = [
-    include_bytes!("../fonts/AdwaitaMonoNerdFontPropo-Regular.woff2"),
-    include_bytes!("../fonts/AdwaitaMonoNerdFontPropo-Bold.woff2"),
-    include_bytes!("../fonts/AdwaitaMonoNerdFontPropo-Italic.woff2"),
-    include_bytes!("../fonts/AdwaitaMonoNerdFontPropo-BoldItalic.woff2"),
+    include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/AdwaitaMonoNerdFontPropo-Regular.ttf"
+    )),
+    include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/AdwaitaMonoNerdFontPropo-Bold.ttf"
+    )),
+    include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/AdwaitaMonoNerdFontPropo-Italic.ttf"
+    )),
+    include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/AdwaitaMonoNerdFontPropo-BoldItalic.ttf"
+    )),
 ];
 
 /// The family of the kit's sans, as a document names it.
 pub const PLEX: &str = "IBM Plex Sans";
 
 const PLEX_FACES: [&[u8]; 3] = [
-    include_bytes!("../fonts/IBMPlexSans-Regular.woff2"),
-    include_bytes!("../fonts/IBMPlexSans-Medium.woff2"),
-    include_bytes!("../fonts/IBMPlexSans-SemiBold.woff2"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/IBMPlexSans-Regular.ttf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/IBMPlexSans-Medium.ttf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/IBMPlexSans-SemiBold.ttf")),
 ];
 
 /// The family of the emoji font, as a document names it.
@@ -85,7 +99,7 @@ pub fn context() -> FontContext {
 }
 
 /// Builds the process's font context on a thread of its own, so the first
-/// surface seldom waits for it: decompressing the WOFF2 faces takes tens of milliseconds.
+/// surface seldom waits for it: asking the system for its fonts takes time.
 pub fn warm() {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if !STARTED.swap(true, Ordering::Relaxed) {
@@ -99,18 +113,8 @@ fn base() -> &'static FontContext {
 }
 
 fn build() -> FontContext {
-    let faces: Vec<Blob<u8>> = std::thread::scope(|s| {
-        let decoding: Vec<_> = FACES
-            .iter()
-            .chain(&PLEX_FACES)
-            .chain([&EMOJI_FACE])
-            .map(|f| s.spawn(|| blitz_dom::decode_font_bytes(f).into_owned()))
-            .collect();
-        decoding
-            .into_iter()
-            .map(|d| Blob::new(Arc::new(d.join().expect("font decoding panicked")) as _))
-            .collect()
-    });
+    let faces = FACES.iter().chain(&PLEX_FACES).chain([&EMOJI_FACE]);
+    let mut faces = faces.map(|f| Blob::new(Arc::new(*f) as _));
     let mut ctx = FontContext {
         // One source cache for every clone: a system font a surface loads
         // is the same blob in the next, so the glyph caches a host's
@@ -121,7 +125,6 @@ fn build() -> FontContext {
     };
     let c = &mut ctx.collection;
     let mut ours: Vec<FamilyId> = Vec::new();
-    let mut faces = faces.into_iter();
     for face in faces.by_ref().take(FACES.len()) {
         for (id, _) in c.register_fonts(face, None) {
             if !ours.contains(&id) {

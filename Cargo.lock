@@ -817,6 +817,7 @@ dependencies = [
  "ureq",
  "url",
  "vello_cpu",
+ "wuff",
 ]
 
 [[package]]
