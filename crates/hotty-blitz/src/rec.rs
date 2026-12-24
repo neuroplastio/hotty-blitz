@@ -1273,6 +1273,8 @@ pub(crate) struct Pending {
     pub full: bool,
     pub redeliver: bool,
     pub rects: Vec<Rect>,
+    /// `Surface::asked` of the render that recorded it.
+    pub asked: u64,
     /// When its resolve started and ended, and its recording ended.
     pub times: (std::time::Instant, std::time::Instant, std::time::Instant),
 }

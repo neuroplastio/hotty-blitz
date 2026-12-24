@@ -77,6 +77,19 @@ impl Stage {
         };
         Some(Effect::Reply(e.encode(name)))
     }
+    /// The `landed` event, once a plan's move or a steered one is over.
+    pub(super) fn landing(&mut self, name: &str) -> Option<Effect> {
+        if !self.tells || self.flight.is_some() {
+            return None;
+        }
+        self.tells = false;
+        let e = Event {
+            kind: "landed",
+            target: String::new(),
+            detail: Some(Detail::Landed { rev: self.plan.rev }),
+        };
+        Some(Effect::Reply(e.encode(name)))
+    }
     fn hit(&self, p: Point) -> Option<View> {
         self.pose
             .iter()
@@ -100,7 +113,7 @@ impl Stage {
                 self.plan.ms
             };
             if !self.settle(&action, true) {
-                self.animate(to, shift, ms);
+                self.animate(to, shift, ms, None);
             }
         }
         Some(Outcome {
@@ -193,12 +206,16 @@ impl Stage {
         };
         let end = if commit { 1. } else { 0. };
         self.flight = Some(Flight {
+            begun: true,
             start: Instant::now(),
             from: self.base(),
             to: self.project(&route.views, route.camera),
             seconds: ((end - p).abs() * 0.4).clamp(0.001, 0.28),
             shift: route.shift,
             range: [p, end],
+            ease: None,
+            land: (!commit).then(|| self.base()),
+            hold: None,
         });
         self.wake();
         true
@@ -229,7 +246,8 @@ impl Stage {
         {
             return;
         }
-        self.animate(self.base(), [0.; 2], 180);
+        let base = self.base();
+        self.animate(base.clone(), [0.; 2], 180, Some(base));
     }
     fn magnify(&mut self, at: Point, ratio: f32) -> Option<Outcome> {
         let g = self.pinch.as_mut()?;
@@ -256,7 +274,7 @@ impl Stage {
         None
     }
     pub(crate) fn pinch(&mut self, p: &PinchInput) -> Option<Outcome> {
-        if !self.pending.is_empty() {
+        if !self.pending.is_empty() || self.steer.is_some() {
             return None;
         }
         let at = [p.x / self.scale, p.y / self.scale];
@@ -289,7 +307,7 @@ impl Stage {
     }
     pub(crate) fn pointer(&mut self, p: &PointerInput) -> Option<Outcome> {
         let at = [p.x / self.scale, p.y / self.scale];
-        if !self.pending.is_empty() || !at.into_iter().all(bounded) {
+        if !self.pending.is_empty() || self.steer.is_some() || !at.into_iter().all(bounded) {
             return None;
         }
         let now = Instant::now();
@@ -506,7 +524,7 @@ impl Stage {
         if ![dx, dy, pt[0], pt[1]].into_iter().all(bounded) || !self.pending.is_empty() {
             return None;
         }
-        if self.drag.is_some() || self.pinch.is_some() {
+        if self.drag.is_some() || self.pinch.is_some() || self.steer.is_some() {
             return None;
         }
         self.coast = None;

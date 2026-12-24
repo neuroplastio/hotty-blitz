@@ -24,6 +24,10 @@ const MARGIN: u32 = 128;
 /// no pixel payload and a tile update borrows just the moving run.
 pub(crate) enum LayerContent<'a> {
     Views {
+        /// The mark (`Host::cells_mark`) of the cells it belongs to: until
+        /// the terminal shows those, what was presented before stays. 0
+        /// for a scene to show at once.
+        needs: u64,
         ground: [u8; 4],
         draws: Vec<Draw<'a>>,
     },
@@ -41,6 +45,7 @@ pub(crate) enum LayerContent<'a> {
 }
 
 /// One instance of a source, or a terminal snapshot at its paint order.
+#[derive(Clone, Copy)]
 pub(crate) struct Draw<'a> {
     pub key: u64,
     pub frame: Option<&'a Frame>,
@@ -48,6 +53,9 @@ pub(crate) struct Draw<'a> {
     pub clip: Rect,
     pub alpha: f32,
     pub cells: [u32; 4],
+    /// For cells: 0 is the terminal's frame as it is, and any other the one
+    /// that was last presented when the terminal first hears of this number.
+    pub shot: u64,
 }
 
 pub(crate) struct LayerUpdate<'a> {

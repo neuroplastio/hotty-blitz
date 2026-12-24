@@ -50,6 +50,7 @@ impl Image {
             clip,
             alpha: 1.,
             cells: [0; 4],
+            shot: 0,
         })
     }
 }
@@ -146,6 +147,7 @@ impl Background {
                     clip,
                     alpha: 1.,
                     cells: [0; 4],
+                    shot: 0,
                 });
                 x += r.width();
             }
@@ -352,6 +354,7 @@ impl Surface {
             offset: (0, 0),
             panes: None,
             content: LayerContent::Views {
+                needs: 0,
                 ground: [0; 4],
                 draws,
             },

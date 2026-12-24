@@ -72,6 +72,7 @@ pub struct Update {
     views: *const View,
     nviews: usize,
     ground: [u8; 4],
+    needs: u64,
 }
 
 pub type Callback = extern "C" fn(*mut c_void, *const c_char, *const Update) -> bool;
@@ -95,15 +96,24 @@ pub(super) fn send(
     let mut run_damage: [Vec<HottyRect>; 3] = Default::default();
     let mut views = Vec::new();
     let mut ground = [0; 4];
+    let mut cells = 0;
     let kind = match update.content {
-        LayerContent::Views { ground: bg, draws } => {
+        LayerContent::Views {
+            needs,
+            ground: bg,
+            draws,
+        } => {
             if version < 4 {
                 return false;
             }
+            if needs != 0 && version < 5 {
+                return false;
+            }
             ground = bg;
+            cells = needs;
             views.extend(draws.into_iter().map(|d| View {
                 key: d.key,
-                revision: d.frame.map_or(0, |f| f.generation),
+                revision: d.frame.map_or(d.shot, |f| f.generation),
                 pixels: d.frame.map_or(Pixels::EMPTY, Pixels::of),
                 dest: d.dest,
                 clip: rect(d.clip),
@@ -153,6 +163,8 @@ pub(super) fn send(
                 std::mem::offset_of!(Update, pane_count)
             } else if version == 3 {
                 std::mem::offset_of!(Update, views)
+            } else if version == 4 {
+                std::mem::offset_of!(Update, needs)
             } else {
                 std::mem::size_of::<Update>()
             },
@@ -165,6 +177,7 @@ pub(super) fn send(
             },
             nviews: views.len(),
             ground,
+            needs: cells,
             generation: update.generation,
             sequence: update.sequence,
             kind,

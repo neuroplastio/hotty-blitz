@@ -240,6 +240,10 @@ pub(crate) struct Surface {
     pub rows: u16,
     pub auto_rows: bool,
     pub placed: bool,
+    /// Where it was placed whole: the cursor's column and row then.
+    pub at: Option<(u16, u16)>,
+    /// Its placement's `z`.
+    pub z: i16,
     /// The plan of a stage (motion.rs), while it is placed as one.
     pub motion: Option<Box<crate::motion::Stage>>,
     /// The document of the stage it is a source of, whatever placed that.
@@ -302,6 +306,10 @@ pub(crate) struct Surface {
     /// what to call when its raster thread has a frame.
     piped: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     pipe: Option<crate::rec::Pipe>,
+    /// `Host::cells_mark` when its last render was asked for, and of the
+    /// render that its frame is of.
+    pub(crate) asked: u64,
+    pub(crate) drawn: u64,
     /// The frame, lent to be delivered while the surface renders away
     /// (`lend`): taken back before its pixels are read or written.
     lent: Option<std::sync::mpsc::Receiver<Frame>>,
@@ -1122,6 +1130,8 @@ impl Surface {
             motion: None,
             source_for: None,
             unseen: false,
+            at: None,
+            z: 0,
             presses: false,
             backdrop: false,
             fit: None,
@@ -1147,6 +1157,8 @@ impl Surface {
             last_filtered: false,
             piped: None,
             pipe: None,
+            asked: 0,
+            drawn: 0,
             lent: None,
             #[cfg(test)]
             pipe_always: false,
@@ -1550,6 +1562,18 @@ impl Surface {
                 self.dirty = true;
             }
         }
+    }
+
+    /// Whether it is owed a whole frame, as a new placement is.
+    pub(crate) fn unframed(&self, m: &Metrics) -> bool {
+        let size = (self.cols as u32 * m.cell_w, self.rows as u32 * m.cell_h);
+        self.redeliver || (self.frame.width, self.frame.height) != size
+    }
+
+    /// Whether its frame shows all that changed it before
+    /// `Host::cells_mark` was `mark`.
+    pub(crate) fn drew(&self, mark: u64) -> bool {
+        self.drawn >= mark || !self.dirty && !self.pipe_pending()
     }
 
     pub(crate) fn pipe_pending(&self) -> bool {
@@ -2005,6 +2029,9 @@ impl Surface {
         } else {
             self.watch_loops(scale, w, h);
         }
+        if !self.dirty && !self.pipe_pending() {
+            self.drawn = self.asked;
+        }
         merge(drained, out)
     }
 
@@ -2050,6 +2077,7 @@ impl Surface {
         }
         pipe.spare.extend(done.tiles);
         pipe.spare.truncate(SPARE_TILES);
+        self.drawn = p.asked;
         let (t0, t1, t2) = p.times;
         let t3 = std::time::Instant::now();
         self.frame.timings = Timings {
@@ -2168,6 +2196,7 @@ impl Surface {
             full,
             redeliver,
             rects,
+            asked: self.asked,
             times: (t0, t1, std::time::Instant::now()),
         };
         if pipe.send(tiles, shared, pending) {

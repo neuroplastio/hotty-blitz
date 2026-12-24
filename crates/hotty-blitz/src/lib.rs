@@ -281,6 +281,11 @@ pub struct Host {
     motion: bool,
     /// The terminal draws native cells in a stage (motion/cells.rs).
     native_cells: bool,
+    /// The screen's columns and rows, from a terminal that draws `parts`.
+    screen: Option<(u16, u16)>,
+    /// A synchronized update is open: what is painted now is not shown
+    /// before the rest of it.
+    updating: bool,
     /// The cells surfaces (`a=cells`), by name.
     cells: BTreeMap<String, motion::cells::Cells>,
     /// Where the terminal's cursor is, where it says.
@@ -403,6 +408,17 @@ pub struct Host {
     pane_layers: bool,
     /// The presenter accepts an ordered scene of source instances (v4).
     scene_layers: bool,
+    /// It shows a scene no sooner than the cells it belongs to
+    /// (`LayerContent::Views::needs`).
+    scene_swaps: bool,
+    /// The presenter says which of a stage's scenes is on the screen
+    /// (`scene_shown`), and which of its cells are (`cells_shown`).
+    tells_shown: bool,
+    /// How often a stage was told to show live cells: a plan or `a=live`.
+    cells_mark: u64,
+    /// The surfaces that were still to be drawn when it became so many.
+    /// They are in the terminal's own picture, as its cells are.
+    cells_behind: Vec<(String, u64, std::time::Instant)>,
     /// The embedder plays loops itself (`set_hand_over`).
     hand_over: bool,
     /// The surfaces whose loops it plays now: a surface replaced under the
@@ -815,6 +831,8 @@ impl Host {
         Host {
             motion: motion::enabled(),
             native_cells: false,
+            screen: None,
+            updating: false,
             cells: BTreeMap::new(),
             cursor: None,
             asked_013: false,
@@ -825,6 +843,10 @@ impl Host {
             away: BTreeMap::new(),
             pane_layers: false,
             scene_layers: false,
+            scene_swaps: false,
+            tells_shown: false,
+            cells_mark: 0,
+            cells_behind: Vec::new(),
             hand_over: false,
             handed: BTreeSet::new(),
             inlet: inlet::Shared::new(MAX_COMMAND_BYTES),
@@ -912,6 +934,7 @@ impl Host {
             ("feedback", self.v012()),
             ("motion", self.has_motion()),
             ("cells", self.has_cells()),
+            ("parts", self.has_parts()),
             // Input over cells (SPEC §9.13), only in a 0.13 session.
             ("zones", self.zones_offered()),
             ("padswipe", self.zones_offered() && self.zones.padswipe),
@@ -1757,7 +1780,16 @@ impl Host {
         self.collect();
         let metrics = self.config.metrics;
         let mut ready = Vec::new();
-        for (name, damage) in std::mem::take(&mut self.ready) {
+        // In an open update only what has no frame of its placement yet is
+        // drawn: the embedder makes the placement from it. The rest shows
+        // whole, once the update is over (SPEC §6.3).
+        let open = self.updating;
+        let back = if open {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.ready)
+        };
+        for (name, damage) in back {
             let Some(s) = self.surfaces.get_mut(&name) else {
                 continue;
             };
@@ -1770,6 +1802,7 @@ impl Host {
                 s.rows as u32 * metrics.cell_h,
             );
             if !s.placed || (s.frame.width, s.frame.height) != size {
+                s.drawn = 0;
                 if s.placed {
                     s.redeliver = true;
                     s.set_dirty();
@@ -1789,6 +1822,11 @@ impl Host {
                 ready.push((name, d, s.loop_why as u64));
             }
         }
+        // Before a slow surface goes away again: one that always changes is
+        // never seen drawn.
+        if !open {
+            self.catch_up();
+        }
         self.take_network();
         self.animate(std::time::Instant::now());
         self.sync_menu();
@@ -1799,9 +1837,12 @@ impl Host {
         // surface, not the frames of the others after it (Host::recover).
         let mut lost = Vec::new();
         let mut send = Vec::new();
-        self.render_motion(out, cells, &mut feedback);
+        // What a stage shows of a surface it holds is what this paint makes
+        // of it, so stages are last, and what they moved away from is kept
+        // first.
+        let held = self.keep_motion();
         for (name, s) in self.surfaces.iter_mut() {
-            if s.motion.is_some() {
+            if s.motion.is_some() || open && !s.unframed(&metrics) {
                 continue;
             }
             let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1861,21 +1902,19 @@ impl Host {
                 // A surface owed a whole frame, as a new placement is, draws
                 // here: the embedder places it from this render's frame, and
                 // one that came back later would find no placement.
-                let size = (
-                    s.cols as u32 * metrics.cell_w,
-                    s.rows as u32 * metrics.cell_h,
-                );
-                let owed = s.redeliver || (s.frame.width, s.frame.height) != size;
+                let owed = s.unframed(&metrics);
                 if !owed
                     && !took_off
                     && !offer_feedback
                     && s.dirty
+                    && !held.contains(name)
                     && budget.is_some_and(|b| self.costs.get(name).is_some_and(|c| *c >= b))
                 {
                     send.push((name.clone(), moving));
                     return;
                 }
                 enter(&mut self.working, name);
+                s.asked = self.cells_mark;
                 s.set_parallel_style(false);
                 s.set_piped(None);
                 let t = std::time::Instant::now();
@@ -1939,6 +1978,7 @@ impl Host {
             let Some(mut s) = self.surfaces.remove(&name) else {
                 continue;
             };
+            s.asked = self.cells_mark;
             s.set_parallel_style(away::parallel_style());
             s.set_piped(away::piped().then(|| {
                 let store = self.store.clone();
@@ -1975,6 +2015,10 @@ impl Host {
                 deliver(&mut self.frame_log, &name, &s.frame, why, damage, out);
             }
         }
+        if !open {
+            self.catch_up();
+        }
+        self.render_motion(out, cells, &mut feedback);
         for name in lost {
             eprintln!("hotty-blitz: surface {name} panicked and is deleted");
             self.working = name;
@@ -2433,6 +2477,7 @@ impl Host {
         let t0 = trace::now();
         self.menu.stale = true;
         enter(&mut self.working, cmd.get("s").unwrap_or_default());
+        self.keep_pictures(cmd);
         let effects = self.handle_command(cmd);
         // The animated images the command had documents load start now.
         let now = std::time::Instant::now();
@@ -2664,6 +2709,7 @@ impl Host {
                 // The old document is dropped once the new one is built, so
                 // that the sheets they share stay parsed (net.rs).
                 let mut previous = self.surfaces.remove(&name);
+                let at = previous.as_ref().and_then(|o| o.at);
                 let (cols, rows, auto, placed, backdrop, presses, fit, hover, created, window) =
                     match previous.as_mut() {
                         Some(old) => {
@@ -2729,6 +2775,7 @@ impl Host {
                     s.set_size(c, r);
                 }
                 s.placed = placed;
+                s.at = at;
                 s.backdrop = backdrop;
                 s.window = window;
                 (s.v012, s.v013) = (self.v012(), self.v013());
@@ -2817,17 +2864,28 @@ impl Host {
                         effects.push(Effect::Reply(e.encode(&name)));
                     }
                 }
+                let (left, top) = self.cursor.unwrap_or_default();
+                let area = [left, top, cols, rows];
+                let mut arrives = false;
                 match plan {
-                    Some(plan) => s
-                        .motion
-                        .get_or_insert_default()
-                        .install(plan, self.reduced_motion),
+                    Some(plan) => {
+                        let parts = plan.uses_parts();
+                        let stage = s.motion.get_or_insert_default();
+                        stage.install(plan, self.reduced_motion, area);
+                        if parts {
+                            let mark = self.cells_mark + 1;
+                            stage.arrive(mark, self.tells_shown);
+                            arrives = true;
+                        }
+                    }
                     None => s.motion = None,
                 }
                 s.backdrop = backdrop;
                 s.set_size(cols, rows);
                 s.auto_rows = auto;
                 s.placed = true;
+                s.at = self.cursor;
+                s.z = z;
                 // A drag goes on across a new placement (SPEC §9.1).
                 s.window = Some(window);
                 // What the program hears belongs to the surface: `1` turns it
@@ -2872,6 +2930,9 @@ impl Host {
                     move_cursor: cmd.get("C") != Some("1"),
                     backdrop,
                 });
+                if arrives {
+                    self.mark_cells();
+                }
                 Ok((
                     vec![
                         ("c".into(), cols.to_string()),
@@ -2901,6 +2962,16 @@ impl Host {
                     return Err(("EINVAL", "a=cells has no body".into()));
                 }
                 effects.extend(self.declare_cells(&name));
+                Ok((Vec::new(), None))
+            }
+            "live" if self.has_parts() => {
+                let name = surface_name()?.to_string();
+                self.live_ready(cmd, &name)?;
+                Ok((Vec::new(), None))
+            }
+            "scrub" if self.has_parts() => {
+                let name = surface_name()?.to_string();
+                self.scrub_route(cmd, &name)?;
                 Ok((Vec::new(), None))
             }
             "delta" => {
@@ -5054,6 +5125,48 @@ mod away_tests {
         let s = &h.surfaces["x"];
         assert!(s.pipes_sent() > 500, "{} piped", s.pipes_sent());
         assert_eq!(s.inline_paints, 0);
+    }
+
+    /// The embedder may need the frame of a new placement while the
+    /// synchronized update that has it is open. The rest of the update
+    /// comes when it is over, as one.
+    #[test]
+    fn an_open_update_draws_only_what_has_no_frame() {
+        let mut h = host();
+        h.config.away = None;
+        let doc = |h: &mut Host, name: &str| {
+            let html = b"<body style='margin:0;background:#123'><p id=p>a</p></body>";
+            send(h, &[("a", "doc"), ("s", name)], html);
+        };
+        let place = |h: &mut Host, name: &str, rows: &str| {
+            send(
+                h,
+                &[("a", "place"), ("s", name), ("c", "10"), ("r", rows)],
+                b"",
+            );
+        };
+        let names = |h: &mut Host| -> Vec<String> {
+            let mut out: Vec<_> = sizes(h).into_iter().map(|(n, ..)| n).collect();
+            out.sort();
+            out
+        };
+        for (name, rows) in [("x", "5"), ("y", "5")] {
+            doc(&mut h, name);
+            place(&mut h, name, rows);
+        }
+        assert_eq!(names(&mut h), ["x", "y"]);
+        h.set_updating(true);
+        let ops = serde_json::json!({"ops": [{"op": "text", "t": "p", "v": "b"}]});
+        let ops = rmp_serde::to_vec_named(&ops).unwrap();
+        send(&mut h, &[("a", "delta"), ("s", "x")], &ops);
+        doc(&mut h, "z");
+        place(&mut h, "z", "5");
+        place(&mut h, "y", "4");
+        assert_eq!(names(&mut h), ["y", "z"]);
+        assert_eq!(names(&mut h), [""; 0]);
+        assert!(h.has_dirty(), "the update left something to draw");
+        h.set_updating(false);
+        assert_eq!(names(&mut h), ["x"]);
     }
 
     #[test]

@@ -198,6 +198,8 @@ pub enum Detail {
     },
     /// `camera` (§9.12): where the user took a stage's camera.
     Camera { rev: i64, camera: [f64; 3] },
+    /// `landed`: a stage rests in the pose of the plan `rev`.
+    Landed { rev: i64 },
     /// `caps` (§9): the capabilities that changed, as the capabilities
     /// have them; one that became absent as its type's empty value.
     Caps(hotty::Caps),
@@ -503,6 +505,7 @@ pub fn event(
             e.rev = Some(*rev);
             e.camera = Some(*camera);
         }
+        Detail::Landed { rev } => e.rev = Some(*rev),
         Detail::Caps(c) => e.changed = Some(c.clone()),
     }
     e

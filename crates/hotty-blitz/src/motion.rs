@@ -5,20 +5,24 @@
 //!
 //! Each part stands alone: [`plan`] is what the program asked for, this
 //! file the pose it has the views in and how that moves, [`input`] what the
-//! user does to it, [`render`] when a frame is due and [`paint`] how one is
+//! user does to it, [`handover`] how its pictures give way to what is
+//! live, [`render`] when a frame is due and [`paint`] how one is
 //! drawn. [`cells`] is native cells in a view, and goes without the others.
 //! See docs/motion.md.
 
 pub(crate) mod cells;
+mod handover;
 mod input;
 mod paint;
 mod plan;
 mod render;
 
 use crate::{Effect, Host, Metrics};
+use handover::Layer;
 use input::{Drag, Pinch, Wheel};
 pub(crate) use plan::Plan;
-use plan::{View, bounded, duration};
+pub(crate) use plan::{Ease, ease_valid};
+use plan::{View, bounded, duration, eased};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -38,48 +42,65 @@ pub(crate) fn enabled() -> bool {
     std::env::var_os("HOTTY_MOTION").is_none_or(|v| v != "0")
 }
 
-// Both endpoints are in screen CSS pixels. A shared id morphs its box,
+// Both endpoints are in the stage's CSS pixels. A shared id morphs its box,
 // including the clip. Unmatched views travel in opposite directions.
 fn blend(a: &[View], b: &[View], p: f32, [dx, dy]: Point) -> Vec<View> {
     if p <= 0. {
         return a.to_vec();
     }
-    if p >= 1. {
-        return b.to_vec();
-    }
     let mut left: BTreeMap<_, _> = a.iter().map(|v| (&v.id, v)).collect();
     let mut next = Vec::new();
-    let lerp = |a: f32, b: f32| a + (b - a) * p;
-    let rect = |a: Rect4, b: Rect4| std::array::from_fn(|i| lerp(a[i], b[i]));
     for v in b {
         let mut n = v.clone();
-        // On the way it shows the cells it left with: those of the plan it
-        // goes to are live once it is there, even if they are drawn already.
-        n.grid = None;
+        let q = v.progress(p);
+        let lerp = |a: f32, b: f32| if q >= 1. { b } else { a + (b - a) * q };
+        let rect = |a: Rect4, b: Rect4| std::array::from_fn(|i| lerp(a[i], b[i]));
         if let Some(old) = left.remove(&v.id) {
+            // It shows what it left with, unless its end prepared something.
+            n.grid = None;
+            n.held.clear();
             if v.src.is_empty() || p < SWITCH {
                 n.grid = old.grid;
+                n.held.clone_from(&old.held);
+                n.pic = old.pic;
+                n.src.clone_from(&old.src);
             }
             n.r = rect(old.r, v.r);
             if old.clip.is_some() || v.clip.is_some() {
                 n.clip = Some(rect(old.clip.unwrap_or(old.r), v.clip.unwrap_or(v.r)));
             }
             n.alpha = lerp(old.alpha, v.alpha);
-            if old.src != v.src && p < SWITCH {
-                n.src.clone_from(&old.src);
-            }
         } else {
-            n.r[0] -= dx * (1. - p);
-            n.r[1] -= dy * (1. - p);
+            // What is there now can come along only as a part (`parts`).
+            if !v.src.is_empty() || (v.part.is_none() && v.held.is_empty()) {
+                n.grid = None;
+                n.held.clear();
+            }
+            if let Some(f) = &v.from {
+                let start = f.r.unwrap_or(v.r);
+                n.r = rect(start, v.r);
+                if f.clip.is_some() || v.clip.is_some() {
+                    let clip = f.clip.or(v.clip).unwrap_or(start);
+                    n.clip = Some(rect(clip, v.clip.unwrap_or(v.r)));
+                }
+                n.alpha = lerp(f.alpha.unwrap_or(v.alpha), v.alpha);
+                next.push(n);
+                continue;
+            }
+            n.r[0] -= dx * (1. - q);
+            n.r[1] -= dy * (1. - q);
             if let Some(c) = &mut n.clip {
-                c[0] -= dx * (1. - p);
-                c[1] -= dy * (1. - p);
+                c[0] -= dx * (1. - q);
+                c[1] -= dy * (1. - q);
             }
             if dx == 0. && dy == 0. {
-                n.alpha *= p;
+                n.alpha *= q;
             }
         }
         next.push(n);
+    }
+    if p >= 1. {
+        return next;
     }
     let mut out = Vec::new();
     for v in a.iter().filter(|v| left.contains_key(&v.id)) {
@@ -101,19 +122,77 @@ fn blend(a: &[View], b: &[View], p: f32, [dx, dy]: Point) -> Vec<View> {
 
 struct Flight {
     start: Instant,
+    /// False until the first frame of a plan's or a scrub's move
+    /// (`parts`), which it starts with.
+    begun: bool,
     from: Vec<View>,
     to: Vec<View>,
     shift: Point,
     seconds: f32,
     range: Point,
+    ease: Option<Ease>,
+    /// The pose it lands in, where that is not its last frame's: live
+    /// again, for a move that no answer is awaited for.
+    land: Option<Vec<View>>,
+    /// Its first frame is not on the screen yet.
+    hold: Option<Hold>,
 }
+
+/// A move begins with the first frame that is shown. It goes on for the time
+/// that a frame usually takes to the screen, and then waits for it: what
+/// holds that frame up, such as a texture that waits for the GPU, makes the
+/// move late, and takes nothing off it.
+struct Hold {
+    /// The scene that has the first frame.
+    sequence: u64,
+    /// Where the move's clock stands meanwhile.
+    at: Instant,
+    /// A window that is not drawn shows no frame at all.
+    end: Instant,
+}
+
+/// How many frames a move goes on before its first is shown.
+const AHEAD: u32 = 2;
+/// How long it waits for that at most.
+const HOLD_MAX: Duration = Duration::from_secs(1);
+
 impl Flight {
-    fn at(&self, now: Instant) -> (Vec<View>, bool) {
+    fn progress(&self, now: Instant) -> (f32, bool) {
+        if !self.begun {
+            return (self.range[0], false);
+        }
+        let now = self.hold.as_ref().map_or(now, |h| now.min(h.at));
         let t = (now.duration_since(self.start).as_secs_f32() / self.seconds).min(1.);
         let [a, b] = self.range;
-        let progress = b + (a - b) * (1. - t).powi(3);
-        (blend(&self.from, &self.to, progress, self.shift), t >= 1.)
+        let p = if t >= 1. {
+            b
+        } else {
+            a + (b - a) * eased(self.ease, t)
+        };
+        (p, t >= 1.)
     }
+
+    /// The first frame is on the screen, or nobody waits for it any more.
+    fn go(&mut self, now: Instant) {
+        if let Some(h) = self.hold.take() {
+            self.start += now.saturating_duration_since(h.at);
+        }
+    }
+
+    /// The pose on its way, and whether that is over.
+    fn at(&self, now: Instant) -> (Vec<View>, bool) {
+        let (p, done) = self.progress(now);
+        (blend(&self.from, &self.to, p, self.shift), done)
+    }
+}
+
+/// A route that the program moves itself (`a=scrub`).
+struct Steer {
+    route: String,
+    from: Vec<View>,
+    /// It left from rest, so its start is the plan's own pose.
+    rested: bool,
+    at: f32,
 }
 
 /// A stage's plan, the pose its views are in, and what moves it.
@@ -130,6 +209,8 @@ pub(crate) struct Stage {
     offsets: BTreeMap<String, f32>,
     hover: String,
     due: Option<Instant>,
+    /// The frame being made is the first of a move (`parts`).
+    first: bool,
     pending: String,
     scrubbed: Option<(String, f32)>,
     scale: f32,
@@ -137,9 +218,45 @@ pub(crate) struct Stage {
     wheel_until: Option<Instant>,
     wheel: Option<Wheel>,
     camera_due: Option<Instant>,
+    /// The program is to hear that the move is over.
+    tells: bool,
     camera_sent: Option<[f32; 3]>,
     coast: Option<(Instant, Point)>,
     visible: BTreeMap<String, u64>,
+    steer: Option<Steer>,
+    /// What held views show while they move, by `View::pic`: the part of
+    /// the surface as it was last presented.
+    pictures: BTreeMap<u64, Picture>,
+    /// The `View::pic` of the cells that begin to move now: the terminal's
+    /// frame as it was last presented. 0 until a frame needs it.
+    shot: u64,
+    /// The views that show what is live there and not their pictures, by
+    /// id: since this plan came, and once the terminal shows the cells as
+    /// they were at that mark (`Host::cells_mark`).
+    ready: BTreeMap<String, u64>,
+    /// The last mark that this stage waits for, until when at most, and the
+    /// one that the terminal shows.
+    wants: u64,
+    wants_until: Option<Instant>,
+    painted: u64,
+    /// The mark of the plan that is shown now. Until the terminal shows the
+    /// cells of it, a presenter that can swaps a scene in together with them.
+    arrives: u64,
+    /// What the plan found on the screen was presented once more, with
+    /// pictures in place of what is live. The move's first scene follows
+    /// (`again`).
+    stilled: bool,
+    again: bool,
+    /// Where the stage is and its size, in cells.
+    area: [u16; 4],
+}
+
+/// The part `grid` of the surface `name`, taken for the moves since `shot`.
+struct Picture {
+    name: String,
+    grid: [u16; 4],
+    shot: u64,
+    frame: crate::Frame,
 }
 
 impl Stage {
@@ -155,28 +272,145 @@ impl Stage {
     fn base(&self) -> Vec<View> {
         self.project(&self.plan.views, self.plan.camera)
     }
+    /// The plan's own pose, with nothing left of a move.
+    fn rest(&self) -> Vec<View> {
+        let mut views = self.base();
+        views.iter_mut().for_each(|v| v.pic = 0);
+        views
+    }
     fn wake(&mut self) {
         self.due = Some(Instant::now());
     }
-    fn animate(&mut self, to: Vec<View>, shift: Point, ms: u32) {
+    /// Goes to `to` from where the views are. With `land` that is where it
+    /// ends, and otherwise it stays for the program's answer.
+    fn animate(&mut self, to: Vec<View>, shift: Point, ms: u32, land: Option<Vec<View>>) {
+        self.fly(self.pose.clone(), to, shift, ms, [0., 1.], None, land);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fly(
+        &mut self,
+        from: Vec<View>,
+        to: Vec<View>,
+        shift: Point,
+        ms: u32,
+        range: Point,
+        ease: Option<Ease>,
+        land: Option<Vec<View>>,
+    ) {
         self.flight = None;
-        if self.pose.is_empty() || ms == 0 || self.reduced {
-            self.pose = to;
+        if from.is_empty() || ms == 0 || self.reduced {
+            if let Some(land) = land {
+                self.pose = land;
+            } else {
+                self.pose = blend(&from, &to, 1., shift);
+            }
         } else {
             self.flight = Some(Flight {
                 start: Instant::now(),
-                from: self.pose.clone(),
+                begun: true,
+                from,
                 to,
                 shift,
                 seconds: ms as f32 / 1000.,
-                range: [0., 1.],
+                range,
+                ease,
+                land,
+                hold: None,
             });
         }
         self.wake();
     }
+
+    /// Puts a route of the plan at `at` of its progress, in `ms`
+    /// (`a=scrub`). False where the plan has no such route.
+    pub(crate) fn steer(&mut self, route: &str, at: f32, ms: u32, ease: Option<Ease>) -> bool {
+        let Some(r) = self.plan.routes.get(route) else {
+            return false;
+        };
+        if self.by_hand() {
+            return true;
+        }
+        self.tells = ms > 0;
+        if self.reduced {
+            self.wake();
+            return true;
+        }
+        let to = self.project(&r.views, r.camera);
+        let shift = r.shift;
+        let mut s = match self.steer.take() {
+            Some(mut s) if s.route == route => {
+                if let Some(f) = &self.flight {
+                    s.at = f.progress(Instant::now()).0;
+                }
+                s
+            }
+            _ => {
+                let rested = self.landed();
+                self.settle_views();
+                self.shot = 0;
+                Steer {
+                    route: route.to_string(),
+                    from: if rested {
+                        self.base()
+                    } else {
+                        self.pose.clone()
+                    },
+                    rested,
+                    at: 0.,
+                }
+            }
+        };
+        self.hover.clear();
+        self.coast = None;
+        self.scrubbed = None;
+        let home = (at <= 0.).then(|| self.rest());
+        if let Some(base) = &home
+            && !s.rested
+        {
+            // It began in the middle of another move: straight home, and
+            // from there anew.
+            s.route.clear();
+            self.animate(base.clone(), [0.; 2], ms, home);
+        } else if ms > 0 {
+            self.fly(s.from.clone(), to, shift, ms, [s.at, at], ease, home);
+        } else {
+            self.flight = None;
+            if let Some(home) = home {
+                self.pose = home;
+            } else {
+                self.pose = blend(&s.from, &to, at, shift);
+            }
+            self.wake();
+        }
+        if let Some(f) = &mut self.flight {
+            f.begun = false;
+        }
+        if at > 0. || self.flight.is_some() {
+            self.steer = Some(Steer { at, ..s });
+        } else {
+            self.thaw();
+        }
+        true
+    }
+
+    /// The cells are another size, or the screen is: a move is over, and
+    /// what it shows is where it was going.
+    pub(crate) fn land(&mut self) {
+        self.ready.clear();
+        let to = self.flight.take().map(|f| f.land.unwrap_or(f.to));
+        if self.steer.take().is_some() {
+            self.pose = self.rest();
+        } else if let Some(to) = to {
+            self.pose = to;
+        }
+        self.wake();
+    }
     /// A new plan, read and bound, in place of the last (`Plan::rev` is
-    /// greater: the caller has seen to it).
-    pub(crate) fn install(&mut self, plan: Plan, reduced: bool) {
+    /// greater: the caller has seen to it), for a stage on `area`.
+    pub(crate) fn install(&mut self, plan: Plan, reduced: bool, area: [u16; 4]) {
+        let moved = std::mem::replace(&mut self.area, area) != area;
+        self.settle_views();
         self.reduced = reduced;
         self.hover.clear();
         self.drag = None;
@@ -184,32 +418,136 @@ impl Stage {
         self.wheel = None;
         self.camera_sent = plan.camera;
         self.camera_due = None;
+        self.tells = plan.ms > 0 && (plan.uses_parts() || self.steer.is_some());
         self.coast = None;
         self.fingers.clear();
+        self.shot = 0;
         let confirmed = !self.pending.is_empty() && self.pending == plan.ack;
+        let answered = !self.pending.is_empty();
         self.pending.clear();
         self.scrubbed = None;
+        // A route that the program moved, or never began, goes on to its
+        // end and lands in the new pose.
+        let route = self.steer.take().filter(|s| s.route == plan.ack);
+        let route = match self.plan.routes.get(&plan.ack) {
+            Some(r) if !answered && (route.is_some() || plan.uses_parts()) => {
+                let to = self.project(&r.views, r.camera);
+                let (from, at) = match route {
+                    Some(s) => {
+                        let at = self.flight.as_ref().map(|f| f.progress(Instant::now()).0);
+                        (s.from, at.unwrap_or(s.at))
+                    }
+                    None => (self.pose.clone(), 0.),
+                };
+                Some((from, to, r.shift, at))
+            }
+            _ => None,
+        };
         self.plan = plan;
         let to = self.base();
-        if confirmed {
+        let (ms, ease) = (self.plan.ms, self.plan.ease);
+        if moved {
+            self.flight = None;
+            self.pose = to;
+            self.wake();
+        } else if confirmed {
             if let Some(f) = &mut self.flight {
-                f.to = to;
+                if self.plan.uses_parts() {
+                    f.land = Some(to);
+                } else {
+                    f.land = Some(to.clone());
+                    f.to = to;
+                }
             } else {
                 self.pose = to;
             }
             self.wake();
+        } else if let Some((from, end, shift, at)) = route {
+            self.fly(from, end, shift, ms, [at, 1.], ease, Some(to));
         } else {
-            self.animate(to, self.plan.shift, self.plan.ms);
+            let (end, shift) = match &self.plan.via {
+                Some(via) => (self.project(&via.views, via.camera), via.shift),
+                None => (to.clone(), self.plan.shift),
+            };
+            self.fly(self.pose.clone(), end, shift, ms, [0., 1.], ease, Some(to));
+        }
+        if self.plan.uses_parts()
+            && let Some(f) = &mut self.flight
+        {
+            f.begun = false;
         }
     }
 
-    fn advance(&mut self, now: Instant, interval: Duration) -> Vec<View> {
+    /// A plan came with the cells of this mark.
+    pub(crate) fn arrive(&mut self, mark: u64, tells: bool) {
+        // Until the last plan's are shown, what stands there does.
+        self.stilled &= self.painted < self.arrives;
+        self.arrives = mark;
+        self.want_cells(mark, tells);
+    }
+
+    /// The mark of the cells that a scene made now belongs to, 0 for those
+    /// on the screen.
+    fn needs(&self) -> u64 {
+        if self.painted < self.arrives {
+            self.arrives
+        } else {
+            0
+        }
+    }
+
+    /// It is to show live cells, with all that the program wrote before
+    /// `mark`: the terminal draws them on its own time, and `tells` when.
+    pub(crate) fn want_cells(&mut self, mark: u64, tells: bool) {
+        self.wants = mark;
+        self.wants_until = tells.then(|| Instant::now() + HOLD_MAX);
+        if !tells {
+            self.painted = mark;
+        }
+    }
+
+    /// `swaps`: the presenter shows a scene no sooner than its cells.
+    fn advance(&mut self, now: Instant, interval: Duration, swaps: bool) -> Vec<Layer> {
         self.due = None;
+        if self.wants_until.is_some_and(|t| now >= t) {
+            self.painted = self.wants;
+        }
+        if self.painted >= self.wants {
+            self.wants_until = None;
+        }
+        // The first frame may come late, after all that the program sent
+        // with the plan is drawn. The move begins with it, and not before
+        // the terminal shows the cells and the surfaces that came with it.
+        let mut waits = self.wants_until.is_some();
+        if let Some(t) = self.wants_until {
+            self.due = Some(t);
+        }
+        if waits && swaps && self.flight.as_ref().is_some_and(|f| !f.begun) {
+            waits = !std::mem::replace(&mut self.stilled, true);
+            self.again = waits;
+        }
+        if let Some(f) = self.flight.as_mut().filter(|f| !f.begun && !waits) {
+            f.begun = true;
+            f.start = f.start.max(now.checked_sub(interval).unwrap_or(now));
+            self.first = true;
+        }
+        if let Some(f) = &mut self.flight
+            && f.hold.as_ref().is_some_and(|h| now >= h.end)
+        {
+            f.go(now);
+        }
         if let Some(f) = &self.flight {
             let (pose, done) = f.at(now);
             self.pose = pose;
-            if done {
-                self.flight = None;
+            // It lands on cells that the terminal shows.
+            if done && self.wants_until.is_none() {
+                if let Some(land) = self.flight.take().and_then(|f| f.land) {
+                    self.steer = None;
+                    self.pose = land;
+                    if self.live() {
+                        self.thaw();
+                    }
+                }
             } else {
                 self.due = Some(now + interval);
             }
@@ -224,11 +562,22 @@ impl Stage {
         if let Some(t) = self.camera_due {
             self.due = Some(self.due.map_or(t, |u| u.min(t)));
         }
-        let mut layers = self.pose.clone();
+        let mut layers = self.layers();
+        if let Some(f) = self.flight.as_ref().filter(|f| !f.begun)
+            && f.range[0] == 0.
+        {
+            // Until then nothing has come yet.
+            layers.retain(|l| f.from.iter().any(|v| v.id == l.view.id));
+        }
         if !self.hover.is_empty()
             && let Some(route) = self.plan.routes.get(&self.hover)
         {
-            layers.extend(self.project(&route.views, route.camera));
+            let hole = self.live();
+            let views = self.project(&route.views, route.camera);
+            layers.extend(views.into_iter().map(|view| Layer {
+                hole: hole && view.grid.is_some(),
+                view,
+            }));
         }
         layers
     }
@@ -246,6 +595,160 @@ impl Host {
     /// turned motion off.
     pub(crate) fn has_motion(&self) -> bool {
         self.motion && self.v013()
+    }
+
+    /// Whether the presenter tells of the scenes it shows (`scene_shown`),
+    /// and of the cells (`cells_shown`).
+    pub fn set_tells_shown(&mut self, on: bool) {
+        self.tells_shown = on;
+        if !on {
+            let now = Instant::now();
+            for stage in self.surfaces.values_mut().filter_map(|s| s.motion.as_mut()) {
+                if let Some(f) = &mut stage.flight {
+                    f.go(now);
+                }
+                stage.painted = stage.wants;
+            }
+        }
+    }
+
+    /// The scene `sequence` of the stage `name`, or a later one, is on the
+    /// screen.
+    pub fn scene_shown(&mut self, name: &str, generation: u64, sequence: u64) {
+        if let Some(stage) = self.surfaces.get_mut(name).and_then(|s| s.motion.as_mut())
+            && stage.retained == generation
+            && let Some(f) = &mut stage.flight
+            && f.hold.as_ref().is_some_and(|h| sequence >= h.sequence)
+        {
+            f.go(Instant::now());
+        }
+    }
+
+    /// The terminal draws several parts of its cells in a stage at once
+    /// (`parts`), and its screen has this size. `None`: it does not.
+    pub fn set_parts(&mut self, screen: Option<(u16, u16)>) -> Vec<Effect> {
+        let was = std::mem::replace(&mut self.screen, screen);
+        if was == screen {
+            return Vec::new();
+        }
+        if was.is_some() {
+            for stage in self.surfaces.values_mut().filter_map(|s| s.motion.as_mut()) {
+                stage.land();
+            }
+        }
+        if was.is_some() == screen.is_some() {
+            return Vec::new();
+        }
+        self.caps_changed()
+    }
+
+    /// `a=live`: what a view of a stage shows live is ready.
+    pub(crate) fn live_ready(&mut self, cmd: &hotty::Message, name: &str) -> Result<(), Error> {
+        let s = self
+            .surfaces
+            .get_mut(name)
+            .ok_or(("ENOENT", format!("no surface {name}")))?;
+        let stage = s.motion.as_deref_mut().filter(|_| s.placed);
+        let mark = self.cells_mark + 1;
+        let Some(stage) = stage.filter(|m| m.rev() != 0) else {
+            return Err(("EINVAL", "bad live: not a stage".to_owned()));
+        };
+        stage.want_cells(mark, self.tells_shown);
+        stage.ready(cmd.get("t").unwrap_or_default(), mark);
+        self.mark_cells();
+        Ok(())
+    }
+
+    /// A stage is to show the cells with all that the program wrote up to
+    /// here. A surface that is still to be drawn, as a slow one on its own
+    /// thread, comes to them later (`catch_up`).
+    pub(crate) fn mark_cells(&mut self) {
+        self.cells_mark += 1;
+        let (mark, now) = (self.cells_mark, Instant::now());
+        let behind = self
+            .surfaces
+            .iter()
+            .filter(|(_, s)| s.placed && s.motion.is_none())
+            .filter(|(n, s)| !s.drew(mark) || self.ready.iter().any(|(r, _)| r == *n))
+            .map(|(n, _)| n);
+        let behind = behind.chain(self.away.keys()).cloned();
+        self.cells_behind.extend(behind.map(|n| (n, mark, now)));
+    }
+
+    /// In a render: the frames that came with it are in the terminal's
+    /// picture after it.
+    pub(crate) fn catch_up(&mut self) {
+        let now = Instant::now();
+        self.cells_behind.retain(|(name, mark, since)| {
+            now.duration_since(*since) < HOLD_MAX
+                && (self.away.contains_key(name)
+                    || self
+                        .surfaces
+                        .get(name)
+                        .is_some_and(|s| s.placed && s.motion.is_none() && !s.drew(*mark)))
+        });
+    }
+
+    /// Counts what makes a stage show live cells, up to the last whose
+    /// surfaces are drawn too. The terminal reads it with the cells that it
+    /// is about to draw, and says when those are on the screen
+    /// (`cells_shown`).
+    pub fn cells_mark(&self) -> u64 {
+        let behind = self.cells_behind.iter().map(|(_, mark, _)| mark - 1);
+        behind.min().unwrap_or(self.cells_mark)
+    }
+
+    /// The cells on the screen are those of this mark, or later ones.
+    pub fn cells_shown(&mut self, mark: u64) {
+        for stage in self.surfaces.values_mut().filter_map(|s| s.motion.as_mut()) {
+            let waited = stage.painted < stage.wants;
+            stage.painted = stage.painted.max(mark);
+            if waited && stage.painted >= stage.wants && stage.flight.is_some() {
+                stage.wake();
+            }
+        }
+    }
+
+    /// Whether a synchronized update (DEC mode 2026) is open. The terminal
+    /// says it before each paint: until it ends a stage keeps what it
+    /// showed, for a move that the update may start.
+    pub fn set_updating(&mut self, open: bool) {
+        self.updating = open;
+    }
+
+    pub(crate) fn has_parts(&self) -> bool {
+        self.screen.is_some() && self.has_cells()
+    }
+
+    /// `a=scrub`: the program puts a route of its stage at a point.
+    pub(crate) fn scrub_route(&mut self, cmd: &hotty::Message, name: &str) -> Result<(), Error> {
+        #[derive(serde::Deserialize)]
+        struct Scrub {
+            at: f32,
+            #[serde(default)]
+            ms: u32,
+            #[serde(default)]
+            ease: Option<Ease>,
+        }
+        let bad = |why: &str| ("EINVAL", format!("bad scrub: {why}"));
+        let s = self
+            .surfaces
+            .get_mut(name)
+            .ok_or(("ENOENT", format!("no surface {name}")))?;
+        let stage = s
+            .motion
+            .as_deref_mut()
+            .filter(|_| s.placed)
+            .ok_or_else(|| bad("not a stage"))?;
+        let b: Scrub = rmp_serde::from_slice(&cmd.payload).map_err(|e| bad(&e.to_string()))?;
+        if !(0.0..=1.).contains(&b.at) || b.ms > 2000 || !ease_valid(b.ease) {
+            return Err(bad("a field out of range"));
+        }
+        stage.reduced = self.reduced_motion;
+        if !stage.steer(cmd.get("t").unwrap_or_default(), b.at, b.ms, b.ease) {
+            return Err(bad("no such route"));
+        }
+        Ok(())
     }
 
     /// Where the terminal's cursor is, its column and row from 0: a
@@ -285,7 +788,7 @@ impl Host {
 
     /// Reads and checks `a=place:motion=1` for surface `name` (SPEC §5.6),
     /// changing nothing: the plan to install, bound to its cells.
-    pub(crate) fn motion_plan(&self, cmd: &hotty::Message, name: &str) -> Result<Plan, Error> {
+    pub(crate) fn motion_plan(&mut self, cmd: &hotty::Message, name: &str) -> Result<Plan, Error> {
         let bad = |why: &str| ("EINVAL", format!("bad motion stage: {why}"));
         let s = self
             .surfaces
@@ -304,10 +807,17 @@ impl Host {
         {
             return Err(bad("it is placed whole, with C=1"));
         }
-        if let Some(at) = self.cursor
-            && (at != (0, 0) || !self.menu.on_alt)
-        {
-            return Err(bad("it is not at the home of the alternate screen"));
+        if let Some(at) = self.cursor {
+            let on_screen = match self.screen.filter(|_| self.has_parts()) {
+                Some((cols, rows)) => {
+                    u32::from(at.0) + u32::from(c) <= cols.into()
+                        && u32::from(at.1) + u32::from(r) <= rows.into()
+                }
+                None => at == (0, 0),
+            };
+            if !on_screen || !self.menu.on_alt {
+                return Err(bad("it is not on the alternate screen, or not at its home"));
+            }
         }
         if self
             .surfaces
@@ -316,15 +826,22 @@ impl Host {
         {
             return Err(bad("another stage is placed"));
         }
-        let mut plan = Plan::read(&cmd.payload)?;
+        let mut plan = Plan::read(&cmd.payload, self.has_parts())?;
         if s.motion.as_ref().is_some_and(|m| plan.rev <= m.rev()) {
             return Err(bad("rev is not greater than the last"));
         }
         let id = s.doc_id();
+        // One that renders on a thread of its own is out of `surfaces`: the
+        // move's first frame needs its pixels, so this waits for them.
+        for name in plan.held() {
+            self.home(name);
+        }
         if let Some(n) = plan.sources().find(|n| !self.is_source(id, n)) {
             return Err(bad(&format!("no source {n}")));
         }
-        self.bind_cells(&mut plan, (c, r))?;
+        // A bad z is refused where the placement reads it.
+        let z = cmd.get("z").and_then(|z| z.parse().ok()).unwrap_or(0);
+        self.bind_cells(&mut plan, (c, r), z)?;
         Ok(plan)
     }
 

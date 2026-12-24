@@ -658,7 +658,9 @@ pub unsafe extern "C" fn hotty_host_redeliver(h: *mut HottyHost, surface: *const
 
 /// Register the optional intra-surface presenter. Version 2 additionally
 /// accepts damage for any of the runs. Version 3 adds two translated panes.
-/// Version 4 adds ordered views. A NULL callback returns to flat frames.
+/// Version 4 adds ordered views. Version 5 adds the mark of the cells that
+/// a group of views belongs to (`hotty_host_cells_mark`): the terminal keeps
+/// what it showed until it shows those, and changes both in one frame. A NULL callback returns to flat frames.
 ///
 /// # Safety
 /// `h` must be valid. The callback has the lifetime and borrowing rules
@@ -669,7 +671,7 @@ pub unsafe extern "C" fn hotty_host_set_feedback_layers(
     version: u32,
     callback: Option<feedback::Callback>,
 ) -> bool {
-    if !matches!(version, 1..=4) {
+    if !matches!(version, 1..=5) {
         return false;
     }
     guard(h, false, |h| {
@@ -691,6 +693,7 @@ pub unsafe extern "C" fn hotty_host_set_feedback_layers(
             }
         }
         h.host.scene_layers = version >= 4 && callback.is_some();
+        h.host.scene_swaps = version >= 5 && callback.is_some();
         h.host.pane_layers = version >= 3 && callback.is_some();
         h.feedback = callback.map(|f| (version, f));
         trace::instant(
@@ -725,6 +728,90 @@ pub unsafe extern "C" fn hotty_host_set_native_cells(h: *mut HottyHost, cb: Opti
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_set_cursor(h: *mut HottyHost, col: u16, row: u16) {
     guard_at(h, (), Home::None, |h| h.host.set_cursor(col, row))
+}
+
+/// The terminal draws several parts of its cells in a stage at once, each
+/// as it is or from a picture of an earlier frame (`parts`): a view with key
+/// 0 then has 0 as its revision for the frame as it is, and any other number
+/// for the one that was presented last when the number first came. It keeps
+/// that picture while a view of the newest group names it, one with alpha 0
+/// too. `cols` and `rows` are the screen's, said again when they change, and
+/// 0 where the terminal draws no parts.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_parts(h: *mut HottyHost, cols: u16, rows: u16) {
+    guard_at(h, (), Home::None, |h| {
+        let owed = h
+            .host
+            .set_parts((cols > 0 && rows > 0).then_some((cols, rows)));
+        h.host.owe(owed);
+    })
+}
+
+/// Whether a synchronized update is open, for a terminal with `parts`: said
+/// before each `hotty_host_render`.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_updating(h: *mut HottyHost, open: bool) {
+    guard_at(h, (), Home::None, |h| h.host.set_updating(open))
+}
+
+/// Whether the terminal says when a stage's scene is on the screen, with
+/// `hotty_host_scene_shown`, and which cells are, with
+/// `hotty_host_cells_shown`: a move then begins with the first scene shown,
+/// and a view shows live cells once they are drawn.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_tells_shown(h: *mut HottyHost, on: bool) {
+    guard_at(h, (), Home::None, |h| h.host.set_tells_shown(on))
+}
+
+/// The views of `surface` that came with this generation and sequence, or
+/// later ones, are on the screen.
+///
+/// # Safety
+/// `h` must be valid and `surface` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_scene_shown(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    generation: u64,
+    sequence: u64,
+) {
+    let Some(surface) = (unsafe { name(surface) }) else {
+        return;
+    };
+    guard_at(h, (), Home::Named(surface), |h| {
+        h.host.scene_shown(surface, generation, sequence)
+    })
+}
+
+/// A count that a terminal with `hotty_host_set_tells_shown` reads each
+/// time it takes the cells to draw them, after all that the program wrote
+/// up to there went to `hotty_host_osc`, and again after each render, whose
+/// frames may be what it waited for.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_cells_mark(h: *mut HottyHost) -> u64 {
+    guard_at(h, 0, Home::None, |h| h.host.cells_mark())
+}
+
+/// The cells on the screen are those that were taken at `mark`, or later
+/// ones: said before each `hotty_host_render`.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_cells_shown(h: *mut HottyHost, mark: u64) {
+    guard_at(h, (), Home::None, |h| h.host.cells_shown(mark))
 }
 
 /// Renders every placed surface whose document changed.
@@ -2742,12 +2829,13 @@ mod tests {
         let h = surfaces(&["a"]);
         unsafe {
             assert!((*h).feedback.is_none());
-            assert!(!hotty_host_set_feedback_layers(h, 5, Some(decline)));
+            assert!(!hotty_host_set_feedback_layers(h, 6, Some(decline)));
             assert!((*h).feedback.is_none());
             assert!(hotty_host_set_feedback_layers(h, 1, Some(decline)));
             assert!(hotty_host_set_feedback_layers(h, 2, Some(decline)));
             assert!(hotty_host_set_feedback_layers(h, 3, Some(decline)));
             assert!(hotty_host_set_feedback_layers(h, 4, Some(decline)));
+            assert!(hotty_host_set_feedback_layers(h, 5, Some(decline)));
             assert!(!hotty_host_set_feedback_layers(h, 0, None));
             assert!((*h).feedback.is_some());
             assert!(hotty_host_set_feedback_layers(h, 1, None));

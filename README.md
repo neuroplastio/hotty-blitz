@@ -275,6 +275,15 @@ from one arrangement to another on its own clock
 draw part of its own screen elsewhere sets `hotty_host_set_native_cells`
 and the effects' `cells`.
 
+A terminal that can draw several parts of its cells at once, in a stage of
+any place and size, also gives the screen's size with `hotty_host_set_parts`:
+a 0.13 session then lists `parts` (SPEC §9.14). It says before each
+`hotty_host_render` whether a synchronized update is open
+(`hotty_host_set_updating`), takes version 5 of the feedback layers, and
+says what is on its screen: `hotty_host_scene_shown` for a scene, and
+`hotty_host_cells_shown` with the mark it read (`hotty_host_cells_mark`)
+with the cells it drew. The header says when.
+
 ### Pointer buttons
 
 Pass the primary button's presses and releases, and pointer moves, to

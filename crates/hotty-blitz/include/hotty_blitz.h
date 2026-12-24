@@ -215,12 +215,30 @@ void hotty_host_set_native_cells(hotty_host *h, hotty_cells_fn fn);
  * hotty_host_set_screen says which screen it is. */
 void hotty_host_set_cursor(hotty_host *h, uint16_t col, uint16_t row);
 
+/* For a terminal that draws several parts of its cells in a stage at once
+ * (`parts`). cols and rows are the screen's, 0 where it draws no parts. */
+void hotty_host_set_parts(hotty_host *h, uint16_t cols, uint16_t rows);
+/* Whether a synchronized update is open: before each hotty_host_render. */
+void hotty_host_set_updating(hotty_host *h, bool open);
+/* Whether the terminal says what is on the screen with the two below: a
+ * move then begins with its first scene shown, and a view shows live cells
+ * once those that the program wrote for it are drawn. */
+void hotty_host_set_tells_shown(hotty_host *h, bool on);
+/* This scene of views of the surface, or a later one, is on the screen. */
+void hotty_host_scene_shown(hotty_host *h, const char *surface, uint64_t generation, uint64_t sequence);
+/* Read with the cells that the terminal is about to draw, and said back
+ * before each hotty_host_render, once they are on the screen. Read again
+ * after each hotty_host_render: a surface that the program changed with
+ * those cells may have come with it. */
+uint64_t hotty_host_cells_mark(hotty_host *h);
+void hotty_host_cells_shown(hotty_host *h, uint64_t mark);
+
 /* Optional feedback layers within one placed surface. A host that never
  * registers this capability continues to receive ordinary flat frames.
  * Register once for the lifetime of the presenter, or unregister with NULL.
- * Versions 1 through 4 are supported. An unsupported version returns false
+ * Versions 1 through 5 are supported. An unsupported version returns false
  * and leaves the presenter unchanged. */
-#define HOTTY_FEEDBACK_VERSION 4u
+#define HOTTY_FEEDBACK_VERSION 5u
 #define HOTTY_FEEDBACK_PROMOTE 1u
 #define HOTTY_FEEDBACK_POSE 2u
 #define HOTTY_FEEDBACK_TILES 3u
@@ -269,6 +287,12 @@ typedef struct {
   const hotty_feedback_view *views;
   size_t nviews;
   uint8_t ground[4];
+  /* Version 5, VIEWS only. Not 0: the group belongs to the cells of this
+   * mark (hotty_host_cells_mark). Take it, but keep showing what was
+   * there until the terminal's frame with those cells or later ones is
+   * shown, and change both in that frame. A newer group replaces one
+   * that still waits. */
+  uint64_t needs;
 } hotty_feedback_update;
 /* Called during render with its ctx. All pointers are borrowed for this
  * call only. PROMOTE installs a new generation and all its nonempty runs.

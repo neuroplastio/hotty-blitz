@@ -78,7 +78,11 @@ fn stage() -> Stage {
         scale: 1.,
         ..Default::default()
     };
-    s.install(serde_json::from_value(plan()).unwrap(), false);
+    s.install(
+        serde_json::from_value(plan()).unwrap(),
+        false,
+        [0, 0, 10, 4],
+    );
     s
 }
 fn pointer(x: f32, phase: Phase) -> PointerInput {
@@ -127,6 +131,7 @@ fn scrub_reverses_and_settles_without_round_trips() {
     s.advance(
         Instant::now() + Duration::from_secs(1),
         Duration::from_millis(16),
+        false,
     );
     s.pointer(&pointer(35., Phase::Down));
     let result = s.pointer(&pointer(15., Phase::Up)).unwrap();
@@ -137,7 +142,10 @@ fn scrub_reverses_and_settles_without_round_trips() {
         20.25
     );
     let done = f.start + Duration::from_secs(1);
-    assert_eq!(s.advance(done, Duration::from_millis(16))[0].r[0], 40.5);
+    assert_eq!(
+        s.advance(done, Duration::from_millis(16), false)[0].view.r[0],
+        40.5
+    );
     assert_eq!(s.pending, "next");
     assert_eq!(s.pose[0].r[0], 40.5);
     assert!(s.due.is_none());
@@ -215,8 +223,9 @@ fn second_touch_takes_over_and_cancel_restores_the_original_pose() {
     let pose = s.advance(
         Instant::now() + Duration::from_secs(1),
         Duration::from_millis(16),
+        false,
     );
-    assert_eq!(pose[0].r[0], 0.);
+    assert_eq!(pose[0].view.r[0], 0.);
     assert!(s.pending.is_empty());
 }
 #[test]
@@ -234,13 +243,14 @@ fn reduced_motion_commits_without_tweening() {
 fn cells_move_as_they_were_and_are_live_again_at_rest() {
     let mut value = plan();
     value["views"][0] = json!({"id":"a","cells":"grid","hit":{"left":"next"}});
-    let mut p = Plan::read(&body(&value)).unwrap();
-    p.bind([0, 0, 5, 2], (10., 15.)).unwrap();
+    let mut p = Plan::read(&body(&value), true).unwrap();
+    p.bind(Some([0, 0, 5, 2]), |_| None, (10, 4), (10., 15.))
+        .unwrap();
     let mut s = Stage {
         scale: 1.,
         ..Default::default()
     };
-    s.install(p, false);
+    s.install(p, false, [0, 0, 10, 4]);
     assert!(s.live_cell_at([20., 10.]));
     s.pointer(&pointer(35., Phase::Down));
     s.pointer(&pointer(15., Phase::Move));
@@ -252,6 +262,7 @@ fn cells_move_as_they_were_and_are_live_again_at_rest() {
     s.advance(
         Instant::now() + Duration::from_secs(1),
         Duration::from_millis(16),
+        false,
     );
     assert!(s.live_cell_at([20., 10.]));
 }
@@ -261,13 +272,14 @@ fn cells_give_way_to_a_prepared_view_and_go_all_the_way_without_one() {
         let mut value = plan();
         value["views"][0] = json!({"id":"a","cells":"grid","hit":{"left":"next"}});
         value["routes"]["next"]["views"][0]["src"] = json!(src);
-        let mut p = Plan::read(&body(&value)).unwrap();
-        p.bind([0, 0, 5, 2], (10., 15.)).unwrap();
+        let mut p = Plan::read(&body(&value), true).unwrap();
+        p.bind(Some([0, 0, 5, 2]), |_| None, (10, 4), (10., 15.))
+            .unwrap();
         let mut s = Stage {
             scale: 1.,
             ..Default::default()
         };
-        s.install(p, false);
+        s.install(p, false, [0, 0, 10, 4]);
         let shows = |s: &Stage| s.pose.iter().any(|v| v.grid.is_some());
         s.scrub("next", 0.6);
         assert!(shows(&s));
@@ -343,6 +355,52 @@ fn a_stage_has_a_hole_for_its_cells_and_covers_the_rest_of_the_screen() {
     assert!(h.takes_pointer("stage", on(3), m.cell_h as f32 + 1.));
 }
 #[test]
+fn parts_of_one_grid_move_apart_and_return_live() {
+    let cell = (10., 15.);
+    let value = json!({"rev":1,"views":[
+        {"id":"parent","cells":"grid","part":[0,0,4,2]},
+        {"id":"child","cells":"grid","part":[4,0,6,2]}],
+      "routes":{"next":{"views":[
+        {"id":"parent","r":[-20,0,40,30],"alpha":0.5},
+        {"id":"child","r":[10,0,60,30],"clip":[10,0,90,30]}]}}});
+    let mut p = Plan::read(&body(&value), true).unwrap();
+    p.bind(Some([2, 1, 10, 2]), |_| None, (12, 4), cell)
+        .unwrap();
+    let mut s = Stage {
+        scale: 1.,
+        ..Default::default()
+    };
+    s.install(p, false, [0, 0, 10, 4]);
+    let m = crate::Metrics {
+        cell_w: 10,
+        cell_h: 15,
+        scale: 1.,
+    };
+    let sources = |s: &Stage| -> Vec<_> {
+        s.pose
+            .iter()
+            .filter_map(|v| s.cell_pose(v, &m))
+            .map(|p| (p.source, p.live))
+            .collect()
+    };
+    let (parent, child) = ([20, 15, 40, 30], [60, 15, 60, 30]);
+    assert_eq!(sources(&s), [(parent, true), (child, true)]);
+    assert_eq!(s.pose[1].r, [60., 15., 60., 30.]);
+    s.scrub("next", 0.8);
+    assert_eq!(sources(&s), [(parent, false), (child, false)]);
+    assert!((s.pose[0].alpha - 0.6).abs() < 1e-5);
+    assert!(s.pose[1].clip.is_some());
+    for part in [json!([4, 0, 7, 2]), json!([0, 0, 0, 2])] {
+        let mut value = value.clone();
+        value["views"][1]["part"] = part;
+        let mut p = Plan::read(&body(&value), true).unwrap();
+        assert!(
+            p.bind(Some([2, 1, 10, 2]), |_| None, (12, 4), cell)
+                .is_err()
+        );
+    }
+}
+#[test]
 fn only_a_session_that_asked_for_0_13_has_motion() {
     let mut h = host();
     sources(&mut h);
@@ -402,10 +460,10 @@ fn one_stage_at_the_home_of_the_alternate_screen() {
 #[test]
 fn a_plan_is_the_maps_it_is_and_in_range() {
     let ok = json!({"rev":1,"views":[{"id":"a","r":[0,0.5,1,1]}]});
-    assert!(Plan::read(&body(&ok)).is_ok());
+    assert!(Plan::read(&body(&ok), true).is_ok());
     let mut trailing = body(&ok);
     trailing.push(0xc0);
-    assert!(Plan::read(&trailing).is_err());
+    assert!(Plan::read(&trailing, true).is_err());
     let view = |v: Value| json!({"rev":1,"views":[v]});
     for value in [
         json!({"rev":0,"views":[]}),
@@ -431,11 +489,12 @@ fn a_plan_is_the_maps_it_is_and_in_range() {
         view(json!({"id":"a","cells":"g","clip":[0,0,1,1]})),
         view(json!({"id":"a","cells":"g","scroll":"s"})),
     ] {
-        assert!(Plan::read(&body(&value)).is_err(), "{value}");
+        assert!(Plan::read(&body(&value), true).is_err(), "{value}");
     }
-    let route: Plan = Plan::read(&body(
-        &json!({"rev":1,"views":[],"routes":{"x":{"views":[]}}}),
-    ))
+    let route: Plan = Plan::read(
+        &body(&json!({"rev":1,"views":[],"routes":{"x":{"views":[]}}})),
+        true,
+    )
     .unwrap();
     let r = &route.routes["x"];
     assert_eq!((route.ms, r.distance, r.threshold), (300, 140., 42.));
@@ -443,19 +502,22 @@ fn a_plan_is_the_maps_it_is_and_in_range() {
 #[test]
 fn every_commit_holds_the_stage_until_the_programs_answer() {
     let plan = |rev: i64, ack: &str| -> Plan {
-        Plan::read(&body(&json!({"rev":rev,"ms":0,"ack":ack,"views":[
+        Plan::read(
+            &body(&json!({"rev":rev,"ms":0,"ack":ack,"views":[
             {"id":"a","src":"ink","r":[0,0,50,30],"hit":{"tap":"open"}},
             {"id":"d","r":[60,0,10,40],"hit":{"resize":"size"}},
             {"id":"b","src":"ink","r":[80,0,20,30],"hit":{"reorder":"b"}},
             {"id":"c","src":"ink","r":[120,0,20,30],"hit":{"reorder":"c"}}
-        ],"routes":{"sizeR":{"views":[{"id":"a","src":"ink","r":[0,0,80,30]}]}}})))
+        ],"routes":{"sizeR":{"views":[{"id":"a","src":"ink","r":[0,0,80,30]}]}}})),
+            true,
+        )
         .unwrap()
     };
     let mut s = Stage {
         scale: 1.,
         ..Default::default()
     };
-    s.install(plan(1, ""), false);
+    s.install(plan(1, ""), false, [0; 4]);
     let drag = |s: &mut Stage, from: f32, to: f32, hold: bool| {
         let mut finger = pointer(from, Phase::Down);
         if hold {
@@ -484,7 +546,7 @@ fn every_commit_holds_the_stage_until_the_programs_answer() {
         assert!(drag(&mut s, 10., 10., false).is_none(), "after {action}");
         // Declined as well as done, the answer lets go.
         let ack = if i % 2 == 0 { action } else { "" };
-        s.install(plan(i as i64 + 2, ack), false);
+        s.install(plan(i as i64 + 2, ack), false, [0; 4]);
     }
     assert!(drag(&mut s, 10., 10., false).is_some());
 }
@@ -511,7 +573,7 @@ fn retained_stage_reuses_a_source_and_recovers_a_complete_frame() {
             &mut |_, _| false,
             Some(&mut |name, u| {
                 assert_eq!(name, "stage");
-                let LayerContent::Views { draws, ground } = u.content else {
+                let LayerContent::Views { draws, ground, .. } = u.content else {
                     panic!()
                 };
                 assert_eq!(ground, [0; 4]);
@@ -541,4 +603,1224 @@ fn retained_stage_reuses_a_source_and_recovers_a_complete_frame() {
         assert_ne!(flat, accept);
     }
     assert_eq!(h.surfaces["stage"].motion.as_ref().unwrap().retained, 0);
+}
+/// A move shows a held surface as it was, although the same batch replaced
+/// it, and the new one once it is there.
+#[test]
+fn a_held_surface_moves_as_it_was_and_is_live_again_at_rest() {
+    let fill = |c: &str| {
+        format!("<div style='width:100vw;height:100vh;background:{c}'></div>").into_bytes()
+    };
+    let place = |s| {
+        [
+            ("a", "place"),
+            ("s", s),
+            ("c", "10"),
+            ("r", "1"),
+            ("C", "1"),
+        ]
+    };
+    const STAGE: [(&str, &str); 7] = [
+        ("a", "place"),
+        ("s", "stage"),
+        ("c", "10"),
+        ("r", "4"),
+        ("C", "1"),
+        ("motion", "1"),
+        ("z", "1"),
+    ];
+    let mut h = host();
+    h.set_parts(Some((20, 10)));
+    let m = h.config.metrics;
+    let (cw, ch) = crate::css_cell(&m);
+    send(&mut h, &[("a", "doc"), ("s", "stage")], b"<body></body>");
+    send(&mut h, &[("a", "cells"), ("s", "grid")], b"");
+    send(&mut h, &place("grid"), b"");
+    send(&mut h, &[("a", "doc"), ("s", "head")], &fill("#ff0000"));
+    send(&mut h, &place("head"), b"");
+    let at = |rev: u32, ms: u32, views: Value| body(&json!({"rev":rev,"ms":ms,"views":views}));
+    let rest = json!([{"id":"cells","cells":"grid"},{"id":"head","held":"head","part":[5,0,5,1]}]);
+    send(&mut h, &STAGE, &at(1, 0, rest.clone()));
+    let mut frame = Vec::new();
+    let mut draw = |h: &mut Host| {
+        h.render_dirty(&mut |n: &str, f: &Frame, _: &Damage| {
+            if n == "stage" {
+                frame.clone_from(&f.rgba);
+            }
+        });
+        let i = |c: u32| ((c * m.cell_w + m.cell_w / 2) * 4) as usize;
+        let px = |c: u32| -> [u8; 4] { frame[i(c)..i(c) + 4].try_into().unwrap() };
+        (px(1), px(7))
+    };
+    draw(&mut h);
+    assert_eq!(draw(&mut h).1, [0; 4], "a hole at rest");
+    assert!(
+        h.surfaces["stage"]
+            .motion
+            .as_ref()
+            .unwrap()
+            .live_cell_at([6. * cw, 1.])
+    );
+    // Replaced and on its way in one batch: still red, and moved.
+    send(&mut h, &[("a", "doc"), ("s", "head")], &fill("#0000ff"));
+    let there = json!([{"id":"cells","r":[0,0,1,1]},{"id":"head","r":[0,0,5. * cw,ch]}]);
+    send(&mut h, &STAGE, &at(2, 1, there));
+    std::thread::sleep(Duration::from_millis(3));
+    let stage = h
+        .surfaces
+        .get_mut("stage")
+        .unwrap()
+        .motion
+        .as_mut()
+        .unwrap();
+    assert_eq!(stage.pictures.len(), 1);
+    stage.flight.as_mut().unwrap().seconds = 1e6;
+    let f = stage.flight.as_mut().unwrap();
+    f.range = [0.99, 0.99];
+    assert_eq!(draw(&mut h).0, [255, 0, 0, 255]);
+    // Back at rest, it is live, with nothing kept.
+    send(&mut h, &STAGE, &at(3, 0, rest));
+    assert_eq!(draw(&mut h).1, [0; 4]);
+    assert!(
+        h.surfaces["stage"]
+            .motion
+            .as_ref()
+            .unwrap()
+            .pictures
+            .is_empty()
+    );
+    for part in [json!([5, 0, 6, 1]), json!([0, 1, 5, 1])] {
+        refused(
+            &mut h,
+            &STAGE,
+            &at(4, 0, json!([{"id":"head","held":"head","part":part}])),
+        );
+    }
+    refused(
+        &mut h,
+        &STAGE,
+        &at(4, 0, json!([{"id":"head","held":"none"}])),
+    );
+    // One that the stage's ground cannot hide.
+    refused(
+        &mut h,
+        &STAGE[..6],
+        &at(4, 0, json!([{"id":"head","held":"head"}])),
+    );
+}
+
+/// What the terminal is given to draw, in order: for cells the picture (0 is
+/// what is there now) and where of the screen, else the texture's key.
+#[derive(Debug, PartialEq, Clone)]
+struct Drawn {
+    key: u64,
+    shot: u64,
+    cells: [u32; 4],
+    dest: [f32; 4],
+    clip: [u32; 4],
+    alpha: f32,
+    /// Its picture has pixels.
+    filled: bool,
+}
+
+/// A host whose terminal draws `parts` on a screen of 20 by 10 cells.
+fn parts_host() -> Host {
+    let mut h = host();
+    h.scene_layers = true;
+    h.set_parts(Some((20, 10)));
+    h
+}
+
+fn drawn(h: &mut Host) -> Vec<Drawn> {
+    use crate::surface::feedback_layers::{LayerContent, LayerUpdate};
+    let mut out = Vec::new();
+    h.render_dirty_feedback(
+        &mut |_, _, _| {},
+        &mut |_, _| false,
+        Some(&mut |_: &str, u: LayerUpdate<'_>| {
+            if let LayerContent::Views { draws, .. } = &u.content {
+                out = draws
+                    .iter()
+                    .map(|d| Drawn {
+                        key: d.key,
+                        shot: d.shot,
+                        cells: d.cells,
+                        dest: d.dest,
+                        clip: [d.clip.x, d.clip.y, d.clip.w, d.clip.h],
+                        alpha: d.alpha,
+                        filled: d.frame.is_some_and(|f| f.width > 0 && f.height > 0),
+                    })
+                    .collect();
+            }
+            true
+        }),
+        &mut |_| {},
+    );
+    out
+}
+
+/// Holds the move of the stage at `p` of its progress.
+fn hold(h: &mut Host, p: f32) {
+    let s = h.surfaces.get_mut("stage").unwrap();
+    let f = s.motion.as_mut().unwrap().flight.as_mut().unwrap();
+    f.seconds = 1e6;
+    f.range = [p, p];
+}
+
+fn stage_at(at: (u16, u16), h: &mut Host, rev: u32, plan: Value) {
+    let mut plan = plan;
+    plan["rev"] = json!(rev);
+    h.set_cursor(at.0, at.1);
+    let cmd = [
+        ("a", "place"),
+        ("s", "stage"),
+        ("c", "10"),
+        ("r", "4"),
+        ("C", "1"),
+        ("motion", "1"),
+        ("z", "1"),
+    ];
+    send(h, &cmd, &body(&plan));
+}
+
+fn cells_at(at: (u16, u16), h: &mut Host) {
+    send(h, &[("a", "doc"), ("s", "stage")], b"<body></body>");
+    send(h, &[("a", "cells"), ("s", "grid")], b"");
+    h.set_cursor(at.0, at.1);
+    let cmd = [
+        ("a", "place"),
+        ("s", "grid"),
+        ("c", "10"),
+        ("r", "4"),
+        ("C", "1"),
+    ];
+    send(h, &cmd, b"");
+}
+
+/// The stage is a work area away from the home of the screen, and its cells
+/// are counted from its own corner.
+#[test]
+fn a_stage_in_a_work_area_moves_parts_and_brings_in_live_cells() {
+    let mut h = parts_host();
+    let m = h.config.metrics;
+    let (cw, ch) = (m.cell_w as f32, m.cell_h as f32);
+    let (css_w, _) = crate::css_cell(&m);
+    cells_at((5, 3), &mut h);
+    let two = json!({"ms":0,"views":[
+        {"id":"left","cells":"grid","part":[0,0,5,4]},
+        {"id":"right","cells":"grid","part":[5,0,5,4]}]});
+    stage_at((5, 3), &mut h, 1, two.clone());
+    drawn(&mut h);
+    // The right pane takes all of it, at the size its picture has.
+    stage_at(
+        (5, 3),
+        &mut h,
+        2,
+        json!({"shift":[-5. * css_w,0],"views":[
+            {"id":"right","cells":"grid","part":[0,0,10,4],"pin":"tl"}]}),
+    );
+    hold(&mut h, 0.5);
+    let d = drawn(&mut h);
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.6, "{a} {b} in {d:?}");
+    let part = |x: u32| [x * m.cell_w, 0, 5 * m.cell_w, 4 * m.cell_h];
+    let cells: Vec<_> = d.iter().filter(|d| d.key == 0).collect();
+    assert_eq!(cells.len(), 2);
+    assert!(cells[0].shot != 0 && cells[0].shot == cells[1].shot);
+    assert_eq!([cells[0].cells, cells[1].cells], [part(0), part(5)]);
+    near(cells[0].dest[0], -2.5 * cw);
+    near(cells[1].dest[0], 2.5 * cw);
+    near(cells[1].dest[2], 5. * cw);
+    near(cells[1].dest[3], 4. * ch);
+    // What it doesn't fill is the terminal's ground.
+    let margin = d.iter().find(|d| d.key >> 62 == 1).unwrap();
+    near(margin.clip[0] as f32, 7.5 * cw);
+    near(margin.clip[2] as f32, 2.5 * cw);
+    // The pointer goes where it will once the move has landed.
+    let to_cells = |h: &mut Host| !h.takes_pointer("stage", 9.5 * cw, 1.);
+    assert!(to_cells(&mut h));
+    // Turned back half way: from the same picture, and the pane that comes
+    // back now is one that left with it.
+    let old = cells[0].shot;
+    stage_at((5, 3), &mut h, 3, {
+        let mut back = two.clone();
+        back["ms"] = json!(300);
+        back
+    });
+    hold(&mut h, 0.1);
+    let d = drawn(&mut h);
+    let shots: Vec<_> = d.iter().filter(|d| d.key == 0).map(|d| d.shot).collect();
+    assert_eq!(shots, [old, old]);
+
+    // A pane that comes in shows its part as it is now, on its way.
+    stage_at((5, 3), &mut h, 4, json!({"ms":0,"views":two["views"]}));
+    drawn(&mut h);
+    stage_at(
+        (5, 3),
+        &mut h,
+        5,
+        json!({"via":{"views":[
+            {"id":"left","r":[-50,0,50,60],"when":[0.5,1]},
+            {"id":"right","r":[0,0,50,60],"alpha":0},
+            {"id":"new","cells":"grid","part":[0,0,10,4],"from":{"r":[10. * css_w,0,10. * css_w,60]}}]},
+          "views":[{"id":"new","cells":"grid","part":[0,0,10,4]}]}),
+    );
+    hold(&mut h, 0.4);
+    let d = drawn(&mut h);
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.6, "{a} {b} in {d:?}");
+    let shown: Vec<_> = d.iter().filter(|d| d.alpha > 0.).collect();
+    assert_eq!(shown.len(), 3);
+    near(shown[0].dest[0], 0.);
+    assert!(shown[0].shot != 0 && shown[0].shot != old);
+    assert!((shown[1].alpha - 0.6).abs() < 1e-3);
+    assert_eq!(shown[2].shot, 0);
+    near(shown[2].dest[0], 6. * cw);
+    // Changed again while it came: what it showed is a picture now.
+    stage_at((5, 3), &mut h, 6, json!({"views":two["views"]}));
+    hold(&mut h, 0.2);
+    let d = drawn(&mut h);
+    let came = d.iter().find(|d| d.cells[2] == 10 * m.cell_w).unwrap();
+    assert!(came.shot != 0);
+    // Another area ends a move at once.
+    stage_at((4, 3), &mut h, 7, json!({"views":[]}));
+    assert!(h.surfaces["stage"].motion.as_ref().unwrap().live());
+}
+
+#[test]
+fn a_part_lies_in_its_stage_and_the_stage_on_the_screen() {
+    let mut h = parts_host();
+    cells_at((5, 3), &mut h);
+    let view = json!([{"id":"a","cells":"grid","part":[0,0,5,4]}]);
+    let place = |h: &mut Host, at: (u16, u16), rev: u32, views: &Value| {
+        h.set_cursor(at.0, at.1);
+        let cmd = [
+            ("a", "place"),
+            ("s", "stage"),
+            ("c", "10"),
+            ("r", "4"),
+            ("C", "1"),
+            ("motion", "1"),
+        ];
+        refused(h, &cmd, &body(&json!({"rev":rev,"views":views})));
+    };
+    place(&mut h, (11, 3), 1, &view);
+    place(&mut h, (5, 7), 1, &view);
+    place(&mut h, (6, 3), 1, &view);
+    for bad in [
+        json!([{"id":"a","cells":"grid","part":[6,0,5,4]}]),
+        json!([{"id":"a","cells":"grid","when":[0.5,0.2]}]),
+        json!([{"id":"a","cells":"grid","pin":"tr"}]),
+        json!([{"id":"a","cells":"grid"},{"id":"b","cells":"grid","part":[0,0,1,1]}]),
+        json!([{"id":"a","held":"stage"}]),
+        json!([{"id":"a","cells":"grid","from":[0,0,1,1]}]),
+        json!([{"id":"a","cells":"grid","from":{"alpha":2}}]),
+        json!([{"id":"a","cells":"grid","fill":"red"}]),
+    ] {
+        place(&mut h, (5, 3), 1, &bad);
+    }
+    // Without the feature a stage is at home, and knows no parts.
+    h.set_parts(None);
+    place(&mut h, (5, 3), 1, &json!([]));
+}
+
+/// The program moves a route itself, lets it run home, and commits it.
+#[test]
+fn a_program_scrubs_a_route_and_commits_it() {
+    let mut h = parts_host();
+    let m = h.config.metrics;
+    let cw = m.cell_w as f32;
+    let (css_w, css_h) = crate::css_cell(&m);
+    cells_at((5, 3), &mut h);
+    let source = [
+        ("a", "doc"),
+        ("s", "coming"),
+        ("c", "10"),
+        ("r", "4"),
+        ("source", "stage"),
+    ];
+    send(&mut h, &source, b"<body>coming</body>");
+    let (w, tall) = (10. * css_w, 4. * css_h);
+    let rest = json!({"ms":0,"views":[
+        {"id":"now","cells":"grid"},
+        {"id":"next","src":"coming","r":[w,0,w,tall]}],
+      "routes":{"go":{"views":[
+        {"id":"now","r":[-w,0,w,tall]},
+        {"id":"next","src":"coming","r":[0,0,w,tall]}]}}});
+    stage_at((5, 3), &mut h, 1, rest);
+    drawn(&mut h);
+    let scrub = |h: &mut Host, b: Value| {
+        send(h, &[("a", "scrub"), ("s", "stage"), ("t", "go")], &body(&b));
+    };
+    let at = |h: &mut Host| drawn(h).iter().map(|d| d.dest[0]).collect::<Vec<_>>();
+    scrub(&mut h, json!({"at":0.25}));
+    let d = drawn(&mut h);
+    assert!(d[0].shot != 0 && (d[0].dest[0] + 2.5 * cw).abs() < 0.6);
+    assert!((d[1].dest[0] - 7.5 * cw).abs() < 0.6);
+    scrub(&mut h, json!({"at":0.5}));
+    assert!((at(&mut h)[0] + 5. * cw).abs() < 0.6);
+    let motion = |h: &Host| h.surfaces["stage"].motion.as_ref().unwrap().live();
+    assert!(!motion(&h));
+    assert!(!h.takes_pointer("stage", 1., 1.));
+    for bad in [
+        json!({}),
+        json!({"at":1.5}),
+        json!({"at":0.5,"ease":[2,0,0,0]}),
+    ] {
+        refused(
+            &mut h,
+            &[("a", "scrub"), ("s", "stage"), ("t", "go")],
+            &body(&bad),
+        );
+    }
+    refused(
+        &mut h,
+        &[("a", "scrub"), ("s", "stage"), ("t", "no")],
+        &body(&json!({"at":0.5})),
+    );
+    // Home in a while, and taken up again on the way.
+    scrub(&mut h, json!({"at":0,"ms":200,"ease":[0,0,1,1]}));
+    drawn(&mut h);
+    std::thread::sleep(Duration::from_millis(60));
+    let way = -at(&mut h)[0] / (10. * cw);
+    assert!(way > 0.05 && way < 0.45, "{way}");
+    scrub(&mut h, json!({"at":0.5,"ms":0}));
+    assert!((at(&mut h)[0] + 5. * cw).abs() < 0.6);
+    // Committed: the new cells are written, and it goes on from there with
+    // the source to its end, where they are live.
+    stage_at(
+        (5, 3),
+        &mut h,
+        2,
+        json!({"ms":100,"ack":"go","views":[{"id":"next","cells":"grid"}]}),
+    );
+    let d = drawn(&mut h);
+    assert!(d[0].dest[0] <= -4.9 * cw && d[0].shot != 0);
+    assert!(d[1].key != 0, "still the source: {d:?}");
+    assert_eq!(landed(&mut h), 0);
+    std::thread::sleep(Duration::from_millis(110));
+    drawn(&mut h);
+    assert!(motion(&h));
+    assert_eq!(landed(&mut h), 1);
+    h.surfaces.get_mut("stage").unwrap().set_dirty();
+    let d = drawn(&mut h);
+    assert_eq!(landed(&mut h), 0);
+    // At rest the terminal's own cells show through: nothing is over them,
+    // and nothing is drawn in software.
+    assert!(d.is_empty(), "{d:?}");
+    let cell = [css_w * 1.5, css_h * 1.5];
+    assert!(
+        h.surfaces["stage"]
+            .motion
+            .as_ref()
+            .unwrap()
+            .live_cell_at(cell)
+    );
+}
+
+#[test]
+fn a_curve_is_the_one_css_has() {
+    use super::plan::eased;
+    for i in 0..=10 {
+        let t = i as f32 / 10.;
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{t}: {a} {b}");
+        near(eased(None, t), eased(Some([1. / 3., 1., 2. / 3., 1.]), t));
+        near(eased(Some([0., 0., 1., 1.]), t), t);
+        let level = eased(Some([1. / 3., 1. / 3., 2. / 3., 1.]), t);
+        near(level, t + t * t - t * t * t);
+    }
+}
+
+/// A surface placed for the first time paints in the middle of the program's
+/// update. What a stage showed of one replaced before it is kept.
+#[test]
+fn a_paint_inside_an_update_keeps_what_the_stage_showed() {
+    let mut h = parts_host();
+    let head = |h: &mut Host, color: &str| {
+        h.set_cursor(5, 3);
+        let page = format!(
+            "<body style='margin:0'><div style='height:99px;background:{color}'></div></body>"
+        );
+        send(h, &[("a", "doc"), ("s", "head")], page.as_bytes());
+        let cmd = [
+            ("a", "place"),
+            ("s", "head"),
+            ("c", "10"),
+            ("r", "1"),
+            ("C", "1"),
+        ];
+        send(h, &cmd, b"");
+    };
+    cells_at((5, 3), &mut h);
+    head(&mut h, "red");
+    let views = json!([{"id":"body","cells":"grid","part":[0,1,10,3]},{"id":"head","held":"head"}]);
+    stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":views}));
+    drawn(&mut h);
+    let kept = |h: &Host| {
+        let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+        stage
+            .pictures
+            .values()
+            .next()
+            .map(|p| p.frame.rgba[..3].to_vec())
+    };
+    h.set_updating(true);
+    head(&mut h, "blue");
+    drawn(&mut h);
+    assert_eq!(kept(&h), Some(vec![255, 0, 0]));
+    // Without a move, the end of the update lets it go.
+    h.set_updating(false);
+    h.surfaces.get_mut("stage").unwrap().set_dirty();
+    drawn(&mut h);
+    assert_eq!(kept(&h), None);
+    h.set_updating(true);
+    head(&mut h, "red");
+    drawn(&mut h);
+    let gone = json!({"shift":[10,0],"views":[{"id":"body","cells":"grid"}]});
+    stage_at((5, 3), &mut h, 2, gone);
+    h.set_updating(false);
+    hold(&mut h, 0.5);
+    drawn(&mut h);
+    assert_eq!(kept(&h), Some(vec![0, 0, 255]));
+}
+
+/// A program names its surfaces only when a move comes: a plan at rest that
+/// holds one, what becomes of it, and the move, all in one update.
+#[test]
+fn a_surface_held_just_before_a_move_goes_as_it_was() {
+    let bar = |h: &mut Host, at: (u16, u16), color: &str| {
+        let page = format!(
+            "<body style='margin:0'><div style='height:99px;background:{color}'></div></body>"
+        );
+        send(h, &[("a", "doc"), ("s", "bar")], page.as_bytes());
+        h.set_cursor(at.0, at.1);
+        let cmd = [
+            ("a", "place"),
+            ("s", "bar"),
+            ("c", "4"),
+            ("r", "1"),
+            ("C", "1"),
+        ];
+        send(h, &cmd, b"");
+    };
+    for then in ["moved", "hide", "del"] {
+        let mut h = parts_host();
+        let m = h.config.metrics;
+        cells_at((5, 3), &mut h);
+        bar(&mut h, (6, 4), "red");
+        let cells = json!({"id":"body","cells":"grid","part":[0,0,10,4]});
+        stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":[cells]}));
+        drawn(&mut h);
+        drawn(&mut h);
+        h.set_updating(true);
+        let views = json!([cells, {"id":"bar","held":"bar"}]);
+        stage_at((5, 3), &mut h, 2, json!({"ms":0,"views":views}));
+        match then {
+            "moved" => bar(&mut h, (8, 6), "blue"),
+            gone => send(&mut h, &[("a", gone), ("s", "bar")], b""),
+        }
+        let css = crate::css_cell(&m);
+        // It goes two columns to the right and down, from where it was.
+        let to = json!([3. * css.0, 3. * css.1, 4. * css.0, css.1]);
+        let via = json!({"views":[
+            {"id":"body","cells":"grid","part":[0,0,10,4]},
+            {"id":"bar","r":to}]});
+        let plan = json!({"ms":100,"via":via,"views":[cells]});
+        stage_at((5, 3), &mut h, 3, plan);
+        h.set_updating(false);
+        hold(&mut h, 0.5);
+        let d = drawn(&mut h);
+        let d = d.iter().find(|d| d.key != 0).expect(then);
+        let (w, tall) = (m.cell_w as f32, m.cell_h as f32);
+        assert!((d.dest[0] - 2. * w).abs() < 0.6, "{then}: {d:?}");
+        assert!((d.dest[1] - 2. * tall).abs() < 0.6, "{then}: {d:?}");
+        let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+        let kept: Vec<_> = stage.pictures.values().collect();
+        assert_eq!(kept.len(), 1, "{then}");
+        assert_eq!(kept[0].frame.rgba[..3], [255, 0, 0], "{then}");
+    }
+}
+
+/// At rest a source that lies over a hole is drawn whole, and one under it
+/// only around it, with the ground.
+#[test]
+fn a_resting_stage_is_drawn_around_its_holes() {
+    let mut h = parts_host();
+    let m = h.config.metrics;
+    let (css_w, css_h) = crate::css_cell(&m);
+    cells_at((5, 3), &mut h);
+    let source = [
+        ("a", "doc"),
+        ("s", "shade"),
+        ("c", "1"),
+        ("r", "1"),
+        ("source", "stage"),
+    ];
+    send(&mut h, &source, b"<body>x</body>");
+    let r = json!([0, 0, 10. * css_w, 4. * css_h]);
+    let views = json!([
+        {"id":"under","src":"shade","r":r},
+        {"id":"cells","cells":"grid","part":[2,1,4,2]},
+        {"id":"over","src":"shade","r":r,"alpha":0.5}]);
+    stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":views}));
+    drawn(&mut h);
+    h.surfaces.get_mut("stage").unwrap().set_dirty();
+    let d = drawn(&mut h);
+    let (whole, hole) = (40 * m.cell_w * m.cell_h, 8 * m.cell_w * m.cell_h);
+    let area = |f: &dyn Fn(&&Drawn) -> bool| -> u32 {
+        d.iter().filter(f).map(|d| d.clip[2] * d.clip[3]).sum()
+    };
+    assert_eq!(area(&|d| d.key >> 62 == 1), whole - hole);
+    assert_eq!(area(&|d| d.key >> 62 == 0 && d.alpha == 1.), whole - hole);
+    assert_eq!(area(&|d| d.alpha == 0.5), whole);
+    assert!(d.iter().all(|d| d.key != 0));
+}
+
+/// Two views of the grid side by side, that change places in `ms`.
+fn swap(h: &mut Host, rev: u32, turned: bool, more: Value) {
+    let (a, b) = if turned { (5, 0) } else { (0, 5) };
+    let mut plan = json!({"views":[
+        {"id":"a","cells":"grid","part":[a,0,5,4]},
+        {"id":"b","cells":"grid","part":[b,0,5,4]},
+    ]});
+    for (k, v) in more.as_object().unwrap() {
+        plan[k] = v.clone();
+    }
+    stage_at((5, 3), h, rev, plan);
+}
+
+/// How many `landed` events the program has been sent since the last call,
+/// each with the revision of the stage's plan.
+fn landed(h: &mut Host) -> usize {
+    let rev = h.surfaces["stage"].motion.as_ref().unwrap().plan.rev;
+    let mut n = 0;
+    for e in h.take_events() {
+        let Effect::Reply(bytes) = e else { continue };
+        let hotty::Fed::Complete(m) = hotty::Decoder::new().feed(&bytes) else {
+            continue;
+        };
+        if m.get("e") == Some("landed") {
+            assert_eq!(m.payload, body(&json!({"rev":rev})));
+            n += 1;
+        }
+    }
+    n
+}
+
+fn ready(h: &mut Host, id: &str) {
+    let cmd = [("a", "live"), ("s", "stage"), ("t", id)];
+    let cmd = &cmd[..if id.is_empty() { 2 } else { 3 }];
+    send(h, cmd, b"");
+}
+
+/// Pictures that a frame shows, by where they are.
+fn shots(d: &[Drawn]) -> Vec<(bool, i32)> {
+    let seen = d.iter().filter(|d| d.key == 0 && d.alpha > 0.);
+    seen.map(|d| (d.shot != 0, d.dest[0].round() as i32))
+        .collect()
+}
+
+#[test]
+fn a_view_shows_what_is_live_once_the_program_says_so() {
+    let mut h = parts_host();
+    cells_at((5, 3), &mut h);
+    swap(&mut h, 1, false, json!({"ms":0}));
+    drawn(&mut h);
+    swap(&mut h, 2, true, json!({"ms":100}));
+    hold(&mut h, 0.5);
+    let d = drawn(&mut h);
+    assert!(shots(&d).iter().all(|s| s.0), "both are pictures: {d:?}");
+    // One of them is ready, at once, and goes on moving where it was.
+    let place = shots(&d)[0].1;
+    ready(&mut h, "a");
+    let d = drawn(&mut h);
+    assert_eq!(shots(&d)[0], (false, place));
+    assert!(shots(&d)[1].0);
+    // What it shows is the part of the screen that it will have.
+    let cell = h.config.metrics.cell_w;
+    assert_eq!(d[0].cells[0], 5 * cell);
+    ready(&mut h, "");
+    assert!(shots(&drawn(&mut h)).iter().all(|s| !s.0));
+    // A turn begins with what each shows then.
+    swap(&mut h, 3, false, json!({"ms":100}));
+    hold(&mut h, 0.);
+    assert!(shots(&drawn(&mut h)).iter().all(|s| s.0));
+    refused(&mut h, &[("a", "live"), ("s", "none")], b"");
+}
+
+/// What a view shows live is the terminal's cells with the surfaces under
+/// and among them. A slow one is drawn on a thread of its own, and comes
+/// later than the cells that the program wrote with it.
+#[test]
+fn live_cells_wait_for_the_surfaces_drawn_with_them() {
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    h.config.away = Some(Duration::from_millis(500));
+    let bg: &[(&str, &str)] = &[("a", "doc"), ("s", "bg")];
+    send(&mut h, bg, b"<p id=p style='margin:0'>a</p>");
+    cells_at((5, 3), &mut h);
+    let place: &[(&str, &str)] = &[("a", "place"), ("s", "bg"), ("c", "10"), ("r", "4")];
+    send(&mut h, place, b"");
+    drawn(&mut h);
+    swap(&mut h, 1, false, json!({"ms":0}));
+    drawn(&mut h);
+    let quiet = h.cells_mark();
+    assert_eq!(quiet, h.cells_mark, "nothing is behind");
+    let text = |h: &mut Host, v: &str| {
+        let ops = json!({"ops":[{"op":"text","t":"p","v":v}]});
+        let ops = rmp_serde::to_vec_named(&ops).unwrap();
+        let cmd = Message::new([("a", "delta"), ("s", "bg")].into_iter().collect(), ops);
+        if !h.queue_if_away(&cmd) {
+            h.handle(&cmd);
+        }
+    };
+    // Fast, it is drawn by the next render.
+    text(&mut h, "b");
+    ready(&mut h, "");
+    assert_eq!(h.cells_mark(), quiet);
+    drawn(&mut h);
+    assert_eq!(h.cells_mark(), quiet + 1);
+    // Slow, it comes with a later one.
+    let slow = |h: &mut Host| h.costs.insert("bg".into(), Duration::from_secs(1));
+    slow(&mut h);
+    text(&mut h, "c");
+    ready(&mut h, "");
+    drawn(&mut h);
+    assert!(h.away.contains_key("bg"));
+    assert_eq!(h.cells_mark(), quiet + 1);
+    // Changed again and again, it is never seen at rest, and the mark
+    // comes with the frame that shows what came before it.
+    text(&mut h, "d");
+    ready(&mut h, "");
+    let (mut seen, start) = (vec![quiet + 1], Instant::now());
+    while seen.last() < Some(&(quiet + 3)) && start.elapsed() < Duration::from_millis(900) {
+        text(&mut h, if seen.len() % 2 == 0 { "e" } else { "f" });
+        slow(&mut h);
+        drawn(&mut h);
+        seen.push(h.cells_mark());
+        let shows = h.surfaces.get("bg").map(|s| s.drawn);
+        assert!(
+            shows.is_none_or(|d| d >= h.cells_mark()),
+            "{shows:?}, {seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(seen.is_sorted(), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(quiet + 3)));
+    // Deleted, it holds nothing up.
+    text(&mut h, "e");
+    ready(&mut h, "");
+    send(&mut h, &[("a", "del"), ("s", "bg")], b"");
+    drawn(&mut h);
+    assert_eq!(h.cells_mark(), quiet + 4);
+}
+
+/// Live cells are what the program wrote before it said so: until the
+/// terminal has drawn that, a view goes on with its picture, and a move
+/// doesn't land.
+#[test]
+fn a_view_waits_for_the_cells_that_it_is_to_show() {
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    cells_at((5, 3), &mut h);
+    swap(&mut h, 1, false, json!({"ms":0}));
+    drawn(&mut h);
+    swap(&mut h, 2, true, json!({"ms":100}));
+    let before = h.cells_mark();
+    h.cells_shown(before);
+    hold(&mut h, 0.5);
+    ready(&mut h, "a");
+    let mark = h.cells_mark();
+    assert!(mark > before);
+    assert!(shots(&drawn(&mut h)).iter().all(|s| s.0));
+    h.cells_shown(mark);
+    assert_eq!(
+        shots(&drawn(&mut h))
+            .iter()
+            .map(|s| s.0)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    // Said again, it stays live.
+    ready(&mut h, "");
+    let mark = h.cells_mark();
+    assert_eq!(
+        shots(&drawn(&mut h))
+            .iter()
+            .map(|s| s.0)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    landed(&mut h);
+    let s = h.surfaces.get_mut("stage").unwrap();
+    s.motion.as_mut().unwrap().flight.as_mut().unwrap().seconds = 0.001;
+    s.set_dirty();
+    std::thread::sleep(Duration::from_millis(5));
+    let d = drawn(&mut h);
+    assert_eq!(
+        shots(&d).iter().map(|s| s.0).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert_eq!(landed(&mut h), 0);
+    h.cells_shown(mark);
+    drawn(&mut h);
+    assert_eq!(landed(&mut h), 1);
+    // A terminal that never says so holds nothing up for good.
+    swap(&mut h, 3, false, json!({"ms":100}));
+    hold(&mut h, 0.5);
+    ready(&mut h, "");
+    drawn(&mut h);
+    let stage = h.surfaces.get_mut("stage").unwrap();
+    stage.motion.as_mut().unwrap().wants_until = Some(Instant::now());
+    stage.set_dirty();
+    let d = shots(&drawn(&mut h));
+    assert!(d.len() == 2 && d.iter().all(|s| !s.0), "{d:?}");
+}
+
+/// The cells written and the surfaces removed just before a plan reach the
+/// screen a little later than its first frame can: until the terminal has
+/// drawn them, the stage shows what was there and nothing that arrives.
+#[test]
+fn a_move_waits_for_what_came_with_its_plan() {
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    cells_at((5, 3), &mut h);
+    let plan = |id: &str, ms: u32| json!({"ms":ms,"shift":[0,-20],"views":[{"id":id,"cells":"grid","part":[0,0,10,4]}]});
+    let begun = |h: &Host| {
+        let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+        stage.flight.as_ref().unwrap().begun
+    };
+    stage_at((5, 3), &mut h, 1, plan("one", 0));
+    h.cells_shown(h.cells_mark());
+    drawn(&mut h);
+    stage_at((5, 3), &mut h, 2, plan("two", 100));
+    let mark = h.cells_mark();
+    for _ in 0..2 {
+        let d = shots(&drawn(&mut h));
+        assert_eq!(d, [(true, 0)], "the old picture, where it was");
+        assert!(!begun(&h));
+        h.surfaces.get_mut("stage").unwrap().set_dirty();
+    }
+    h.cells_shown(mark);
+    let d = shots(&drawn(&mut h));
+    assert!(begun(&h) && d.len() == 2 && d.iter().any(|s| !s.0), "{d:?}");
+    // It doesn't wait for good.
+    stage_at((5, 3), &mut h, 3, plan("three", 100));
+    drawn(&mut h);
+    assert!(!begun(&h));
+    let stage = h.surfaces.get_mut("stage").unwrap();
+    stage.motion.as_mut().unwrap().wants_until = Some(Instant::now());
+    stage.set_dirty();
+    drawn(&mut h);
+    assert!(begun(&h));
+}
+
+/// A terminal that swaps scenes gets the move's first one at once, marked
+/// with the cells it belongs to, after one of what was there.
+#[test]
+fn a_moves_first_scene_goes_out_with_the_mark_of_its_cells() {
+    use crate::surface::feedback_layers::{LayerContent, LayerUpdate};
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    h.scene_swaps = true;
+    cells_at((5, 3), &mut h);
+    let plan = |id: &str, ms: u32| json!({"ms":ms,"shift":[0,-20],"views":[{"id":id,"cells":"grid","part":[0,0,10,4]}]});
+    let scenes = |h: &mut Host| {
+        let mut out = Vec::new();
+        h.render_dirty_feedback(
+            &mut |_, _, _| {},
+            &mut |_, _| false,
+            Some(&mut |_: &str, u: LayerUpdate<'_>| {
+                if let LayerContent::Views { draws, needs, .. } = &u.content {
+                    out.push((
+                        u.sequence,
+                        *needs,
+                        draws.iter().filter(|d| d.key == 0).count(),
+                    ));
+                }
+                true
+            }),
+            &mut |_| {},
+        );
+        out
+    };
+    stage_at((5, 3), &mut h, 1, plan("one", 0));
+    let first = h.cells_mark();
+    scenes(&mut h);
+    h.cells_shown(first);
+    h.surfaces.get_mut("stage").unwrap().set_dirty();
+    scenes(&mut h);
+    stage_at((5, 3), &mut h, 2, plan("two", 200));
+    let mark = h.cells_mark();
+    let out = scenes(&mut h);
+    let [(still, 0, 1), (move_, needs, 2)] = out[..] else {
+        panic!("{out:?}");
+    };
+    assert!(needs == mark && move_ > still);
+    // The clock stands until that one is shown, however long that takes.
+    std::thread::sleep(Duration::from_millis(250));
+    let out = scenes(&mut h);
+    assert!(matches!(out[..], [(_, n, 2)] if n == mark), "{out:?}");
+    let held = progress(&h);
+    assert!(held < 0.5, "{held}");
+    h.cells_shown(mark);
+    let generation = h.surfaces["stage"].motion.as_ref().unwrap().retained;
+    h.scene_shown("stage", generation, out[0].0);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(matches!(scenes(&mut h)[..], [(_, 0, 2)]));
+    assert!(progress(&h) > held);
+    // One that comes before the last one's cells are shown: the pose that
+    // is on the screen is none of its own to go back to.
+    stage_at((5, 3), &mut h, 3, plan("three", 200));
+    scenes(&mut h);
+    stage_at((5, 3), &mut h, 4, plan("four", 200));
+    let mark = h.cells_mark();
+    let out = scenes(&mut h);
+    assert!(matches!(out[..], [(_, n, _)] if n == mark), "{out:?}");
+    // A plan that only says the pose again, and the move from it: drawn in
+    // between or not, nothing went out yet that keeps what is there.
+    for (rev, between) in [(5, true), (7, false)] {
+        h.cells_shown(h.cells_mark());
+        scenes(&mut h);
+        stage_at((5, 3), &mut h, rev, plan("rest", 0));
+        if between {
+            scenes(&mut h);
+        }
+        stage_at((5, 3), &mut h, rev + 1, plan("next", 200));
+        let mark = h.cells_mark();
+        let out = scenes(&mut h);
+        assert!(
+            matches!(out[..], [(_, 0, 1), (_, n, 2)] if n == mark),
+            "{between} {out:?}"
+        );
+    }
+}
+
+/// A view that fades in later on the way has no picture yet, and a
+/// terminal takes no scene that has an empty one.
+#[test]
+fn a_view_that_comes_later_is_not_drawn_before() {
+    let mut h = parts_host();
+    cells_at((5, 3), &mut h);
+    let views = json!([{"id":"a","cells":"grid","part":[0,0,10,4]}]);
+    stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":views}));
+    drawn(&mut h);
+    drawn(&mut h);
+    for name in ["ground", "late"] {
+        let source = [
+            ("a", "doc"),
+            ("s", name),
+            ("c", "10"),
+            ("r", "4"),
+            ("source", "stage"),
+        ];
+        send(&mut h, &source, b"<body>source</body>");
+    }
+    let (w, tall) = crate::css_cell(&h.config.metrics);
+    let all = json!([0, 0, 10. * w, 4. * tall]);
+    let to = json!([
+        {"id":"ground","src":"ground","from":{},"r":all},
+        {"id":"late","src":"late","from":{"alpha":0},"when":[0.5,1],"r":all},
+    ]);
+    let plan = json!({"ms":0,"views":views,"routes":{"go":{"views":to}}});
+    stage_at((5, 3), &mut h, 2, plan);
+    // No frame at rest, which would have painted the sources.
+    let cmd = [("a", "scrub"), ("s", "stage"), ("t", "go")];
+    for (at, sources) in [(0.25, 1), (0.5, 1), (0.75, 2)] {
+        send(&mut h, &cmd, &body(&json!({"at":at})));
+        let d = drawn(&mut h);
+        assert_eq!(d.iter().filter(|d| d.key != 0).count(), sources, "{at}");
+        assert!(d.iter().all(|d| d.key == 0 || d.filled), "{at}: {d:?}");
+    }
+}
+
+#[test]
+fn the_program_hears_when_a_move_is_over() {
+    let mut h = parts_host();
+    cells_at((5, 3), &mut h);
+    let over = |h: &mut Host| {
+        std::thread::sleep(Duration::from_millis(45));
+        drawn(h);
+        landed(h)
+    };
+    let route = json!({"go":{"views":[{"id":"a","r":[20,0,50,40]}]}});
+    // Nothing moved.
+    swap(&mut h, 1, false, json!({"ms":0,"routes":route}));
+    drawn(&mut h);
+    assert_eq!(over(&mut h), 0);
+    // The second plan came before the first was over: one move, one event.
+    swap(&mut h, 2, true, json!({"ms":30}));
+    drawn(&mut h);
+    swap(&mut h, 3, false, json!({"ms":30,"routes":route}));
+    drawn(&mut h);
+    assert_eq!(landed(&mut h), 0);
+    assert_eq!(over(&mut h), 1);
+    assert_eq!(over(&mut h), 0);
+    let scrub = |h: &mut Host, b: Value| {
+        send(h, &[("a", "scrub"), ("s", "stage"), ("t", "go")], &body(&b));
+        drawn(h);
+    };
+    // A hand leads it, and no event a step.
+    scrub(&mut h, json!({"at":0.5}));
+    assert_eq!(over(&mut h), 0);
+    // Let go, on to a point of the way, and home.
+    for at in [0.8, 0.] {
+        scrub(&mut h, json!({"at":at,"ms":30}));
+        assert_eq!(landed(&mut h), 0, "{at}");
+        assert_eq!(over(&mut h), 1, "{at}");
+    }
+    // A plan that uses nothing of `parts` is as it was without it.
+    stage_at(
+        (5, 3),
+        &mut h,
+        4,
+        json!({"ms":30,"views":[{"id":"z","cells":"grid"}]}),
+    );
+    drawn(&mut h);
+    assert_eq!(over(&mut h), 0);
+}
+
+/// One update changes a surface and starts a move that brings it in: the
+/// first frame has it as it is now, and what the move leaves as it was.
+#[test]
+fn a_move_starts_from_what_the_update_made_of_a_surface() {
+    let mut h = parts_host();
+    let head = |h: &mut Host, name: &str, y: u16, color: &str| {
+        h.set_cursor(5, y);
+        let page = format!(
+            "<body style='margin:0'><div id='d' style='height:99px;background:{color}'></div></body>"
+        );
+        send(h, &[("a", "doc"), ("s", name)], page.as_bytes());
+        let cmd = [
+            ("a", "place"),
+            ("s", name),
+            ("c", "10"),
+            ("r", "1"),
+            ("C", "1"),
+        ];
+        send(h, &cmd, b"");
+    };
+    let paint = |h: &mut Host, name: &str, color: &str| {
+        let op = json!({"ops":[{"op":"attr","t":"d","k":"style","v":format!("height:99px;background:{color}")}]});
+        send(h, &[("a", "delta"), ("s", name)], &body(&op));
+    };
+    cells_at((5, 3), &mut h);
+    head(&mut h, "one", 3, "red");
+    head(&mut h, "two", 6, "red");
+    let rest = json!([{"id":"body","cells":"grid","part":[0,1,10,2]},{"id":"one","held":"one"}]);
+    stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":rest}));
+    drawn(&mut h);
+    drawn(&mut h);
+    paint(&mut h, "one", "blue");
+    paint(&mut h, "two", "blue");
+    let to = json!([{"id":"body","cells":"grid","part":[0,1,10,2]},
+        {"id":"two","held":"two","from":{"alpha":0.5}}]);
+    stage_at(
+        (5, 3),
+        &mut h,
+        2,
+        json!({"ms":1000,"shift":[-40,0],"views":to}),
+    );
+    // All of it took a while: the move begins with its first frame.
+    std::thread::sleep(Duration::from_millis(300));
+    drawn(&mut h);
+    let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+    let kept: Vec<_> = stage
+        .pictures
+        .values()
+        .map(|p| p.frame.rgba[..3].to_vec())
+        .collect();
+    assert_eq!(kept, [vec![255, 0, 0]], "what leaves is as it was");
+    assert_eq!(
+        h.surfaces["two"].frame.rgba[..3],
+        [0, 0, 255],
+        "drawn before the stage"
+    );
+    let f = stage.flight.as_ref().unwrap();
+    assert!(
+        f.progress(Instant::now()).0 < 0.3,
+        "{}",
+        f.progress(Instant::now()).0
+    );
+}
+
+/// A surface that renders on a thread of its own when a plan comes is held
+/// all the same.
+#[test]
+fn a_plan_holds_a_surface_that_renders_away() {
+    let mut h = parts_host();
+    h.config.away = Some(Duration::from_millis(3));
+    cells_at((5, 3), &mut h);
+    h.set_cursor(5, 3);
+    let page = b"<body style='margin:0;background:red'><p id=p>a</p></body>";
+    send(&mut h, &[("a", "doc"), ("s", "one")], page);
+    let place = [
+        ("a", "place"),
+        ("s", "one"),
+        ("c", "10"),
+        ("r", "1"),
+        ("C", "1"),
+    ];
+    send(&mut h, &place, b"");
+    drawn(&mut h);
+    h.costs.insert("one".into(), Duration::from_secs(1));
+    let op = json!({"ops":[{"op":"text","t":"p","v":"b"}]});
+    send(&mut h, &[("a", "delta"), ("s", "one")], &body(&op));
+    drawn(&mut h);
+    assert!(h.is_away("one"), "it is slow, and changed");
+    stage_at(
+        (5, 3),
+        &mut h,
+        1,
+        json!({"ms":0,"views":[{"id":"body","cells":"grid","part":[0,1,10,2]},
+            {"id":"one","held":"one"}]}),
+    );
+    assert!(!h.is_away("one"));
+    assert_eq!(h.surfaces["stage"].motion.as_ref().unwrap().rev(), 1);
+}
+
+/// A stage at rest; then a plan that brings in another view in 200 ms, and
+/// its first frame.
+fn first_frame(tells: bool) -> Host {
+    let mut h = parts_host();
+    h.set_tells_shown(tells);
+    cells_at((5, 3), &mut h);
+    let view = |id: &str| json!([{"id":id,"cells":"grid","part":[0,1,10,2]}]);
+    stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":view("a")}));
+    drawn(&mut h);
+    drawn(&mut h);
+    let plan = json!({"ms":200,"shift":[-40,0],"views":view("b")});
+    stage_at((5, 3), &mut h, 2, plan);
+    h.cells_shown(h.cells_mark());
+    drawn(&mut h);
+    h
+}
+
+fn progress(h: &Host) -> f32 {
+    let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+    let f = stage.flight.as_ref().expect("it moves");
+    f.progress(Instant::now()).0
+}
+
+#[test]
+fn a_move_waits_for_its_first_frame_to_be_shown() {
+    let mut h = first_frame(true);
+    let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+    let (generation, first) = (
+        stage.retained,
+        stage
+            .flight
+            .as_ref()
+            .unwrap()
+            .hold
+            .as_ref()
+            .unwrap()
+            .sequence,
+    );
+    // Its frame waits for the GPU for longer than the whole move takes.
+    std::thread::sleep(Duration::from_millis(300));
+    drawn(&mut h);
+    let held = progress(&h);
+    assert!(held < 0.5, "{held}");
+    // Neither an older scene nor another stage's is its first.
+    h.scene_shown("stage", generation, first - 1);
+    h.scene_shown("stage", generation + 1, first);
+    h.scene_shown("none", generation, first);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(progress(&h), held);
+    h.scene_shown("stage", generation, first + 1);
+    let on = progress(&h);
+    assert!(
+        (held..held + 0.2).contains(&on),
+        "it goes on from {held}: {on}"
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    drawn(&mut h);
+    assert!(
+        h.surfaces["stage"]
+            .motion
+            .as_ref()
+            .unwrap()
+            .flight
+            .is_none()
+    );
+}
+
+/// A scrub that takes a while begins with its first frame too, be that
+/// drawn late or shown late.
+#[test]
+fn a_scrub_waits_for_its_first_frame_to_be_shown() {
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    cells_at((5, 3), &mut h);
+    let view = json!([{"id":"a","cells":"grid","part":[0,1,10,2]}]);
+    let plan = json!({"ms":0,"views":view,"routes":{"go":{"shift":[-40,0],"views":[]}}});
+    stage_at((5, 3), &mut h, 1, plan);
+    h.cells_shown(h.cells_mark());
+    drawn(&mut h);
+    let scrub = |h: &mut Host, b: Value| {
+        send(h, &[("a", "scrub"), ("s", "stage"), ("t", "go")], &body(&b));
+    };
+    scrub(&mut h, json!({"at":0.5}));
+    drawn(&mut h);
+    landed(&mut h);
+    let home = json!({"at":0,"ms":200,"ease":[0,0,1,1]});
+    scrub(&mut h, home.clone());
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(progress(&h), 0.5, "no frame of it was drawn");
+    // Taken up again before that, it goes on from what is shown.
+    scrub(&mut h, home);
+    drawn(&mut h);
+    std::thread::sleep(Duration::from_millis(250));
+    drawn(&mut h);
+    let held = progress(&h);
+    assert!(held > 0.25 && held <= 0.5, "{held}");
+    assert_eq!(landed(&mut h), 0);
+    let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+    let hold = stage.flight.as_ref().unwrap().hold.as_ref().unwrap();
+    let (generation, first) = (stage.retained, hold.sequence);
+    h.scene_shown("stage", generation, first);
+    std::thread::sleep(Duration::from_millis(250));
+    drawn(&mut h);
+    let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+    assert!(stage.flight.is_none());
+    assert_eq!(landed(&mut h), 1);
+}
+
+#[test]
+fn a_move_that_is_never_shown_ends() {
+    let mut h = first_frame(true);
+    let f = |h: &mut Host| {
+        let stage = h
+            .surfaces
+            .get_mut("stage")
+            .unwrap()
+            .motion
+            .as_mut()
+            .unwrap();
+        stage
+            .flight
+            .as_mut()
+            .map(|f| f.hold.as_mut().map(|h| h.end = Instant::now()))
+    };
+    assert_eq!(f(&mut h), Some(Some(())));
+    std::thread::sleep(Duration::from_millis(30));
+    drawn(&mut h);
+    assert_eq!(f(&mut h), Some(None), "it waits no more");
+    std::thread::sleep(Duration::from_millis(250));
+    drawn(&mut h);
+    assert_eq!(f(&mut h), None);
+}
+
+#[test]
+fn a_move_waits_for_no_frame_where_nobody_tells() {
+    let mut h = first_frame(false);
+    std::thread::sleep(Duration::from_millis(250));
+    drawn(&mut h);
+    assert!(
+        h.surfaces["stage"]
+            .motion
+            .as_ref()
+            .unwrap()
+            .flight
+            .is_none()
+    );
 }
