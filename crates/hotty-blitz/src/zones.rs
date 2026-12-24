@@ -381,7 +381,7 @@ impl Host {
             told: (0.0, 0.0),
         });
         self.swipe_moved(start, at);
-        vec![self.swipe_event(hotty::kind::SWIPE_START, false, true)]
+        vec![self.swipe_event(hotty::kind::SWIPE_START, None)]
     }
 
     /// The swipe's finger moved to device pixel `at`, from `start`.
@@ -393,12 +393,13 @@ impl Host {
         }
     }
 
-    /// The swipe ends at its lift or stop, its last move included.
-    pub(crate) fn swipe_ends(&mut self) -> Vec<Effect> {
+    /// The swipe ends at its lift or stop, its last move included, at
+    /// `speed` in CSS pixels a millisecond.
+    pub(crate) fn swipe_ends(&mut self, speed: [f64; 2]) -> Vec<Effect> {
         if self.zones.swipe.is_none() {
             return Vec::new();
         }
-        let e = self.swipe_event(hotty::kind::SWIPE_END, false, false);
+        let e = self.swipe_event(hotty::kind::SWIPE_END, Some(speed));
         self.zones.swipe = None;
         vec![e]
     }
@@ -409,7 +410,7 @@ impl Host {
         let Some(finger) = self.zones.swipe.as_ref().map(|s| s.finger) else {
             return Vec::new();
         };
-        let e = self.swipe_event(hotty::kind::SWIPE_END, true, false);
+        let e = self.swipe_event(hotty::kind::SWIPE_END, None);
         self.zones.swipe = None;
         match finger {
             Some(id) => {
@@ -425,10 +426,14 @@ impl Host {
     }
 
     /// The swipe's event of `kind`: its translation as it is, or none for
-    /// a `swipestart`.
-    fn swipe_event(&mut self, kind: &str, cut: bool, start: bool) -> Effect {
+    /// a `swipestart`. A `swipeend` has its `speed`, and is `cut` without.
+    fn swipe_event(&mut self, kind: &str, speed: Option<[f64; 2]>) -> Effect {
         let s = self.zones.swipe.as_mut().expect("a swipe under way");
-        let translation = if start { (0.0, 0.0) } else { s.translation };
+        let translation = if kind == hotty::kind::SWIPE_START {
+            (0.0, 0.0)
+        } else {
+            s.translation
+        };
         s.told = translation;
         let (cell, pointer) = (s.cell, s.pointer);
         Host::zone_event(kind, &s.id, |e| {
@@ -436,7 +441,8 @@ impl Host {
             e.r = Some(cell.1);
             e.pointer = pointer.to_string();
             e.translation = Some(vec2(translation));
-            e.cut = cut;
+            e.velocity = speed.map(|[x, y]| vec2((x, y)));
+            e.cut = kind == hotty::kind::SWIPE_END && speed.is_none();
         })
     }
 
@@ -1089,7 +1095,7 @@ impl Host {
                     translation: (0.0, 0.0),
                     told: (0.0, 0.0),
                 });
-                effects.push(self.swipe_event(hotty::kind::SWIPE_START, false, true));
+                effects.push(self.swipe_event(hotty::kind::SWIPE_START, None));
                 effects.extend(self.pad_swipe_step(w, cells.cancel));
                 Some(taken(effects))
             }
@@ -1143,9 +1149,11 @@ impl Host {
         }
         self.zones.drain_momentum = true;
         if !cancel {
-            return self.swipe_ends();
+            // The fingers' speed is the content's: a swipe goes against it.
+            let speed = [w.velocity.0, w.velocity.1].map(|v| 0.0 - f64::from(v) / 1000.0);
+            return self.swipe_ends(speed);
         }
-        let e = self.swipe_event(hotty::kind::SWIPE_END, true, false);
+        let e = self.swipe_event(hotty::kind::SWIPE_END, None);
         self.zones.swipe = None;
         vec![e]
     }
@@ -1249,7 +1257,7 @@ impl Host {
             .as_ref()
             .is_some_and(|s| s.translation != s.told)
         {
-            effects.push(self.swipe_event(hotty::kind::SWIPE, false, false));
+            effects.push(self.swipe_event(hotty::kind::SWIPE, None));
         }
         if self.zones.gesture.as_ref().is_some_and(|g| g.owed) {
             let told = self.pinch_told();

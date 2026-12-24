@@ -241,10 +241,15 @@ fn same_detail(e: &str, got: &Value, want: &Value) -> bool {
             w.remove(key);
         }
     }
+    // A swipe that was cut has no speed.
+    if e == "swipeend" && g.contains_key("cut") && g.contains_key("velocity") {
+        return false;
+    }
     // What a vector leaves out of where and how fast is the runner's own:
     // two floats, and not compared.
     let own: &[&str] = match e {
         "dragend" => &["translation", "velocity"],
+        "swipeend" => &["velocity"],
         "gestureend" => &["translation", "origin"],
         "wheelend" | "coastcancel" => &["translation"],
         "wheel" => &["offset"],

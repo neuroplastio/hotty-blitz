@@ -344,6 +344,64 @@ fn a_touch_area_comes_before_a_swipe_zone() {
     assert_eq!(finger(&mut h, 0, Phase::Up, at(5.0, 2.0)), []);
 }
 
+/// A swipe's end says how fast its finger moved over the last 100 ms, by
+/// the platform's times, in CSS pixels; a cut one says nothing of it.
+#[test]
+fn a_swipes_end_says_how_fast_the_finger_moved() {
+    let ends = |lift: u32, phase: Phase| {
+        let mut h = Host::new(Config {
+            metrics: Metrics {
+                cell_w: 10,
+                cell_h: 20,
+                scale: 2.0,
+            },
+            ..Config::default()
+        });
+        h.set_zones(true, false);
+        h.handle(&cmd(&[("a", "q"), ("v", "0.13")], b""));
+        h.set_scroll_modes(true, true);
+        assert_eq!(zones(&mut h, Some(both())), None);
+        let (x, y) = at(9.0, 2.0);
+        let mut last = Vec::new();
+        // 16 device pixels, 8 of CSS, every 16 ms.
+        for i in 0..=12_u32 {
+            let out = h.input(
+                None,
+                &PointerInput {
+                    device: Device::Touch,
+                    phase: match i {
+                        0 => Phase::Down,
+                        12 => phase,
+                        _ => Phase::Move,
+                    },
+                    x: x - 16.0 * i.min(11) as f32,
+                    y,
+                    reports: true,
+                    at_screen: true,
+                    time: Some(5000 + if i == 12 { lift } else { i * 16 }),
+                    ..PointerInput::default()
+                },
+            );
+            last = told(&mut h, out.effects);
+        }
+        let (kind, _, body) = last.pop().expect("an end");
+        assert_eq!(kind, "swipeend");
+        body
+    };
+    // From the move at 80 ms to the last, at 176, over 100 ms.
+    let v = ends(180, Phase::Up)["velocity"].clone();
+    assert!(
+        (v[0].as_f64().unwrap() + 0.48).abs() < 1e-6 && v[1] == 0.0,
+        "{v}"
+    );
+    assert_eq!(ends(300, Phase::Up)["velocity"], json!([0.0, 0.0]));
+    let cut = ends(180, Phase::Cancel);
+    assert_eq!(
+        (&cut["cut"], &cut["velocity"]),
+        (&json!(true), &Value::Null)
+    );
+}
+
 #[test]
 fn a_direct_touchpad_swipes_to_its_stop_and_its_momentum_goes_nowhere() {
     let mut h = session(true);
@@ -390,6 +448,7 @@ fn a_direct_touchpad_swipes_to_its_stop_and_its_momentum_goes_nowhere() {
             dy: 1.0,
             precise: true,
             phase: ScrollPhase::End,
+            velocity: (250.0, -1500.0),
             ..ScrollInput::default()
         },
         &CellsInput::default(),
@@ -398,6 +457,8 @@ fn a_direct_touchpad_swipes_to_its_stop_and_its_momentum_goes_nowhere() {
     let got = told(&mut h, out.effects);
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].0, "swipeend");
+    // A swipe goes against the content, in pixels a millisecond.
+    assert_eq!(got[0].2["velocity"], json!([-0.25, 1.5]));
     assert_eq!(got[0].2["translation"], json!([0.0, -8.0]));
     assert_eq!(got[0].2.get("cut"), None);
     for _ in 0..3 {

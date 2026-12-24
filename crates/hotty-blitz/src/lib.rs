@@ -640,6 +640,8 @@ struct CellsFinger {
     pans: Option<(bool, bool)>,
     touch: CellsTouch,
     tap: bool,
+    /// Its moves, in CSS pixels, for how fast a swipe lets go (§9.13).
+    motion: feedback::Motion,
     /// A zone's (SPEC §9.13), `touch` then `Mouse` with no reports: a
     /// swipe, a gesture, or what is left of one that ended early.
     zoned: bool,
@@ -3586,6 +3588,10 @@ impl Host {
                     pans,
                     touch: out.touch,
                     tap: true,
+                    motion: feedback::Motion::new(
+                        input::stamp(),
+                        (x / self.config.metrics.scale, y / self.config.metrics.scale),
+                    ),
                     zoned: false,
                     zone_swipe,
                     zone_gesture,
@@ -3597,6 +3603,7 @@ impl Host {
                     return out;
                 };
                 f.at = (x, y);
+                f.motion.moved((x / scale, y / scale));
                 let (dx, dy) = ((x - f.start.0) / scale, (y - f.start.1) / scale);
                 if f.tap && dx.hypot(dy) >= TAP_SLOP {
                     f.tap = false;
@@ -3653,7 +3660,9 @@ impl Host {
                     CellsTouch::Mouse if f.zoned => {
                         out.touch = CellsTouch::Mouse;
                         self.swipe_moved(f.start, (x, y));
-                        out.effects.extend(self.swipe_ends());
+                        let scale = self.config.metrics.scale.max(f32::EPSILON);
+                        let speed = f.motion.velocity((x / scale, y / scale));
+                        out.effects.extend(self.swipe_ends(speed));
                     }
                     CellsTouch::Mouse => {
                         out.touch = CellsTouch::Mouse;
