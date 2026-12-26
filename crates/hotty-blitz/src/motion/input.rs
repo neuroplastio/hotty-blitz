@@ -342,7 +342,10 @@ impl Stage {
         }
         match p.phase {
             Phase::Down => {
-                if self.drag.is_some() || p.button > 1 || p.mods.alt {
+                // A press with Alt is the program's, for a mouse and a pen
+                // only: a finger's stays the stage's (SPEC §9.2).
+                let programs = p.mods.alt && p.device != Device::Touch;
+                if self.drag.is_some() || p.button > 1 || programs {
                     return None;
                 }
                 if self.wheel.take().is_some() {

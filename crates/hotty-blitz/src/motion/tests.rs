@@ -522,6 +522,36 @@ fn only_the_primary_button_taps() {
     assert_eq!(s.plan.camera.unwrap()[0], 20.);
 }
 
+/// A press with Alt held is the program's for a mouse and a pen only (SPEC
+/// §9.2): a finger's tap and its drag stay the stage's.
+#[test]
+fn a_finger_with_alt_held_stays_the_stages() {
+    let alt = |device, phase, x| PointerInput {
+        device,
+        mods: crate::input::Mods {
+            alt: true,
+            ..Default::default()
+        },
+        ..pointer(x, phase)
+    };
+    for device in [Device::Mouse, Device::Pen] {
+        let mut s = stage();
+        let out = [Phase::Down, Phase::Up].map(|phase| s.pointer(&alt(device, phase, 10.)));
+        assert!(out.iter().all(Option::is_none), "{device:?}");
+    }
+    let mut s = stage();
+    let out = [Phase::Down, Phase::Up].map(|phase| s.pointer(&alt(Device::Touch, phase, 10.)));
+    assert_eq!(out[1].as_ref().map(|o| o.action.as_str()), Some("open"));
+
+    let mut s = stage();
+    s.plan.camera = Some([0., 0., 1.]);
+    s.plan.views[0].world = true;
+    s.pointer(&alt(Device::Touch, Phase::Down, 10.));
+    s.pointer(&alt(Device::Touch, Phase::Move, 30.));
+    s.pointer(&alt(Device::Touch, Phase::Up, 30.));
+    assert_eq!(s.plan.camera.unwrap()[0], 20.);
+}
+
 #[test]
 fn every_commit_holds_the_stage_until_the_programs_answer() {
     let plan = |rev: i64, ack: &str| -> Plan {
