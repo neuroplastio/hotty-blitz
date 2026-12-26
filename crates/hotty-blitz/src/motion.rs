@@ -408,7 +408,8 @@ impl Stage {
     }
     /// A new plan, read and bound, in place of the last (`Plan::rev` is
     /// greater: the caller has seen to it), for a stage on `area`.
-    pub(crate) fn install(&mut self, plan: Plan, reduced: bool, area: [u16; 4]) {
+    /// Whether the stage's place or size is another than before.
+    pub(crate) fn install(&mut self, plan: Plan, reduced: bool, area: [u16; 4]) -> bool {
         let moved = std::mem::replace(&mut self.area, area) != area;
         self.settle_views();
         self.reduced = reduced;
@@ -476,9 +477,13 @@ impl Stage {
         {
             f.begun = false;
         }
+        moved
     }
 
-    /// A plan came with the cells of this mark.
+    /// A plan came with the cells of this mark: it shows parts of them, or
+    /// the stage's place or size changed with it. A presenter that can
+    /// shows its scene no sooner than those cells (`needs`), so the world is
+    /// not seen laid out for the new place at the old one.
     pub(crate) fn arrive(&mut self, mark: u64, tells: bool) {
         // Until the last plan's are shown, what stands there does.
         self.stilled &= self.painted < self.arrives;
@@ -499,8 +504,13 @@ impl Stage {
     /// It is to show live cells, with all that the program wrote before
     /// `mark`: the terminal draws them on its own time, and `tells` when.
     pub(crate) fn want_cells(&mut self, mark: u64, tells: bool) {
+        // The wait ends HOLD_MAX after the oldest mark that is still to be
+        // shown: marks that follow one another don't put its end off, and
+        // no scene waits for cells that never come (a window nobody sees,
+        // an update left open).
+        let until = self.wants_until.filter(|_| self.painted < self.wants);
         self.wants = mark;
-        self.wants_until = tells.then(|| Instant::now() + HOLD_MAX);
+        self.wants_until = tells.then(|| until.unwrap_or_else(|| Instant::now() + HOLD_MAX));
         if !tells {
             self.painted = mark;
         }

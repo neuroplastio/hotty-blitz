@@ -2871,8 +2871,11 @@ impl Host {
                     Some(plan) => {
                         let parts = plan.uses_parts();
                         let stage = s.motion.get_or_insert_default();
-                        stage.install(plan, self.reduced_motion, area);
-                        if parts {
+                        let moved = stage.install(plan, self.reduced_motion, area);
+                        // One that moves or resizes the stage comes with
+                        // cells as one that shows parts of them does: the
+                        // terminal shows its scene at its place.
+                        if parts || moved {
                             let mark = self.cells_mark + 1;
                             stage.arrive(mark, self.tells_shown);
                             arrives = true;

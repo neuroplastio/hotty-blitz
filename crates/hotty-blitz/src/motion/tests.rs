@@ -1547,6 +1547,144 @@ fn a_moves_first_scene_goes_out_with_the_mark_of_its_cells() {
     }
 }
 
+/// A plan with a camera and a source in the world, as a canvas has.
+fn canvas(x: f32) -> Value {
+    json!({"ms":0,"camera":[x,0,1],"views":[{"id":"a","src":"ink","r":[0,0,50,30],"world":true}]})
+}
+
+/// Draws what is dirty: the mark of the cells that each scene of a stage
+/// went out with, 0 for those on the screen.
+fn needs(h: &mut Host) -> Vec<u64> {
+    use crate::surface::feedback_layers::{LayerContent, LayerUpdate};
+    let mut out = Vec::new();
+    h.render_dirty_feedback(
+        &mut |_, _, _| {},
+        &mut |_, _| false,
+        Some(&mut |_: &str, u: LayerUpdate<'_>| {
+            if let LayerContent::Views { needs, .. } = &u.content {
+                out.push(*needs);
+            }
+            true
+        }),
+        &mut |_| {},
+    );
+    out
+}
+
+/// A scene waits for the cells of its plan, and those cells are told to the
+/// terminal once the surface beside the stage that changed with them is
+/// drawn (`cells_mark`). The scene needs no more than the frame that the
+/// terminal draws then.
+#[test]
+fn a_scene_waits_for_its_plans_cells_and_they_for_the_surface_beside_it() {
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    h.scene_swaps = true;
+    sources(&mut h);
+    send(
+        &mut h,
+        &[("a", "doc"), ("s", "side")],
+        b"<body><p id=p>a</p></body>",
+    );
+    h.set_cursor(0, 0);
+    let place = [
+        ("a", "place"),
+        ("s", "side"),
+        ("c", "4"),
+        ("r", "2"),
+        ("C", "1"),
+    ];
+    send(&mut h, &place, b"");
+    stage_at((5, 3), &mut h, 1, canvas(0.));
+    needs(&mut h);
+    h.cells_shown(h.cells_mark());
+
+    // The surface beside the stage changes, and the stage moves.
+    let ops = body(&json!({"ops": [{"op": "text", "t": "p", "v": "b"}]}));
+    let control: hotty::Control = [("a", "delta"), ("s", "side")].into_iter().collect();
+    for part in hotty::encode(&control, &ops).split("\x1b\\") {
+        let Some(part) = part.strip_prefix("\x1b]7279;") else {
+            continue;
+        };
+        let m = h.inlet.lock().feed(part.as_bytes());
+        if let Some(m) = m {
+            h.handle(&m);
+        }
+    }
+    stage_at((6, 3), &mut h, 2, canvas(10.));
+    let mark = h.cells_mark;
+    assert!(h.cells_mark() < mark, "the surface is still to draw");
+    // The terminal draws nothing meanwhile, so no cells are shown. The
+    // render draws the surface, and sends the scene out to wait.
+    assert_eq!(needs(&mut h), [mark]);
+    // What the terminal draws now has the cells of that mark.
+    assert!(h.cells_mark() >= mark);
+    h.cells_shown(mark);
+    h.surfaces.get_mut("stage").unwrap().set_dirty();
+    assert_eq!(needs(&mut h), [0]);
+}
+
+/// A plan with a camera and sources only, as a canvas has, that moves the
+/// stage: its scene goes out with the mark of the cells that came with it,
+/// so the terminal shows it at its place and not a frame before, at the
+/// old one. A plan that leaves the stage where it is waits for nothing.
+/// The wait has an end, which plans in a row don't put off.
+#[test]
+fn a_plan_that_moves_the_stage_goes_out_with_the_mark_of_its_cells() {
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    h.scene_swaps = true;
+    sources(&mut h);
+    let again = |h: &mut Host| {
+        h.surfaces.get_mut("stage").unwrap().set_dirty();
+        needs(h)
+    };
+    // A first placement is flat pixels, placed with its cells.
+    stage_at((5, 3), &mut h, 1, canvas(0.));
+    assert!(needs(&mut h).is_empty());
+    let first = h.cells_mark();
+    h.cells_shown(first);
+    stage_at((5, 3), &mut h, 2, canvas(10.));
+    assert_eq!(h.cells_mark(), first, "nothing to wait for");
+    assert_eq!(needs(&mut h), [0]);
+
+    stage_at((6, 3), &mut h, 3, canvas(20.));
+    let moved = h.cells_mark();
+    assert!(moved > first);
+    assert_eq!(needs(&mut h), [moved]);
+    // What follows at that place is seen there too, and no sooner.
+    stage_at((6, 3), &mut h, 4, canvas(30.));
+    assert_eq!(h.cells_mark(), moved);
+    assert_eq!(needs(&mut h), [moved]);
+    h.cells_shown(moved);
+    assert_eq!(again(&mut h), [0]);
+    // Moved again before the cells of the last move are shown: its own.
+    stage_at((7, 3), &mut h, 5, canvas(40.));
+    let before = h.cells_mark();
+    stage_at((8, 3), &mut h, 6, canvas(50.));
+    let last = h.cells_mark();
+    assert!(last > before);
+    assert_eq!(needs(&mut h), [last]);
+    h.cells_shown(before);
+    assert_eq!(again(&mut h), [last]);
+    h.cells_shown(last);
+    assert_eq!(again(&mut h), [0]);
+
+    // Cells that are never shown (a window nobody sees, an update left
+    // open): after HOLD_MAX the scene waits for nothing, and moves that go
+    // on coming don't put that end off.
+    let t0 = Instant::now();
+    stage_at((9, 3), &mut h, 7, canvas(60.));
+    assert_eq!(needs(&mut h), [h.cells_mark()]);
+    let mut rev = 7;
+    while t0.elapsed() < HOLD_MAX + Duration::from_millis(50) {
+        std::thread::sleep(Duration::from_millis(100));
+        rev += 1;
+        stage_at((9 + rev as u16 % 2, 3), &mut h, rev, canvas(60.));
+    }
+    assert_eq!(needs(&mut h), [0]);
+}
+
 /// A view that fades in later on the way has no picture yet, and a
 /// terminal takes no scene that has an empty one.
 #[test]
