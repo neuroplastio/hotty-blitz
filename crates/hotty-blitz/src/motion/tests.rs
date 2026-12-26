@@ -499,6 +499,29 @@ fn a_plan_is_the_maps_it_is_and_in_range() {
     let r = &route.routes["x"];
     assert_eq!((route.ms, r.distance, r.threshold), (300, 140., 42.));
 }
+/// A click is the primary button's (SPEC §9), so the middle one's press
+/// and release activate nothing. Its drag moves the world as any does.
+#[test]
+fn only_the_primary_button_taps() {
+    let mut s = stage();
+    let middle = |phase, x| PointerInput {
+        button: 1,
+        ..pointer(x, phase)
+    };
+    assert!(s.pointer(&middle(Phase::Down, 10.)).is_none());
+    assert!(s.pointer(&middle(Phase::Up, 10.)).is_none());
+    let out = [Phase::Down, Phase::Up].map(|phase| s.pointer(&pointer(10., phase)));
+    assert_eq!(out[1].as_ref().map(|o| o.action.as_str()), Some("open"));
+
+    let mut s = stage();
+    s.plan.camera = Some([0., 0., 1.]);
+    s.plan.views[0].world = true;
+    s.pointer(&middle(Phase::Down, 10.));
+    s.pointer(&middle(Phase::Move, 30.));
+    assert!(s.pointer(&middle(Phase::Up, 30.)).is_none());
+    assert_eq!(s.plan.camera.unwrap()[0], 20.);
+}
+
 #[test]
 fn every_commit_holds_the_stage_until_the_programs_answer() {
     let plan = |rev: i64, ack: &str| -> Plan {

@@ -23,6 +23,9 @@ pub(super) struct Drag {
     held: bool,
     can_sort: bool,
     caught: bool,
+    /// The button that began it, as the DOM numbers it. Any that a stage
+    /// takes moves it, and only the primary's click is a tap (SPEC §9).
+    button: u32,
 }
 pub(super) struct Wheel {
     action: String,
@@ -367,6 +370,7 @@ impl Stage {
                     held: false,
                     can_sort,
                     caught,
+                    button: p.button,
                 });
             }
             Phase::Hold => {
@@ -468,7 +472,7 @@ impl Stage {
                     return None;
                 }
                 if !d.moved {
-                    if !d.caught && !d.held {
+                    if !d.caught && !d.held && d.button == 0 {
                         return self.activate(d.zone.tap, travel, String::new());
                     }
                 } else if d.held {
