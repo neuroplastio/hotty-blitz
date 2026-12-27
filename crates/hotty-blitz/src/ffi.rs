@@ -595,23 +595,23 @@ pub unsafe extern "C" fn hotty_inlet_osc(
     taken
 }
 
-/// The stream read the begin (`open`) or the end of a synchronized update
-/// (DEC mode 2026): said on the stream's thread as it reads them, without
-/// the host. A render that takes deltas while the stream is inside an
-/// update may have half of it, whatever `hotty_host_set_updating` said
-/// before the render began, and shows no picture that only such deltas
-/// made.
+/// Whether a synchronized update (DEC mode 2026) is open, said as the
+/// stream reads its begin and its end, and before a command if it wasn't
+/// said yet. At an end: the update's number, from 1; otherwise 0. The host
+/// then knows which surfaces the update's commands named, and whether one
+/// of them changed a layout (`hotty_host_update_owed`).
 ///
 /// # Safety
 /// `i` must be valid or null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hotty_inlet_set_updating(i: *const HottyInlet, open: bool) {
+pub unsafe extern "C" fn hotty_inlet_set_updating(i: *const HottyInlet, open: bool) -> u64 {
     let Some(i) = (unsafe { i.as_ref() }) else {
-        return;
+        return 0;
     };
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         i.0.lock().set_updating(open)
-    }));
+    }))
+    .unwrap_or(0)
 }
 
 /// What the program's answers to paced surfaces released (SPEC §9.10), sent
@@ -777,6 +777,36 @@ pub unsafe extern "C" fn hotty_host_set_parts(h: *mut HottyHost, cols: u16, rows
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hotty_host_set_updating(h: *mut HottyHost, open: bool) {
     guard_at(h, (), Home::None, |h| h.host.set_updating(open))
+}
+
+/// The oldest synchronized update with a number above `after` that ended
+/// (`hotty_inlet_set_updating`) and isn't all drawn: its number, and in
+/// `*waited_us` how long ago it ended. 0 when none is left. Only an update
+/// that changed a layout counts: one in which a surface was placed anew,
+/// moved, resized, hidden or deleted. An update of content alone is never
+/// owed. An update is drawn when each placed surface on the screen
+/// that a command inside it named has given a frame of its state at the
+/// update's end. Until then the
+/// terminal holds its picture (SPEC §6.3); when it stops waiting, it passes
+/// the number of the last update that ended as `after` from then on.
+///
+/// # Safety
+/// `h` must be valid; `waited_us` must be writable or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_update_owed(
+    h: *mut HottyHost,
+    after: u64,
+    waited_us: *mut u64,
+) -> u64 {
+    guard_at(h, 0, Home::None, |h| {
+        let Some((number, waited)) = h.host.update_owed(after) else {
+            return 0;
+        };
+        if let Some(out) = unsafe { waited_us.as_mut() } {
+            *out = waited.as_micros() as u64;
+        }
+        number
+    })
 }
 
 /// Whether the terminal says when a stage's scene is on the screen, with

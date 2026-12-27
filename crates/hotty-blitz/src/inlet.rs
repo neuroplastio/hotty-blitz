@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use hotty::{Decoder, Fed, Message};
 
@@ -23,10 +24,31 @@ pub(crate) struct Inlet {
     /// Paced surfaces' held events: every command decoded here answers by
     /// its `ack`, before the host sees it.
     pub pacer: Pacer,
-    /// A synchronized update is open, as the stream reads it
-    /// (`set_updating`).
+    /// A synchronized update is open (`set_updating`), the surfaces that
+    /// its commands named so far, and whether one of them changed where
+    /// or whether a surface shows (`moved`).
     updating: bool,
+    named: Vec<String>,
+    moved: bool,
+    /// How many updates ended, and those that changed a layout, for the
+    /// host to take (`Host::update_owed`).
+    ended: u64,
+    pub closed: Vec<Update>,
 }
+
+/// A synchronized update that ended and changed a layout: its number, from
+/// 1, when it ended and the surfaces that its commands named.
+pub(crate) struct Update {
+    pub number: u64,
+    pub at: Instant,
+    pub names: Vec<String>,
+}
+
+/// The most updates kept for a host that doesn't take them, and the most
+/// surfaces noted for one update: past it the oldest go, and a surface
+/// isn't waited for.
+pub(crate) const UPDATES_MAX: usize = 64;
+const NAMED_MAX: usize = 1024;
 
 /// An inlet the host and the embedder's stream thread share.
 #[derive(Clone)]
@@ -40,6 +62,10 @@ impl Shared {
             held: VecDeque::new(),
             pacer: Pacer::default(),
             updating: false,
+            named: Vec::new(),
+            moved: false,
+            ended: 0,
+            closed: Vec::new(),
         })))
     }
 
@@ -63,24 +89,69 @@ impl Inlet {
         match self.decoder.feed(&framed) {
             Fed::Complete(c) => {
                 self.pacer.answer(&c);
+                if self.updating
+                    && self.named.len() < NAMED_MAX
+                    && let Some(s) = c.get("s")
+                    && !self.named.iter().any(|n| n == s)
+                {
+                    self.named.push(s.to_owned());
+                }
                 Some(c)
             }
             _ => None,
         }
     }
 
-    /// The stream read the begin or the end of a synchronized update (DEC
-    /// mode 2026). The embedder says so on the stream's thread, which may
-    /// be ahead of what it told the host (`Host::set_updating`): a render
-    /// reads here whether the deltas that it takes may be half of an
-    /// update.
-    pub fn set_updating(&mut self, open: bool) {
+    /// Whether a synchronized update (DEC mode 2026) is open, as the stream
+    /// reads its begin and its end. At an end: the update's number, from
+    /// 1; otherwise 0.
+    pub fn set_updating(&mut self, open: bool) -> u64 {
+        if open == self.updating {
+            return 0;
+        }
         self.updating = open;
+        if open {
+            return 0;
+        }
+        self.ended += 1;
+        let names = std::mem::take(&mut self.named);
+        // One that changed content alone is shown as it comes: nobody
+        // waits for it.
+        if std::mem::take(&mut self.moved) && !names.is_empty() {
+            if self.closed.len() == UPDATES_MAX {
+                self.closed.remove(0);
+            }
+            self.closed.push(Update {
+                number: self.ended,
+                at: Instant::now(),
+                names,
+            });
+        }
+        self.ended
+    }
+
+    /// A command changed where or whether a surface shows: placed anew,
+    /// moved, resized, hidden or deleted. The host says so as
+    /// it handles the command, which the stream hands it at once, so the
+    /// update that is open is the command's. That update's surfaces are
+    /// waited for (`Host::update_owed`): its cells are drawn for the new
+    /// layout, and beside a surface at its old place they are a picture
+    /// that the program never made.
+    pub fn moved(&mut self) {
+        if self.updating {
+            self.moved = true;
+        }
     }
 
     /// Whether the stream is inside a synchronized update.
     pub fn open(&self) -> bool {
         self.updating
+    }
+
+    /// Whether a delta for surface `name` waits here for the host.
+    pub fn holds(&self, name: &str) -> bool {
+        self.held.iter().any(|c| c.get("s") == Some(name))
+            || self.away.get(name).is_some_and(|q| !q.is_empty())
     }
 
     /// Takes one OSC body without the host: true if the host need not see
@@ -193,6 +264,10 @@ mod tests {
             held: VecDeque::new(),
             pacer: Pacer::default(),
             updating: false,
+            named: Vec::new(),
+            moved: false,
+            ended: 0,
+            closed: Vec::new(),
         }
     }
 

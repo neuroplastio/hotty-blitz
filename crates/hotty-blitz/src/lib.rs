@@ -36,7 +36,7 @@ use away::Queued;
 use body::Detail;
 use hotty::Message;
 use hotty::keys::{self, Platform};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 pub use input::{
@@ -419,8 +419,20 @@ pub struct Host {
     /// The surfaces that were still to be drawn when it became so many.
     /// They are in the terminal's own picture, as its cells are.
     cells_behind: Vec<(String, u64, std::time::Instant)>,
-    /// What the embedder's stream thread does before a render takes the
-    /// inlet's deltas, for the tests.
+    /// The synchronized updates that ended and whose surfaces aren't all
+    /// drawn (`update_owed`), oldest first: each with `cells_mark` as it
+    /// became at its end, which their frames are measured against.
+    updates: VecDeque<(u64, inlet::Update)>,
+    /// The last update whose wait was stamped (`blitz.update.owed`).
+    owed_traced: u64,
+    /// By surface name, `cells_mark` of the newest picture of it that the
+    /// embedder was given (`Surface::drawn` of it): a frame, or what the
+    /// embedder composes instead. By name, so that it is there while the
+    /// surface renders away; an update is measured against it
+    /// (`update_owed`).
+    given: HashMap<String, u64>,
+    /// What the embedder's stream thread does between a render's two looks
+    /// at the inlet, for the tests.
     #[cfg(test)]
     meanwhile: Option<Box<dyn FnOnce(&mut inlet::Inlet) + Send>>,
     /// The embedder plays loops itself (`set_hand_over`).
@@ -550,6 +562,18 @@ fn finish_events(
             Some(v) => v.1 = view,
             None => views.push((name.to_string(), view)),
         }
+    }
+}
+
+/// The embedder has a picture of surface `name` with all that changed it
+/// before `Host::cells_mark` was `mark` (`Host::given`).
+fn gave(given: &mut HashMap<String, u64>, name: &str, mark: u64) {
+    match given.get_mut(name) {
+        Some(g) => *g = (*g).max(mark),
+        None if mark > 0 => {
+            given.insert(name.to_string(), mark);
+        }
+        None => {}
     }
 }
 
@@ -736,6 +760,11 @@ impl Gesture {
 /// xterm-addon-hotty has it.
 const GESTURE: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// An update that is owed for this long is stamped with what it waits for
+/// (`blitz.update.owed`): longer than a slow surface's paint, and before
+/// a terminal stops waiting.
+const OWED_TRACED: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// Whether a wheel gesture still scrolls the document of `surface` at
 /// `now`: the gesture under way, a wheel's notches or a touchpad's scroll
 /// and its momentum, went to it and has not come to rest. A `view` waits
@@ -851,6 +880,9 @@ impl Host {
             tells_shown: false,
             cells_mark: 0,
             cells_behind: Vec::new(),
+            updates: VecDeque::new(),
+            owed_traced: 0,
+            given: HashMap::new(),
             #[cfg(test)]
             meanwhile: None,
             hand_over: false,
@@ -1465,6 +1497,105 @@ impl Host {
         }
     }
 
+    /// The updates that ended since the last call (`Inlet::set_updating`)
+    /// and changed a layout; one of content alone is not noted, and raises
+    /// no mark of the cells (a stage's plan raises its own, `mark_cells`):
+    /// a frame asked for from now on shows all of them, once the deltas
+    /// that the inlet holds are applied. A render takes them before it
+    /// takes those deltas (`drain_inlet`), not after: the stream thread
+    /// may feed a delta and end its update between the two.
+    fn take_updates(&mut self) {
+        let closed = std::mem::take(&mut self.inlet.lock().closed);
+        if closed.is_empty() {
+            return;
+        }
+        self.cells_mark += 1;
+        let mark = self.cells_mark;
+        self.updates.extend(closed.into_iter().map(|u| (mark, u)));
+        // An embedder that never asks (`update_owed`) leaves them here.
+        let over = self.updates.len().saturating_sub(inlet::UPDATES_MAX);
+        self.updates.drain(..over);
+    }
+
+    /// The oldest synchronized update with a number above `after` that
+    /// ended and isn't all drawn: its number, and how long ago it ended.
+    /// Only an update that changed a layout counts: one with a command
+    /// that changed where or whether a surface shows (`Inlet::moved`).
+    /// Its cells are drawn for the new layout, and all that it changed
+    /// is one picture. An update that changed content alone is shown as
+    /// it comes, the cells at once: text beside a surface a frame behind
+    /// is hardly seen, and cells that wait for a slow surface are felt
+    /// at every key.
+    /// It is drawn when each surface that a command inside it named has
+    /// given the embedder a picture of its state at the update's end, or
+    /// a later one (`given`): a frame that came home from another thread
+    /// and waits for the next render to go out is not given yet. From
+    /// then on the surface is not waited for, whatever it does next: it
+    /// may be away again for the next update, with that one's deltas
+    /// waiting for it. Before, it is waited for as long as a picture is
+    /// to come. Only a placed surface that is seen counts, and what made
+    /// it dirty besides (an animation, a hover, an image that came) does
+    /// not. A stage is not waited for: it keeps what it showed by itself
+    /// (`render_motion`).
+    ///
+    /// The terminal holds its picture for it (SPEC §6.3): it shows no
+    /// state from inside an update, so not the cells after it beside a
+    /// surface as it was before it. `after` is the last update it stopped
+    /// waiting for.
+    pub fn update_owed(&mut self, after: u64) -> Option<(u64, std::time::Duration)> {
+        self.take_updates();
+        let inlet = self.inlet.lock();
+        let (surfaces, away, ready) = (&self.surfaces, &self.away, &self.ready);
+        let given = &self.given;
+        // What surface `n` is still to give for an update of `mark`.
+        let to_come = |n: &String, mark: u64| -> Option<&'static str> {
+            if given.get(n).is_some_and(|g| *g >= mark) {
+                return None;
+            }
+            match surfaces.get(n) {
+                // Rendering away: its frame is still to come.
+                None => away.contains_key(n).then_some("away"),
+                Some(s) if !s.placed || s.unseen || s.motion.is_some() => None,
+                Some(_) if inlet.holds(n) => Some("deltas held"),
+                Some(_) if ready.iter().any(|(r, d)| r == n && d.is_some()) => Some("home"),
+                Some(s) if s.dirty => Some("to draw"),
+                Some(s) if s.pipe_pending() => Some("raster"),
+                Some(s) if s.feedback_owed() => Some("scene"),
+                Some(_) => None,
+            }
+        };
+        self.updates.retain(|(mark, u)| {
+            u.number > after && u.names.iter().any(|n| to_come(n, *mark).is_some())
+        });
+        // One that is waited for this long, once: for which surface, and
+        // for what.
+        if let Some((mark, u)) = self.updates.front()
+            && trace::on()
+            && u.number != self.owed_traced
+            && u.at.elapsed() >= OWED_TRACED
+        {
+            self.owed_traced = u.number;
+            for n in &u.names {
+                if let Some(why) = to_come(n, *mark) {
+                    trace::instant(
+                        "blitz.update.owed",
+                        &[
+                            ("s", trace::Arg::S(n)),
+                            ("why", trace::Arg::S(why)),
+                            ("number", trace::Arg::U(u.number)),
+                            ("mark", trace::Arg::U(*mark)),
+                            ("given", trace::Arg::U(given.get(n).copied().unwrap_or(0))),
+                        ],
+                    );
+                }
+            }
+        }
+        drop(inlet);
+        self.updates
+            .front()
+            .map(|(_, u)| (u.number, u.at.elapsed()))
+    }
+
     /// Whether [`Host::render_dirty`] has something to render: a placed
     /// surface changed, an animated image on one is due to show its next
     /// frame, a CSS animation or transition on one is mid-flight, something
@@ -1691,6 +1822,7 @@ impl Host {
         self.costs.remove(name);
         self.workers.remove(name);
         self.ready.retain(|(n, _)| n != name);
+        self.given.remove(name);
         let s = self.surfaces.remove(name)?;
         self.inlet.lock().pacer.gone(name);
         self.moves_owed.remove(name);
@@ -1782,6 +1914,11 @@ impl Host {
         }
         self.handed
             .retain(|n| self.surfaces.get(n).is_some_and(|s| s.placed));
+        // The updates first, then the deltas: every delta of an update
+        // taken here is in the inlet by now, so the frames asked for
+        // below have it. An update that ends between the two is taken
+        // next time, with a later mark.
+        self.take_updates();
         #[cfg(test)]
         if let Some(stream) = self.meanwhile.take() {
             stream(&mut self.inlet.lock());
@@ -1979,7 +2116,12 @@ impl Host {
                 }
             }));
             match drawn {
-                Ok(()) => {}
+                // The embedder has its picture, or has it when this
+                // render returns: the frame it drew here, the one that
+                // came home with this render and goes out below, or what
+                // the embedder composes instead. A frame still with the
+                // raster thread is not in `drawn` yet.
+                Ok(()) => gave(&mut self.given, name, s.drawn),
                 Err(_) if self.contained => {
                     // Before the next surface draws.
                     unwound(&mut self.renderers);
@@ -2904,6 +3046,14 @@ impl Host {
                     }
                     None => s.motion = None,
                 }
+                // A placement that says what the surface has already moves
+                // nothing: a program may place all it shows with every
+                // frame.
+                let was = (s.placed, s.at, s.cols, s.rows, s.z, s.backdrop, s.window);
+                let now = (true, self.cursor, cols, rows, z, backdrop, Some(window));
+                if was != now {
+                    self.inlet.lock().moved();
+                }
                 s.backdrop = backdrop;
                 s.set_size(cols, rows);
                 s.auto_rows = auto;
@@ -3060,11 +3210,22 @@ impl Host {
                         if !self.surfaces.contains_key(&name) {
                             return Err(("ENOENT", format!("no surface {name}")));
                         }
-                        effects.extend(self.remove_surface(&name));
+                        // It was placed, if the embedder hears of it.
+                        let gone = self.remove_surface(&name);
+                        if gone.is_some() {
+                            self.inlet.lock().moved();
+                        }
+                        effects.extend(gone);
                     }
                     // The touch areas stay: they are cells of the screen
                     // (SPEC §9.6).
-                    None => effects.extend(self.delete_all()),
+                    None => {
+                        let gone = self.delete_all();
+                        if !gone.is_empty() {
+                            self.inlet.lock().moved();
+                        }
+                        effects.extend(gone);
+                    }
                 }
                 Ok((Vec::new(), None))
             }
@@ -3081,6 +3242,7 @@ impl Host {
                     .placed;
                 effects.extend(self.unplaced(&name));
                 if placed {
+                    self.inlet.lock().moved();
                     effects.push(Effect::Hide { surface: name });
                 }
                 Ok((Vec::new(), None))
@@ -5191,6 +5353,480 @@ mod away_tests {
         assert!(h.has_dirty(), "the update left something to draw");
         h.set_updating(false);
         assert_eq!(names(&mut h), ["x"]);
+    }
+
+    /// As the stream hands a command over: through the inlet, which notes
+    /// the surfaces that an open update names.
+    fn feed(h: &mut Host, pairs: &[(&str, &str)], payload: &[u8]) {
+        let control: hotty::Control = pairs.iter().copied().collect();
+        let framed = hotty::encode(&control, payload);
+        for body in framed.split("\x1b\\").filter(|b| !b.is_empty()) {
+            let body = body.strip_prefix("\x1b]7279;").unwrap().as_bytes();
+            let m = h.inlet.lock().feed(body);
+            if let Some(m) = m
+                && !h.queue_if_away(&m)
+            {
+                h.handle(&m);
+            }
+        }
+    }
+
+    /// Three surfaces placed and drawn, `x` slow: it renders away, piped.
+    fn three() -> Host {
+        let mut h = host();
+        for name in ["x", "y", "z"] {
+            let pairs = [("a", "doc"), ("s", name)];
+            send(
+                &mut h,
+                &pairs,
+                b"<body style='margin:0'><p id=p>a</p></body>",
+            );
+            let pairs = [("a", "place"), ("s", name), ("c", "20"), ("r", "5")];
+            send(&mut h, &pairs, b"");
+        }
+        sizes(&mut h);
+        h.surfaces.get_mut("x").unwrap().pipe_always = true;
+        h.costs.insert("x".into(), Duration::from_secs(1));
+        h
+    }
+
+    /// `x`'s next render goes away.
+    fn slow(h: &mut Host) {
+        h.costs.insert("x".into(), Duration::from_secs(1));
+    }
+
+    fn text(h: &mut Host, name: &str, v: &str) {
+        let ops = serde_json::json!({"ops": [{"op": "text", "t": "p", "v": v}]});
+        let ops = rmp_serde::to_vec_named(&ops).unwrap();
+        feed(h, &[("a", "delta"), ("s", name)], &ops);
+    }
+
+    fn owed(h: &mut Host) -> Option<u64> {
+        h.update_owed(0).map(|(n, _)| n)
+    }
+
+    /// An update begins that changes a layout: noted as the host notes it
+    /// when it handles a command that moves a surface (`Inlet::moved`).
+    /// What follows is waited for with it.
+    fn layout_update(h: &mut Host) {
+        let mut inlet = h.inlet.lock();
+        inlet.set_updating(true);
+        inlet.moved();
+    }
+
+    /// Whether a frame of `x` is still to reach the embedder: one to
+    /// draw, one on the way, or one that is home and not handed over.
+    fn to_come(h: &Host) -> bool {
+        let Some(s) = h.surfaces.get("x") else {
+            return true;
+        };
+        s.dirty
+            || s.pipe_pending()
+            || h.inlet.lock().holds("x")
+            || h.ready.iter().any(|(n, d)| n == "x" && d.is_some())
+    }
+
+    /// Renders until `x`'s frame is whole: what `update_owed` said before
+    /// each render, a value once, with the frames of `x` that the
+    /// embedder had by then. `whole`: only updates change `x`, so nothing
+    /// is owed only when nothing is to come.
+    fn settle_frames(h: &mut Host, whole: bool) -> Vec<(Option<u64>, usize)> {
+        let (mut said, mut frames) = (Vec::new(), 0);
+        for _ in 0..4000 {
+            h.home_all();
+            let now = (owed(h), frames);
+            if said.last().map(|(o, _)| o) != Some(&now.0) {
+                said.push(now);
+            }
+            if whole && now.0.is_none() {
+                assert!(!to_come(h), "nothing is owed, and a frame is to come");
+            }
+            if !to_come(h) {
+                return said;
+            }
+            // One frame at a time: the next is asked for when the last
+            // is in. Each render measures the cost anew.
+            let s = &h.surfaces["x"];
+            if s.pipe_pending() && !s.pipe_done() && h.ready.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            slow(h);
+            frames += sizes(h).iter().filter(|(n, ..)| n == "x").count();
+        }
+        panic!("x's frame never came");
+    }
+
+    fn settle(h: &mut Host) -> Vec<Option<u64>> {
+        let said = settle_frames(h, false);
+        said.into_iter().map(|(o, _)| o).collect()
+    }
+
+    /// SPEC §6.3: no state from inside an update is shown, so the terminal
+    /// holds its picture from the update's end until the surfaces it
+    /// changed have drawn. `update_owed` tells it how long that is: for a
+    /// surface whose frame comes later from the raster thread, until that
+    /// frame is in, not until the render that asked for it returns.
+    #[test]
+    fn an_update_is_owed_until_its_surfaces_frames_are_in() {
+        let mut h = three();
+        assert_eq!(owed(&mut h), None);
+        // A surface nobody sees is not waited for, and nor is one that is
+        // dirty for a reason of its own.
+        h.set_seen("z", false);
+        layout_update(&mut h);
+        text(&mut h, "z", "b");
+        assert_eq!(owed(&mut h), None, "the update is still open");
+        assert_eq!(h.inlet.lock().set_updating(false), 1);
+        h.surfaces.get_mut("y").unwrap().set_dirty();
+        assert!(h.surfaces["z"].dirty && h.surfaces["y"].dirty);
+        assert_eq!(owed(&mut h), None);
+        // A delta outside an update is not waited for either.
+        text(&mut h, "x", "b");
+        assert_eq!(owed(&mut h), None);
+        assert_eq!(settle(&mut h), [None]);
+
+        layout_update(&mut h);
+        text(&mut h, "x", "c");
+        assert_eq!(h.inlet.lock().set_updating(false), 2);
+        assert_eq!(owed(&mut h), Some(2));
+        // The render that asks for the frame returns without it.
+        slow(&mut h);
+        sizes(&mut h);
+        assert_eq!(owed(&mut h), Some(2), "x's frame is not in yet");
+        assert_eq!(settle(&mut h), [Some(2), None]);
+        // An update that the terminal stopped waiting for is not owed.
+        layout_update(&mut h);
+        text(&mut h, "x", "d");
+        assert_eq!(h.inlet.lock().set_updating(false), 3);
+        assert_eq!(owed(&mut h), Some(3));
+        assert_eq!(h.update_owed(3), None);
+        assert_eq!(owed(&mut h), None);
+    }
+
+    /// A program may end the next update before the last one's frame is
+    /// in. Each is owed until a frame of its own state came: the first
+    /// one's frame is not held back for the second, so the screen goes on
+    /// changing.
+    #[test]
+    fn updates_that_follow_one_another_come_in_one_by_one() {
+        let mut h = three();
+        layout_update(&mut h);
+        text(&mut h, "x", "b");
+        assert_eq!(h.inlet.lock().set_updating(false), 1);
+        sizes(&mut h);
+        assert!(h.away.contains_key("x"), "x renders away");
+        // The next update's delta waits in the inlet for it.
+        layout_update(&mut h);
+        text(&mut h, "x", "c");
+        assert_eq!(h.inlet.lock().set_updating(false), 2);
+        assert_eq!(owed(&mut h), Some(1));
+        // The first one's frame comes home with the second's render, and
+        // is owed until the embedder has it. Whether the second is then
+        // seen owed alone depends on how soon its own frame is in.
+        let said = settle_frames(&mut h, true);
+        assert_eq!(said.first(), Some(&(Some(1), 0)), "{said:?}");
+        assert_eq!(said.last(), Some(&(None, 2)), "{said:?}");
+        assert!(
+            said.iter().all(|(o, f)| *o != Some(2) || *f == 1),
+            "{said:?}"
+        );
+    }
+
+    /// A surface that renders on its own thread and paints there, as one
+    /// with a CSS animation does, comes home with its frame, which goes
+    /// out with the next render. An input may bring it home before. The
+    /// update is owed until the embedder has the frame, as `has_dirty`
+    /// says there is something to render until then.
+    #[test]
+    fn an_update_is_owed_until_the_frame_that_came_home_is_handed_over() {
+        let mut h = three();
+        let x = h.surfaces.get_mut("x").unwrap();
+        (x.pipe_always, x.pipe_never) = (false, true);
+        layout_update(&mut h);
+        text(&mut h, "x", "b");
+        assert_eq!(h.inlet.lock().set_updating(false), 1);
+        slow(&mut h);
+        assert!(sizes(&mut h).is_empty());
+        assert!(h.away.contains_key("x"), "x renders away");
+        assert_eq!(owed(&mut h), Some(1));
+        h.home("x");
+        let x = &h.surfaces["x"];
+        assert!(!x.dirty && !x.pipe_pending() && h.has_dirty());
+        assert_eq!(owed(&mut h), Some(1), "the frame is home, not handed over");
+        let out = sizes(&mut h);
+        assert_eq!(out.iter().filter(|(n, ..)| n == "x").count(), 1);
+        assert_eq!(owed(&mut h), None);
+    }
+
+    /// An update that changes a layout, with one delta for `name`: its
+    /// number.
+    fn update(h: &mut Host, name: &str, v: &str) -> u64 {
+        layout_update(h);
+        text(h, name, v);
+        h.inlet.lock().set_updating(false)
+    }
+
+    /// `x` paints where it renders, away: it comes home with its frame.
+    fn three_unpiped() -> Host {
+        let mut h = three();
+        let x = h.surfaces.get_mut("x").unwrap();
+        (x.pipe_always, x.pipe_never) = (false, true);
+        h
+    }
+
+    /// The first update's frame is with the embedder, and `x` is away
+    /// again with the second one's delta: how many frames of `x` went
+    /// out. Nothing asked what is owed meanwhile, so both updates are
+    /// still noted.
+    fn first_out_second_away(h: &mut Host) {
+        assert_eq!(update(h, "x", "b"), 1);
+        slow(h);
+        assert!(sizes(h).is_empty());
+        assert!(h.away.contains_key("x"), "x renders away");
+        // The second one ends while the first one's frame is made: its
+        // delta waits at the inlet for `x`.
+        assert_eq!(update(h, "x", "c"), 2);
+        assert!(h.inlet.lock().holds("x"));
+        h.home("x");
+        slow(h);
+        let out = sizes(h);
+        assert_eq!(out.iter().filter(|(n, ..)| n == "x").count(), 1);
+        assert!(h.away.contains_key("x"), "x renders away again");
+    }
+
+    /// A surface that is slow to draw renders on a thread of its own, and
+    /// a program that changes it with every frame has it away again as
+    /// soon as its last frame is out. The update whose frame the embedder
+    /// has is over then: only the next one, whose frame is under way, is
+    /// owed. Otherwise an update is let go only when its surface is home
+    /// with nothing to do, which under a steady stream never comes.
+    #[test]
+    fn an_update_whose_frame_is_out_is_not_owed_while_its_surface_is_away_again() {
+        let mut h = three_unpiped();
+        first_out_second_away(&mut h);
+        assert_eq!(owed(&mut h), Some(2));
+        h.home("x");
+        assert_eq!(owed(&mut h), Some(2), "the frame is home, not handed over");
+        assert_eq!(sizes(&mut h).iter().filter(|(n, ..)| n == "x").count(), 1);
+        assert_eq!(owed(&mut h), None);
+    }
+
+    /// The next update's frame is home and waits for the render that
+    /// hands it over: that update is owed, the one before it is not.
+    #[test]
+    fn a_frame_that_is_home_keeps_its_own_update_owed_and_no_older_one() {
+        let mut h = three_unpiped();
+        first_out_second_away(&mut h);
+        h.home("x");
+        assert!(h.ready.iter().any(|(n, d)| n == "x" && d.is_some()));
+        assert_eq!(owed(&mut h), Some(2));
+    }
+
+    /// A delta of the next update that waits at the inlet for the host's
+    /// next call keeps no older update owed, and is waited for once its
+    /// own update ends.
+    #[test]
+    fn deltas_held_for_the_next_update_keep_no_older_one_owed() {
+        let mut h = three_unpiped();
+        assert_eq!(update(&mut h, "x", "b"), 1);
+        slow(&mut h);
+        assert!(sizes(&mut h).is_empty());
+        h.home("x");
+        assert_eq!(sizes(&mut h).iter().filter(|(n, ..)| n == "x").count(), 1);
+        // The stream thread takes the next update's delta meanwhile.
+        let ops = serde_json::json!({"ops": [{"op": "text", "t": "p", "v": "c"}]});
+        let ops = rmp_serde::to_vec_named(&ops).unwrap();
+        let control: hotty::Control = [("a", "delta"), ("s", "x")].into_iter().collect();
+        let framed = hotty::encode(&control, &ops);
+        layout_update(&mut h);
+        for body in framed.split("\x1b\\").filter(|b| !b.is_empty()) {
+            let body = body.strip_prefix("\x1b]7279;").unwrap().as_bytes();
+            assert!(h.inlet.lock().take(body));
+        }
+        assert!(h.inlet.lock().holds("x"));
+        assert_eq!(owed(&mut h), None, "the first one's frame is out");
+        assert_eq!(h.inlet.lock().set_updating(false), 2);
+        assert_eq!(owed(&mut h), Some(2));
+        assert_eq!(settle(&mut h), [Some(2), None]);
+    }
+
+    /// Updates that end faster than their surface draws, one with every
+    /// frame it gives: each is let go with the frame that shows it, and
+    /// only the one whose frame is under way is owed.
+    #[test]
+    fn a_stream_of_updates_faster_than_the_render_lets_each_go_with_its_frame() {
+        let mut h = three_unpiped();
+        assert_eq!(update(&mut h, "x", "1"), 1);
+        slow(&mut h);
+        assert!(sizes(&mut h).is_empty());
+        let mut frames = 0;
+        for k in 2..=12 {
+            assert!(h.away.contains_key("x"), "x renders away");
+            assert_eq!(update(&mut h, "x", &k.to_string()), k);
+            h.home("x");
+            slow(&mut h);
+            frames += sizes(&mut h).iter().filter(|(n, ..)| n == "x").count();
+            assert_eq!(frames as u64, k - 1);
+            assert_eq!(owed(&mut h), Some(k), "after {frames} frame(s)");
+        }
+        h.home("x");
+        assert_eq!(sizes(&mut h).iter().filter(|(n, ..)| n == "x").count(), 1);
+        assert_eq!(owed(&mut h), None);
+    }
+
+    /// Only an update that changes a layout is waited for. A program
+    /// that types sends its cells in an update with whatever else it
+    /// changed, and they must not wait for a slow surface's paint: what
+    /// changed content alone is shown as it comes.
+    #[test]
+    fn an_update_of_content_alone_is_never_owed() {
+        let mut h = three();
+        h.inlet.lock().set_updating(true);
+        text(&mut h, "x", "b");
+        text(&mut h, "y", "b");
+        assert_eq!(h.inlet.lock().set_updating(false), 1);
+        assert!(h.surfaces["x"].dirty && h.surfaces["y"].dirty);
+        // Nor does it raise the cells' mark: only an update that is
+        // waited for does, and a stage's plan raises its own.
+        let mark = h.cells_mark;
+        assert_eq!(owed(&mut h), None);
+        assert_eq!(h.cells_mark, mark);
+        slow(&mut h);
+        sizes(&mut h);
+        assert!(h.away.contains_key("x"), "x renders away");
+        assert_eq!(owed(&mut h), None);
+        // A document sent again changes no layout either.
+        h.home_all();
+        h.inlet.lock().set_updating(true);
+        let doc = [("a", "doc"), ("s", "y")];
+        feed(&mut h, &doc, b"<body style='margin:0'><p id=p>c</p></body>");
+        assert_eq!(h.inlet.lock().set_updating(false), 2);
+        assert_eq!(owed(&mut h), None);
+        // Nor does a detach: the surface stays where it is, and what
+        // `:disabled` restyles is content.
+        h.inlet.lock().set_updating(true);
+        feed(&mut h, &[("a", "detach"), ("s", "y")], b"");
+        assert_eq!(h.inlet.lock().set_updating(false), 3);
+        assert_eq!(owed(&mut h), None);
+    }
+
+    /// A program may place all that it shows again with every frame. A
+    /// placement that says what the surface has already changes no
+    /// layout, and the update is not waited for.
+    #[test]
+    fn a_placement_that_changes_nothing_holds_no_update() {
+        let mut h = three();
+        h.inlet.lock().set_updating(true);
+        let same = [("a", "place"), ("s", "x"), ("c", "20"), ("r", "5")];
+        feed(&mut h, &same, b"");
+        text(&mut h, "x", "b");
+        assert_eq!(h.inlet.lock().set_updating(false), 1);
+        assert!(h.surfaces["x"].dirty);
+        assert_eq!(owed(&mut h), None);
+        // At another cell it moves the surface.
+        h.inlet.lock().set_updating(true);
+        h.set_cursor(3, 1);
+        feed(&mut h, &same, b"");
+        assert_eq!(h.inlet.lock().set_updating(false), 2);
+        assert_eq!(owed(&mut h), Some(2));
+    }
+
+    /// An update that places a surface is one picture with all that it
+    /// changed: the delta for another surface in it is waited for too,
+    /// or that one would show its old content beside the new layout.
+    #[test]
+    fn a_placement_holds_its_update_until_every_surface_in_it_is_out() {
+        let mut h = three_unpiped();
+        h.inlet.lock().set_updating(true);
+        let wider = [("a", "place"), ("s", "y"), ("c", "21"), ("r", "5")];
+        feed(&mut h, &wider, b"");
+        text(&mut h, "x", "b");
+        assert_eq!(h.inlet.lock().set_updating(false), 1);
+        assert_eq!(owed(&mut h), Some(1));
+        slow(&mut h);
+        let out = sizes(&mut h);
+        assert!(out.iter().any(|(n, w, _)| n == "y" && *w == 210), "{out:?}");
+        assert!(h.away.contains_key("x"), "x renders away");
+        assert_eq!(owed(&mut h), Some(1), "y is out, x is not");
+        h.home("x");
+        assert_eq!(sizes(&mut h).iter().filter(|(n, ..)| n == "x").count(), 1);
+        assert_eq!(owed(&mut h), None);
+    }
+
+    /// A surface that goes is a change of layout as well: hidden or
+    /// deleted, if it was placed.
+    #[test]
+    fn a_surface_that_goes_holds_its_update_for_the_others_in_it() {
+        for gone in ["hide", "del"] {
+            let mut h = three_unpiped();
+            h.inlet.lock().set_updating(true);
+            feed(&mut h, &[("a", gone), ("s", "z")], b"");
+            text(&mut h, "x", "b");
+            assert_eq!(h.inlet.lock().set_updating(false), 1);
+            assert_eq!(owed(&mut h), Some(1), "{gone}");
+            slow(&mut h);
+            sizes(&mut h);
+            assert_eq!(owed(&mut h), Some(1), "{gone}: x is away");
+            assert_eq!(settle(&mut h).first(), Some(&Some(1)), "{gone}");
+            assert_eq!(owed(&mut h), None, "{gone}");
+            // Hidden already, it changes nothing a second time.
+            if gone == "hide" {
+                h.inlet.lock().set_updating(true);
+                feed(&mut h, &[("a", gone), ("s", "z")], b"");
+                text(&mut h, "x", "c");
+                assert_eq!(h.inlet.lock().set_updating(false), 2);
+                assert_eq!(owed(&mut h), None, "{gone} again");
+            }
+        }
+    }
+
+    /// Each update is judged by itself: content first, then a layout.
+    #[test]
+    fn an_update_of_content_before_one_of_layout_is_not_owed_with_it() {
+        let mut h = three_unpiped();
+        h.inlet.lock().set_updating(true);
+        text(&mut h, "x", "b");
+        assert_eq!(h.inlet.lock().set_updating(false), 1);
+        h.inlet.lock().set_updating(true);
+        let wider = [("a", "place"), ("s", "y"), ("c", "21"), ("r", "5")];
+        feed(&mut h, &wider, b"");
+        text(&mut h, "x", "c");
+        assert_eq!(h.inlet.lock().set_updating(false), 2);
+        assert_eq!(owed(&mut h), Some(2));
+        assert_eq!(settle(&mut h), [Some(2), None]);
+    }
+
+    /// The embedder's stream thread feeds the inlet while a render has
+    /// the host. A delta and its update's end may come between the
+    /// render's two looks at the inlet, for the deltas and for the
+    /// updates that ended. The update is then owed until a frame with
+    /// that delta is in: not until the frame that the same render asked
+    /// for without it.
+    #[test]
+    fn an_update_that_ends_while_a_render_reads_the_inlet_waits_for_its_delta() {
+        let mut h = three();
+        // `x` is to draw already, so this render asks for a frame of it.
+        text(&mut h, "x", "b");
+        let ops = serde_json::json!({"ops": [{"op": "text", "t": "p", "v": "c"}]});
+        let ops = rmp_serde::to_vec_named(&ops).unwrap();
+        let control: hotty::Control = [("a", "delta"), ("s", "x")].into_iter().collect();
+        let framed = hotty::encode(&control, &ops);
+        h.meanwhile = Some(Box::new(move |inlet| {
+            inlet.set_updating(true);
+            inlet.moved();
+            for body in framed.split("\x1b\\").filter(|b| !b.is_empty()) {
+                assert!(inlet.take(body.strip_prefix("\x1b]7279;").unwrap().as_bytes()));
+            }
+            assert_eq!(inlet.set_updating(false), 1);
+        }));
+        slow(&mut h);
+        sizes(&mut h);
+        assert!(h.away.contains_key("x"), "x renders away");
+        assert_eq!(owed(&mut h), Some(1));
+        let said = settle_frames(&mut h, true);
+        assert_eq!(said.first().map(|(o, _)| *o), Some(Some(1)));
+        assert_eq!(said.last().map(|(o, _)| *o), Some(None));
     }
 
     #[test]

@@ -111,12 +111,20 @@ bool hotty_inlet_osc(const hotty_inlet *i, const uint8_t *body, size_t len);
  * the host: call it after hotty_inlet_osc, so that a paint under way holds
  * no event back. */
 void hotty_inlet_replies(const hotty_inlet *i, const hotty_effects *fx);
-/* The stream read the begin (open) or the end of a synchronized update
- * (DEC mode 2026): said on the stream's thread as it reads them, without
- * the host. A render that takes deltas while the stream is inside an update
- * may have half of it, whatever hotty_host_set_updating said before it
- * began. */
-void hotty_inlet_set_updating(const hotty_inlet *i, bool open);
+/* Whether a synchronized update (DEC mode 2026) is open: as the stream
+ * reads its begin and its end, and before a command if it wasn't said yet.
+ * At an end: the update's number, from 1; otherwise 0. */
+uint64_t hotty_inlet_set_updating(const hotty_inlet *i, bool open);
+/* The oldest update with a number above `after` that ended and isn't all
+ * drawn: its number, and in *waited_us how long ago it ended; 0 when none
+ * is left. Only an update that changed a layout counts (a surface placed
+ * anew, moved, resized, hidden or deleted); one of content alone is never
+ * owed. It is drawn when each placed surface on the screen that a
+ * command inside it named has given a frame of its state at the update's
+ * end. Until then the terminal holds its picture, and shows no state from
+ * inside the update (SPEC 6.3). When it stops waiting, it passes the number
+ * of the last update that ended as `after` from then on. */
+uint64_t hotty_host_update_owed(hotty_host *h, uint64_t after, uint64_t *waited_us);
 bool hotty_host_has_dirty(const hotty_host *h);
 /* Milliseconds until an animated image (GIF, APNG, WebP) on a placed surface
  * shows its next frame, scrollbars that fade are drawn again, a CSS animation

@@ -1571,12 +1571,14 @@ fn needs(h: &mut Host) -> Vec<u64> {
     out
 }
 
-/// A scene waits for the cells of its plan, and those cells are told to the
-/// terminal once the surface beside the stage that changed with them is
-/// drawn (`cells_mark`). The scene needs no more than the frame that the
+/// A terminal holds its picture from an update's end until the surfaces
+/// that the update named are drawn (`update_owed`), and a scene waits for
+/// the cells of its plan, which that picture has. Neither waits for the
+/// other: the update is owed no longer once its surface is drawn, while the
+/// scene still waits, and the scene needs no more than the frame that the
 /// terminal draws then.
 #[test]
-fn a_scene_waits_for_its_plans_cells_and_they_for_the_surface_beside_it() {
+fn a_held_update_and_a_scene_that_waits_do_not_wait_for_each_other() {
     let mut h = parts_host();
     h.set_tells_shown(true);
     h.scene_swaps = true;
@@ -1598,8 +1600,10 @@ fn a_scene_waits_for_its_plans_cells_and_they_for_the_surface_beside_it() {
     stage_at((5, 3), &mut h, 1, canvas(0.));
     needs(&mut h);
     h.cells_shown(h.cells_mark());
+    assert_eq!(h.update_owed(0), None);
 
-    // The surface beside the stage changes, and the stage moves.
+    // One update: the surface beside the stage changes, and the stage moves.
+    h.inlet.lock().set_updating(true);
     let ops = body(&json!({"ops": [{"op": "text", "t": "p", "v": "b"}]}));
     let control: hotty::Control = [("a", "delta"), ("s", "side")].into_iter().collect();
     for part in hotty::encode(&control, &ops).split("\x1b\\") {
@@ -1612,16 +1616,92 @@ fn a_scene_waits_for_its_plans_cells_and_they_for_the_surface_beside_it() {
         }
     }
     stage_at((6, 3), &mut h, 2, canvas(10.));
+    let update = h.inlet.lock().set_updating(false);
     let mark = h.cells_mark;
-    assert!(h.cells_mark() < mark, "the surface is still to draw");
+    assert_eq!(h.update_owed(0).map(|(n, _)| n), Some(update));
     // The terminal draws nothing meanwhile, so no cells are shown. The
     // render draws the surface, and sends the scene out to wait.
     assert_eq!(needs(&mut h), [mark]);
+    assert_eq!(h.update_owed(0), None, "the scene's wait holds no update");
     // What the terminal draws now has the cells of that mark.
     assert!(h.cells_mark() >= mark);
     h.cells_shown(mark);
     h.surfaces.get_mut("stage").unwrap().set_dirty();
     assert_eq!(needs(&mut h), [0]);
+}
+
+/// An update of content alone is not waited for and raises no mark of the
+/// cells. A stage that shows parts of the cells does not depend on it: the
+/// mark that it waits for is its plan's own, also when the plan comes in
+/// such an update and leaves the stage where it is.
+#[test]
+fn a_plan_in_an_update_of_content_alone_has_the_only_mark() {
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    sources(&mut h);
+    send(
+        &mut h,
+        &[("a", "doc"), ("s", "side")],
+        b"<body><p id=p>a</p></body>",
+    );
+    h.set_cursor(12, 0);
+    let side = [
+        ("a", "place"),
+        ("s", "side"),
+        ("c", "4"),
+        ("r", "2"),
+        ("C", "1"),
+    ];
+    send(&mut h, &side, b"");
+    send(&mut h, &[("a", "cells"), ("s", "grid")], b"");
+    h.set_cursor(2, 1);
+    let grid = [
+        ("a", "place"),
+        ("s", "grid"),
+        ("c", "5"),
+        ("r", "2"),
+        ("C", "1"),
+    ];
+    send(&mut h, &grid, b"");
+    let parts = json!({"views":[{"id":"p","cells":"grid","part":[0,0,4,2]}]});
+    stage_at((0, 0), &mut h, 1, parts.clone());
+    needs(&mut h);
+    h.cells_shown(h.cells_mark());
+    let before = h.cells_mark;
+    let wanted = |h: &Host| h.surfaces["stage"].motion.as_ref().unwrap().wants;
+    assert_eq!(wanted(&h), before);
+    let change = |h: &mut Host, v: &str| {
+        let ops = body(&json!({"ops": [{"op": "text", "t": "p", "v": v}]}));
+        let control: hotty::Control = [("a", "delta"), ("s", "side")].into_iter().collect();
+        for part in hotty::encode(&control, &ops).split("\x1b\\") {
+            let Some(part) = part.strip_prefix("\x1b]7279;") else {
+                continue;
+            };
+            let m = h.inlet.lock().feed(part.as_bytes());
+            if let Some(m) = m {
+                h.handle(&m);
+            }
+        }
+    };
+
+    h.inlet.lock().set_updating(true);
+    change(&mut h, "b");
+    assert_ne!(h.inlet.lock().set_updating(false), 0);
+    assert!(h.surfaces["side"].dirty);
+    assert_eq!(h.update_owed(0), None);
+    assert_eq!(h.cells_mark, before, "content alone raises no mark");
+
+    h.inlet.lock().set_updating(true);
+    change(&mut h, "c");
+    stage_at((0, 0), &mut h, 2, parts);
+    assert_eq!(h.cells_mark, before + 1, "the plan's own mark");
+    assert_eq!(wanted(&h), before + 1, "the stage waits for those cells");
+    assert_ne!(h.inlet.lock().set_updating(false), 0);
+    assert_eq!(h.update_owed(0), None, "the stage stayed where it is");
+    assert_eq!(h.cells_mark, before + 1, "the update's end raises none");
+    // The cells that the terminal draws next have that mark.
+    needs(&mut h);
+    assert_eq!(h.cells_mark(), before + 1);
 }
 
 /// A plan with a camera and sources only, as a canvas has, that moves the
