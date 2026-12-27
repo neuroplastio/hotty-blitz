@@ -595,6 +595,25 @@ pub unsafe extern "C" fn hotty_inlet_osc(
     taken
 }
 
+/// The stream read the begin (`open`) or the end of a synchronized update
+/// (DEC mode 2026): said on the stream's thread as it reads them, without
+/// the host. A render that takes deltas while the stream is inside an
+/// update may have half of it, whatever `hotty_host_set_updating` said
+/// before the render began, and shows no picture that only such deltas
+/// made.
+///
+/// # Safety
+/// `i` must be valid or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_inlet_set_updating(i: *const HottyInlet, open: bool) {
+    let Some(i) = (unsafe { i.as_ref() }) else {
+        return;
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        i.0.lock().set_updating(open)
+    }));
+}
+
 /// What the program's answers to paced surfaces released (SPEC §9.10), sent
 /// through `fx`'s reply without the host: call it after
 /// `hotty_inlet_osc`, so that a paint under way holds no event back.

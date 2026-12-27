@@ -111,6 +111,12 @@ bool hotty_inlet_osc(const hotty_inlet *i, const uint8_t *body, size_t len);
  * the host: call it after hotty_inlet_osc, so that a paint under way holds
  * no event back. */
 void hotty_inlet_replies(const hotty_inlet *i, const hotty_effects *fx);
+/* The stream read the begin (open) or the end of a synchronized update
+ * (DEC mode 2026): said on the stream's thread as it reads them, without
+ * the host. A render that takes deltas while the stream is inside an update
+ * may have half of it, whatever hotty_host_set_updating said before it
+ * began. */
+void hotty_inlet_set_updating(const hotty_inlet *i, bool open);
 bool hotty_host_has_dirty(const hotty_host *h);
 /* Milliseconds until an animated image (GIF, APNG, WebP) on a placed surface
  * shows its next frame, scrollbars that fade are drawn again, a CSS animation

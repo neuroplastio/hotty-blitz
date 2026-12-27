@@ -189,8 +189,12 @@ impl Presenter {
         let images = self.images.as_ref().unwrap();
         assert_pixels(&images[2].rgba, &fresh.backing.above, 0, context);
         let surface = &full.surfaces[SURFACE];
-        let label = surface.doc.get_element_by_id("count").unwrap();
-        let label = surface.doc.get_client_bounding_rect(label).unwrap();
+        // The texts that stand on a translucent panel.
+        let labels: Vec<_> = ["count", "legend", "flagtext"]
+            .into_iter()
+            .filter_map(|id| surface.doc.get_element_by_id(id))
+            .filter_map(|node| surface.doc.get_client_bounding_rect(node))
+            .collect();
         let actual = compose(
             images.each_ref(),
             self.clip.unwrap(),
@@ -203,11 +207,18 @@ impl Presenter {
             full.frame(SURFACE).unwrap(),
             |x, y| {
                 // Premultiplying the glyphs over the translucent panel first
-                // can accumulate a second rounding unit at their edges.
-                let in_label = (label.x..label.x + label.width).contains(&(x as f64))
-                    && (label.y..label.y + label.height).contains(&(y as f64));
-                let alpha = super::pixel(&images[2], x as i32, y as i32)[3];
-                if in_label && (209..255).contains(&alpha) {
+                // can accumulate a second rounding unit at their edges. The
+                // outermost pixel of an edge can keep the panel's alpha, so
+                // an edge is what has ink or stands beside it.
+                let (x, y) = (x as i32, y as i32);
+                let in_label = labels.iter().any(|label| {
+                    (label.x - 1.0..label.x + label.width + 1.0).contains(&f64::from(x))
+                        && (label.y - 1.0..label.y + label.height + 1.0).contains(&f64::from(y))
+                });
+                let alpha = |dx: i32, dy: i32| super::pixel(&images[2], x + dx, y + dy)[3];
+                let beside_ink =
+                    (-1..=1).any(|dy| (-1..=1).any(|dx| (209..=255).contains(&alpha(dx, dy))));
+                if in_label && alpha(0, 0) < 255 && beside_ink {
                     2
                 } else {
                     1
@@ -590,7 +601,18 @@ fn diagnostic_raster_leaves_pose_live_and_cannot_outlive_the_answer() {
     finished.recv_timeout(Duration::from_secs(3)).unwrap();
     wait_for_raster(&host);
     presenter.render(&mut host, Vec::new());
-    assert_eq!(presenter.change, None, "the older raster was superseded");
+    assert!(
+        matches!(
+            presenter.change,
+            Some(Change::PatchRuns([None, None, Some(_)]))
+        ),
+        "the older raster is shown though a newer delta waits"
+    );
+    assert_eq!(presenter.offset, pose);
+    presenter.matches_diagnostic(
+        diagnostic(-26.0, "", SECOND),
+        "the superseded raster at the latest pose",
+    );
     wait_for_raster(&host);
     presenter.render(&mut host, Vec::new());
     assert!(matches!(
@@ -889,8 +911,8 @@ fn panes_or_a_camera_are_drawn_for_a_mark_though_the_surface_changes_again() {
 /// stays live. The surface is drawn for a mark of the cells only when
 /// those pixels are published: not when the render that sent them away
 /// returns, and not when a pose goes out meanwhile. A raster that a later
-/// change supersedes publishes nothing, so the surface is drawn for its
-/// mark when the later one's pixels are there.
+/// change supersedes is published all the same: the surface is drawn for
+/// its mark then, and for the later one when that one's pixels are there.
 #[test]
 fn a_scene_is_drawn_for_a_mark_when_its_raster_is_published() {
     let mut host = diagnostic(0.0, "", FIRST);
@@ -939,9 +961,11 @@ fn a_scene_is_drawn_for_a_mark_when_its_raster_is_published() {
     resume.send(()).unwrap();
     finished.recv_timeout(Duration::from_secs(3)).unwrap();
     wait_for_raster(&host);
+    assert!(!drew(&host, second), "painted, not published");
     presenter.render(&mut host, Vec::new());
-    assert_eq!(presenter.change, None, "the older raster was superseded");
-    assert!(!drew(&host, second), "no frame of it came");
+    assert!(matches!(presenter.change, Some(Change::PatchRuns(_))));
+    assert!(drew(&host, second), "the second's are out");
+    assert!(!drew(&host, third), "alone");
     wait_for_raster(&host);
     presenter.render(&mut host, Vec::new());
     assert!(matches!(presenter.change, Some(Change::PatchRuns(_))));
@@ -953,4 +977,313 @@ fn a_scene_is_drawn_for_a_mark_when_its_raster_is_published() {
     wait_for_raster(&host);
     presenter.render(&mut host, Vec::new());
     assert!(drew(&host, fourth));
+}
+
+/// Its count takes two lines, so the plot and the legend stand lower than
+/// in the other states: a change that moves layout.
+const WIDE: Diagnostic<'_> = ("1234 frames a second", "0,1 16,12 25,2 42,9", "more");
+
+fn legend_top(host: &Host) -> f64 {
+    let doc = &host.surfaces[SURFACE].doc;
+    let legend = doc.get_element_by_id("legend").unwrap();
+    doc.get_client_bounding_rect(legend).unwrap().y
+}
+
+/// A raster's gate: it has started, let it end, it has ended.
+type Gate = (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// A scene promoted under a held wheel, with the raster of `first` under
+/// way on the worker.
+fn raster_under_way(first: Diagnostic<'_>) -> (Host, Presenter, Gate) {
+    let mut host = diagnostic(0.0, "", FIRST);
+    let mut presenter = Presenter::default();
+    presenter.render(&mut host, Vec::new());
+    let begin = wheel(&mut host, ScrollPhase::Begin, 8.0);
+    keep_wheel_live(&mut host, Instant::now() + Duration::from_secs(30));
+    presenter.render(&mut host, begin);
+    assert_eq!(presenter.change, Some(Change::Promote));
+    let gate = hold_raster(&mut host);
+    let effects = answer_delta(&mut host, diagnostic_ops(first));
+    presenter.render(&mut host, effects);
+    assert_eq!(presenter.change, None);
+    gate.0
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stationary raster should run away");
+    (host, presenter, gate)
+}
+
+fn end_raster(host: &Host, (_, resume, finished): &Gate) {
+    resume.send(()).unwrap();
+    finished.recv_timeout(Duration::from_secs(3)).unwrap();
+    wait_for_raster(host);
+}
+
+/// Deltas that come faster than the worker paints: each raster that ends
+/// is shown, though a newer delta has superseded it, and the next raster
+/// starts from it. When the stream stops while a raster is under way, the
+/// last picture is that of a full paint.
+#[test]
+fn deltas_faster_than_the_worker_show_each_raster_that_ends() {
+    let states = [SECOND, THIRD, FIRST, SECOND, WIDE, THIRD];
+    assert!(
+        legend_top(&diagnostic(0.0, "", WIDE)) > legend_top(&diagnostic(0.0, "", THIRD)) + 4.0,
+        "one of the states moves layout"
+    );
+    let (mut host, mut presenter, mut gate) = raster_under_way(states[0]);
+    let generation = presenter.generation;
+    for (i, state) in states.iter().enumerate().skip(1) {
+        let effects = answer_delta(&mut host, diagnostic_ops(*state));
+        presenter.render(&mut host, effects);
+        assert_eq!(presenter.change, None, "delta {i} waits for the worker");
+        let next = hold_raster(&mut host);
+        end_raster(&host, &gate);
+        let said = presenter.render(&mut host, Vec::new());
+        assert!(
+            matches!(
+                presenter.change,
+                Some(Change::PatchRuns([None, None, Some(_)]))
+            ),
+            "raster {} is shown while delta {i} waits",
+            i - 1
+        );
+        // The publication between two deltas says nothing to the program.
+        assert!(
+            said.iter()
+                .all(|m| !matches!(m.get("e"), Some("view" | "fit" | "landed"))),
+            "raster {} came with an event",
+            i - 1
+        );
+        assert_eq!(presenter.generation, generation);
+        presenter.matches_diagnostic(
+            diagnostic(-8.0, "", states[i - 1]),
+            "a superseded raster is the picture of its own state",
+        );
+        assert!(host.surfaces[SURFACE].feedback_owed(), "delta {i} is owed");
+        next.0
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the next raster starts from the one that was shown");
+        gate = next;
+    }
+    end_raster(&host, &gate);
+    presenter.render(&mut host, Vec::new());
+    assert!(matches!(
+        presenter.change,
+        Some(Change::PatchRuns([None, None, Some(_)]))
+    ));
+    assert!(!host.surfaces[SURFACE].feedback_owed());
+    presenter.matches_diagnostic(
+        diagnostic(-8.0, "", *states.last().unwrap()),
+        "the last picture is a full paint's",
+    );
+    presenter.render(&mut host, Vec::new());
+    assert_eq!(presenter.change, None, "nothing more is to come");
+}
+
+const FLAG_CSS: &str = "#flag{position:absolute;left:300px;top:4px;z-index:8;width:70px;\
+    height:20px;color:#234;background:#e9cbded0;pointer-events:none;font:12px sans-serif}";
+
+/// The diagnostic scene with a second thing that stands still, in other
+/// tiles than the first.
+fn flagged(travel: f64, (text, points, legend): Diagnostic<'_>, flag: &str) -> Host {
+    let mut html = canvas(
+        [CAMERA[0] + travel, CAMERA[1]],
+        WHEEL,
+        "",
+        &format!("{DIAGNOSTIC_CSS} {FLAG_CSS}"),
+    );
+    html.push_str(&format!(
+        "<aside id=traffic><span id=count>{text}</span>\
+            <svg width=45 height=15><polyline id=plot points='{points}' fill='none' stroke='green' stroke-width='2' /></svg>\
+            <div id=legend><span>{legend}</span></div></aside>\
+            <aside id=flag><span id=flagtext>{flag}</span></aside>"
+    ));
+    placed(1.0, &html)
+}
+
+fn flagged_ops(state: Diagnostic<'_>, flag: &str) -> Value {
+    let mut ops = diagnostic_ops(state);
+    ops.as_array_mut()
+        .unwrap()
+        .push(json!({"op":"text", "t":"flagtext", "v":flag}));
+    ops
+}
+
+/// The plan that waits for the worker is a difference from the backing as
+/// it was before the raster under way. Once that raster is shown, the plan
+/// is made again: a tile that the raster changed, and that the newest
+/// state has as it was before, would keep the state in between.
+#[test]
+fn a_tile_that_changes_and_changes_back_ends_as_a_full_paint() {
+    let mut host = flagged(0.0, FIRST, "one");
+    let mut presenter = Presenter::default();
+    presenter.render(&mut host, Vec::new());
+    let begin = wheel(&mut host, ScrollPhase::Begin, 8.0);
+    keep_wheel_live(&mut host, Instant::now() + Duration::from_secs(30));
+    presenter.render(&mut host, begin);
+    assert_eq!(presenter.change, Some(Change::Promote));
+
+    let gate = hold_raster(&mut host);
+    let effects = answer_delta(&mut host, flagged_ops(SECOND, "two"));
+    presenter.render(&mut host, effects);
+    assert_eq!(presenter.change, None);
+    gate.0
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stationary raster should run away");
+    // The flag is as it was at first: this plan has nothing to paint there.
+    let effects = answer_delta(&mut host, flagged_ops(THIRD, "one"));
+    presenter.render(&mut host, effects);
+    assert_eq!(presenter.change, None, "it waits for the worker");
+    end_raster(&host, &gate);
+    presenter.render(&mut host, Vec::new());
+    assert!(matches!(
+        presenter.change,
+        Some(Change::PatchRuns([None, None, Some(_)]))
+    ));
+    presenter.matches_diagnostic(flagged(-8.0, SECOND, "two"), "the state in between");
+    wait_for_raster(&host);
+    presenter.render(&mut host, Vec::new());
+    assert!(matches!(
+        presenter.change,
+        Some(Change::PatchRuns([None, None, Some(_)]))
+    ));
+    presenter.matches_diagnostic(flagged(-8.0, THIRD, "one"), "the flag is back as it was");
+}
+
+/// A raster that ends is shown only on the scene it was made for. A new
+/// placement or a new document draws the surface whole, and the raster
+/// that comes late changes nothing.
+#[test]
+fn a_raster_does_not_outlive_its_placement_or_its_document() {
+    for again in ["place", "doc"] {
+        let (mut host, mut presenter, gate) = raster_under_way(SECOND);
+        let generation = presenter.generation;
+        let effects = answer_delta(&mut host, diagnostic_ops(THIRD));
+        presenter.render(&mut host, effects);
+        assert_eq!(presenter.change, None);
+        if again == "place" {
+            host.handle(&cmd(&[("a", "hide"), ("s", SURFACE)], ""));
+            host.handle(&cmd(
+                &[
+                    ("a", "place"),
+                    ("s", SURFACE),
+                    ("c", "50"),
+                    ("r", "30"),
+                    ("pace", "1"),
+                ],
+                "",
+            ));
+        } else {
+            host.handle(&cmd(
+                &[("a", "doc"), ("s", SURFACE)],
+                "<p>another document</p>",
+            ));
+        }
+        gate.1.send(()).unwrap();
+        gate.2.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..3 {
+            presenter.render(&mut host, Vec::new());
+            assert!(
+                match &presenter.change {
+                    None | Some(Change::Flat) => true,
+                    Some(Change::Promote) => presenter.generation != generation,
+                    _ => false,
+                },
+                "after a new {again}: {:?}",
+                presenter.change
+            );
+        }
+    }
+}
+
+/// The OSC bodies of a delta for the surface, as the stream thread feeds
+/// them to the inlet while a paint has the host.
+fn delta_bodies(ops: Value) -> Vec<Vec<u8>> {
+    let payload = rmp_serde::to_vec_named(&json!({"ops": ops})).unwrap();
+    let control: hotty::Control = [("a", "delta"), ("s", SURFACE), ("ack", "99")]
+        .into_iter()
+        .collect();
+    hotty::encode(&control, &payload)
+        .split("\x1b\\")
+        .filter(|b| !b.is_empty())
+        .map(|b| b.strip_prefix("\x1b]7279;").unwrap().as_bytes().to_vec())
+        .collect()
+}
+
+/// An update may begin after the embedder said that none was open, while
+/// the paint has the host: the render then applies the deltas that came so
+/// far, and its raster is of half of the update. Once the rest supersedes
+/// it, that raster is not shown, whenever it ends.
+#[test]
+fn a_raster_of_half_an_update_is_not_shown_once_superseded() {
+    let mut host = diagnostic(0.0, "", FIRST);
+    let mut presenter = Presenter::default();
+    presenter.render(&mut host, Vec::new());
+    let begin = wheel(&mut host, ScrollPhase::Begin, 8.0);
+    keep_wheel_live(&mut host, Instant::now() + Duration::from_secs(30));
+    presenter.render(&mut host, begin);
+    assert_eq!(presenter.change, Some(Change::Promote));
+
+    let gate = hold_raster(&mut host);
+    let first = delta_bodies(diagnostic_ops(WIDE));
+    host.meanwhile = Some(Box::new(move |inlet| {
+        inlet.set_updating(true);
+        for body in &first {
+            assert!(inlet.take(body));
+        }
+    }));
+    presenter.render(&mut host, Vec::new());
+    assert_eq!(presenter.change, None);
+    gate.0
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the raster of the first half runs away");
+    {
+        let mut inlet = host.inlet.lock();
+        for body in &delta_bodies(diagnostic_ops(THIRD)) {
+            assert!(inlet.take(body));
+        }
+        inlet.set_updating(false);
+    }
+    presenter.render(&mut host, Vec::new());
+    assert_eq!(presenter.change, None, "the rest waits for the worker");
+    end_raster(&host, &gate);
+    presenter.render(&mut host, Vec::new());
+    assert_eq!(presenter.change, None, "half of the update is not shown");
+    wait_for_raster(&host);
+    presenter.render(&mut host, Vec::new());
+    assert!(matches!(
+        presenter.change,
+        Some(Change::PatchRuns([None, None, Some(_)]))
+    ));
+    presenter.matches_diagnostic(diagnostic(-8.0, "", THIRD), "the whole update");
+}
+
+/// At the bound of workers a scene gets none, and what stands still is
+/// painted by the render itself: each delta's picture goes out with its
+/// own render, and nothing is owed after it.
+#[test]
+fn a_scene_without_a_worker_publishes_with_the_render() {
+    let _bound = super::super::paint::NoWorker::new();
+    let mut host = diagnostic(0.0, "", FIRST);
+    let mut presenter = Presenter::default();
+    presenter.render(&mut host, Vec::new());
+    let begin = wheel(&mut host, ScrollPhase::Begin, 8.0);
+    keep_wheel_live(&mut host, Instant::now() + Duration::from_secs(30));
+    presenter.render(&mut host, begin);
+    assert_eq!(presenter.change, Some(Change::Promote));
+    for state in [SECOND, THIRD, FIRST] {
+        let effects = answer_delta(&mut host, diagnostic_ops(state));
+        presenter.render(&mut host, effects);
+        assert!(matches!(
+            presenter.change,
+            Some(Change::PatchRuns([None, None, Some(_)]))
+        ));
+        let surface = &host.surfaces[SURFACE];
+        assert!(surface.layers.scene.as_ref().unwrap().worker.is_none());
+        assert!(!surface.feedback_owed());
+        presenter.matches_diagnostic(diagnostic(-8.0, "", state), "painted by the render");
+    }
 }

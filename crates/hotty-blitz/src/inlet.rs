@@ -23,6 +23,9 @@ pub(crate) struct Inlet {
     /// Paced surfaces' held events: every command decoded here answers by
     /// its `ack`, before the host sees it.
     pub pacer: Pacer,
+    /// A synchronized update is open, as the stream reads it
+    /// (`set_updating`).
+    updating: bool,
 }
 
 /// An inlet the host and the embedder's stream thread share.
@@ -36,6 +39,7 @@ impl Shared {
             away: HashMap::new(),
             held: VecDeque::new(),
             pacer: Pacer::default(),
+            updating: false,
         })))
     }
 
@@ -63,6 +67,20 @@ impl Inlet {
             }
             _ => None,
         }
+    }
+
+    /// The stream read the begin or the end of a synchronized update (DEC
+    /// mode 2026). The embedder says so on the stream's thread, which may
+    /// be ahead of what it told the host (`Host::set_updating`): a render
+    /// reads here whether the deltas that it takes may be half of an
+    /// update.
+    pub fn set_updating(&mut self, open: bool) {
+        self.updating = open;
+    }
+
+    /// Whether the stream is inside a synchronized update.
+    pub fn open(&self) -> bool {
+        self.updating
     }
 
     /// Takes one OSC body without the host: true if the host need not see
@@ -174,6 +192,7 @@ mod tests {
             away: HashMap::new(),
             held: VecDeque::new(),
             pacer: Pacer::default(),
+            updating: false,
         }
     }
 

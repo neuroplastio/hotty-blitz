@@ -20,7 +20,9 @@ const TILE: u32 = 64;
 /// Bound the extra RGBA backing held for one promoted surface.
 const MAX_BACKING_BYTES: u64 = 128 << 20;
 /// Bound the workers that can outlive a scene during rapid replacement.
-const MAX_WORKERS: usize = 4;
+/// Not in tests: they run at once, and each that holds a raster at its
+/// gate keeps a worker. One that got none would paint at the gate itself.
+const MAX_WORKERS: usize = if cfg!(test) { usize::MAX } else { 4 };
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) struct Backing {
@@ -212,6 +214,20 @@ pub(super) fn raster(
 /// replacement, and an absent list leaves that run intact.
 pub(super) type RunDamage = [Option<Vec<Rect>>; 3];
 
+/// The damage of two applications in a row, as one publication.
+pub(super) fn join(first: RunDamage, then: RunDamage) -> RunDamage {
+    let mut first = first.into_iter();
+    then.map(|then| match (first.next().flatten(), then) {
+        (None, run) | (run, None) => run,
+        // An empty list is the whole run.
+        (Some(a), Some(b)) if a.is_empty() || b.is_empty() => Some(Vec::new()),
+        (Some(mut a), Some(b)) => {
+            a.extend(b);
+            Some(a)
+        }
+    })
+}
+
 const RUNS: [Run; 3] = [Run::Below, Run::Moving, Run::Above];
 
 enum Work {
@@ -226,6 +242,36 @@ pub(super) struct Plan {
     pub(super) inert_above: bool,
     #[cfg(test)]
     pub(super) gate: Option<RasterGate>,
+}
+
+/// The longest that a raster waits at a test's gate: a test that never
+/// lets it go fails, and doesn't wait for ever.
+#[cfg(test)]
+const GATE_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(test)]
+thread_local! {
+    /// The scenes of this thread's host get no worker, as at the bound.
+    static NO_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the scenes of this thread's host get no worker.
+#[cfg(test)]
+pub(super) struct NoWorker;
+
+#[cfg(test)]
+impl NoWorker {
+    pub(super) fn new() -> Self {
+        NO_WORKER.set(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoWorker {
+    fn drop(&mut self) {
+        NO_WORKER.set(false);
+    }
 }
 
 #[cfg(test)]
@@ -418,7 +464,7 @@ impl Plan {
         #[cfg(test)]
         let finished = self.gate.map(|gate| {
             let _ = gate.started.send(());
-            let _ = gate.resume.recv();
+            let _ = gate.resume.recv_timeout(GATE_MAX);
             gate.finished
         });
         let mut pixels = [None, None, None];
@@ -492,6 +538,10 @@ struct WorkerSlot;
 
 impl WorkerSlot {
     fn acquire() -> Option<Self> {
+        #[cfg(test)]
+        if NO_WORKER.get() {
+            return None;
+        }
         WORKERS
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < MAX_WORKERS).then_some(n + 1)

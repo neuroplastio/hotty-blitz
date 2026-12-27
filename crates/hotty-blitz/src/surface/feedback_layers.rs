@@ -115,11 +115,18 @@ pub(super) struct Scene {
     worker: Option<paint::Worker>,
     /// A plan that waits for the worker: its revision, and
     /// `Surface::asked` when it was made.
-    queued: Option<(u64, u64, paint::Plan)>,
+    queued: Option<(u64, u64, bool, paint::Plan)>,
     /// `Surface::asked` of the plan that the worker has, and of what the
     /// backing shows (`Surface::drawn`, once that is published).
     running: u64,
     applied: u64,
+    /// The revision that the backing shows. Behind `revision` while the
+    /// worker has a newer one, or when a raster ended that a later delta
+    /// had superseded: its picture is published, and the newer is to come.
+    shows: u64,
+    /// The raster under way was planned on half of a synchronized update
+    /// (`changed_runs`): it is shown only if nothing superseded it.
+    half: bool,
     #[cfg(test)]
     raster_gate: Option<paint::RasterGate>,
     /// The resolved transform at raster time, including the program's camera.
@@ -204,6 +211,8 @@ impl Scene {
             queued: None,
             running: 0,
             applied: 0,
+            shows: 0,
+            half: false,
             #[cfg(test)]
             raster_gate: None,
             base,
@@ -312,16 +321,43 @@ impl Scene {
     /// The document is resolved at the raster basis and its live transform
     /// restored before the worker gets the immutable commands. Input and
     /// pose-only presentations keep using the scene while raster is away.
+    ///
+    /// A raster that ends is published though a later delta superseded it,
+    /// so deltas that come faster than the worker paints still show a
+    /// picture for each raster. Only the run above goes to the worker, and
+    /// only when its change is inert, so that picture is right at any
+    /// pose. The plan that waited was a difference from the backing as it
+    /// was before that raster, and is made again from the backing as it is
+    /// now: the document is still resolved at the raster basis.
+    ///
+    /// `half`: the stream was inside a synchronized update when this
+    /// render took its deltas, so what is planned now may be half of it.
+    /// Such a raster is not shown once superseded, as none was before:
+    /// what superseded it is the rest of the update.
     fn changed_runs(
         &mut self,
         surface: &mut Surface,
         renderers: &mut Renderers,
+        half: bool,
     ) -> Result<Option<paint::RunDamage>, ()> {
-        if let Some(done) = self.worker.as_mut().and_then(paint::Worker::take)
-            && done.revision == self.revision
-        {
-            self.applied = self.running;
-            return Ok(Some(self.apply(done.result.ok_or(())?)));
+        let mut published = None;
+        if let Some(done) = self.worker.as_mut().and_then(paint::Worker::take) {
+            let current = done.revision == self.revision;
+            if current || !self.half {
+                let damage = self.apply(done.result.ok_or(())?);
+                self.applied = self.running;
+                self.shows = done.revision;
+                if current {
+                    return Ok(Some(damage));
+                }
+                crate::trace::instant("blitz.feedback.superseded", &[]);
+                self.queued = None;
+                published = Some(damage);
+            } else {
+                // Counted: a program whose updates are open most of the
+                // time would have most of its rasters end here.
+                crate::trace::instant("blitz.feedback.half_dropped", &[]);
+            }
         }
         let running = self.worker.as_ref().and_then(|w| w.pending);
         if running == Some(self.revision)
@@ -333,9 +369,16 @@ impl Scene {
         {
             return Ok(None);
         }
-        let (asked, mut plan) = match self.queued.take() {
-            Some((revision, asked, plan)) if revision == self.revision => (asked, plan),
-            _ => (surface.asked, self.plan(surface, renderers).ok_or(())?),
+        let (asked, half, mut plan) = match self.queued.take() {
+            Some((revision, asked, half, plan)) if revision == self.revision => (asked, half, plan),
+            _ => {
+                let t0 = crate::trace::now();
+                let plan = self.plan(surface, renderers).ok_or(())?;
+                if published.is_some() {
+                    crate::trace::span("blitz.feedback.replan", t0, &[]);
+                }
+                (surface.asked, half, plan)
+            }
         };
         if plan.inert_above {
             #[cfg(test)]
@@ -343,7 +386,7 @@ impl Scene {
                 plan.gate = self.raster_gate.take();
             }
             if running.is_some() {
-                self.queued = Some((self.revision, asked, plan));
+                self.queued = Some((self.revision, asked, half, plan));
                 return Ok(None);
             }
             if self.worker.is_none() {
@@ -353,7 +396,8 @@ impl Scene {
                 match worker.submit(self.revision, plan) {
                     Ok(()) => {
                         self.running = asked;
-                        return Ok(None);
+                        self.half = half;
+                        return Ok(published);
                     }
                     Err(retry) => plan = *retry,
                 }
@@ -363,7 +407,12 @@ impl Scene {
             self.worker = None;
         }
         self.applied = asked;
-        Ok(Some(self.apply(plan.raster(renderers))))
+        self.shows = self.revision;
+        let damage = self.apply(plan.raster(renderers));
+        Ok(Some(match published {
+            Some(first) => paint::join(first, damage),
+            None => damage,
+        }))
     }
 
     fn patched<'a>(&'a self, damage: &'a paint::RunDamage) -> LayerUpdate<'a> {
@@ -578,6 +627,7 @@ impl Surface {
         &mut self,
         renderers: &mut Renderers,
         scrolling: bool,
+        half: bool,
         present: &mut dyn FnMut(LayerUpdate<'_>) -> bool,
     ) -> bool {
         if self.redeliver || self.unseen || self.layers.change == Change::Document {
@@ -587,15 +637,18 @@ impl Surface {
         let Some(mut scene) = self.layers.scene.take() else {
             return false;
         };
-        // `Host::cells_mark` of what the backing shows after this.
+        // `Host::cells_mark` of what the backing shows after this, and
+        // whether a newer change is still with the worker.
         let mut drawn = self.asked;
+        let mut behind = false;
         let damage = if matches!(self.layers.change, Change::Tiles | Change::TilesResolved) {
             // Scene is detached during resolve. Its raster-time properties
             // are still in the document, while the live pose stays visible.
             if self.layers.change != Change::Tiles || scene.resolve_change(self) {
                 self.layers.change = Change::TilesResolved;
-                let runs = scene.changed_runs(self, renderers);
+                let runs = scene.changed_runs(self, renderers, half);
                 drawn = scene.applied;
+                behind = scene.shows != scene.revision;
                 runs
             } else {
                 Err(())
@@ -624,9 +677,14 @@ impl Surface {
         self.find_view(scrolling);
         self.dirty = false;
         if damage.is_ok_and(|runs| runs.is_some()) {
-            self.damage.clear();
-            self.layers.change = Change::Pose;
-            // Published: the frame that the embedder has shows it.
+            // A raster that a later delta superseded leaves the change
+            // open: the newer one is owed until its own pixels are out.
+            if !behind {
+                self.damage.clear();
+                self.layers.change = Change::Pose;
+            }
+            // Published: the frame that the embedder has shows it. It is
+            // the mark of the raster that went out, never a later one.
             self.drawn = self.drawn.max(drawn);
         }
         true

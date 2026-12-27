@@ -419,6 +419,10 @@ pub struct Host {
     /// The surfaces that were still to be drawn when it became so many.
     /// They are in the terminal's own picture, as its cells are.
     cells_behind: Vec<(String, u64, std::time::Instant)>,
+    /// What the embedder's stream thread does before a render takes the
+    /// inlet's deltas, for the tests.
+    #[cfg(test)]
+    meanwhile: Option<Box<dyn FnOnce(&mut inlet::Inlet) + Send>>,
     /// The embedder plays loops itself (`set_hand_over`).
     hand_over: bool,
     /// The surfaces whose loops it plays now: a surface replaced under the
@@ -847,6 +851,8 @@ impl Host {
             tells_shown: false,
             cells_mark: 0,
             cells_behind: Vec::new(),
+            #[cfg(test)]
+            meanwhile: None,
             hand_over: false,
             handed: BTreeSet::new(),
             inlet: inlet::Shared::new(MAX_COMMAND_BYTES),
@@ -1776,7 +1782,14 @@ impl Host {
         }
         self.handed
             .retain(|n| self.surfaces.get(n).is_some_and(|s| s.placed));
-        self.drain_inlet();
+        #[cfg(test)]
+        if let Some(stream) = self.meanwhile.take() {
+            stream(&mut self.inlet.lock());
+        }
+        // The stream may have begun an update since the embedder said that
+        // none was open: its deltas so far are applied below, and what is
+        // drawn from them may be half of it.
+        let half = self.drain_inlet() && !self.updating;
         self.collect();
         let metrics = self.config.metrics;
         let mut ready = Vec::new();
@@ -1891,7 +1904,7 @@ impl Host {
                 s.drop_panes();
                 if s.has_feedback_scene() {
                     if let Some(present) = feedback.as_deref_mut()
-                        && s.present_feedback(&mut self.renderers, moving, &mut |u| {
+                        && s.present_feedback(&mut self.renderers, moving, half, &mut |u| {
                             present(name, u)
                         })
                     {
@@ -2196,16 +2209,22 @@ impl Host {
         self.handle_answered(c)
     }
 
-    /// The deltas the inlet held, applied; what they owe the program goes
-    /// out with the frame's events. A command held after them waits for
-    /// the embedder's stream thread (`hotty_host_osc`): a `place` handled
-    /// here would be placed where the cursor is when the frame is drawn,
-    /// not where the command came, and a `hide` would never reach the
-    /// terminal's images.
-    fn drain_inlet(&mut self) {
-        let held = self.inlet.lock().deltas();
+    /// Applies the deltas that the inlet holds; what they owe the program
+    /// goes out with the frame's events. True if the stream is inside a
+    /// synchronized update as they are taken.
+    ///
+    /// A command held after them waits for the embedder's stream thread
+    /// (`hotty_host_osc`): a `place` handled here would be placed where
+    /// the cursor is when the frame is drawn, not where the command came,
+    /// and a `hide` would never reach the terminal's images.
+    fn drain_inlet(&mut self) -> bool {
+        let (held, open) = {
+            let mut inlet = self.inlet.lock();
+            (inlet.deltas(), inlet.open())
+        };
         let fx = self.commands(held);
         self.owed.extend(fx);
+        open
     }
 
     /// Commands from the program, in order. Deltas in a row for one
