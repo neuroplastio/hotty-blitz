@@ -307,7 +307,8 @@ pub(crate) struct Surface {
     piped: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     pipe: Option<crate::rec::Pipe>,
     /// `Host::cells_mark` when its last render was asked for, and of the
-    /// render that its frame is of.
+    /// render that its picture is of: its frame, or what it gave the
+    /// embedder to compose instead (a scene, a camera, a pair of panes).
     pub(crate) asked: u64,
     pub(crate) drawn: u64,
     /// The frame, lent to be delivered while the surface renders away
@@ -1364,6 +1365,8 @@ impl Surface {
         let t0 = Instant::now();
         self.anim_only = false;
         self.dirty = false;
+        // Nothing but its animations changed since the last frame.
+        self.drawn = self.asked;
         self.loop_drawn += 1;
         self.framed = on_grid(self.framed, self.tick, self.frame_interval);
         let t = self.doc_time();
@@ -1571,9 +1574,18 @@ impl Surface {
     }
 
     /// Whether its frame shows all that changed it before
-    /// `Host::cells_mark` was `mark`.
+    /// `Host::cells_mark` was `mark`. A frame on its way from the raster
+    /// thread is not shown yet, and neither is a change to a scene that a
+    /// worker paints while the pose alone goes out.
     pub(crate) fn drew(&self, mark: u64) -> bool {
-        self.drawn >= mark || !self.dirty && !self.pipe_pending()
+        self.drawn >= mark || !self.picture_to_come()
+    }
+
+    /// Whether a picture of it is still to be made: it is to draw, a
+    /// frame is on its way from the raster thread, or a worker paints a
+    /// change to a scene.
+    pub(crate) fn picture_to_come(&self) -> bool {
+        self.dirty || self.pipe_pending() || self.feedback_owed()
     }
 
     pub(crate) fn pipe_pending(&self) -> bool {

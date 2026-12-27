@@ -363,6 +363,8 @@ impl Surface {
         }
         self.find_view(scrolling);
         self.dirty = false;
+        // The embedder took it: its picture is of this render.
+        self.drawn = self.asked;
         self.damage.clear();
         true
     }

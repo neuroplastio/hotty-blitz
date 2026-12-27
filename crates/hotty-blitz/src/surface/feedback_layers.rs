@@ -113,7 +113,13 @@ pub(super) struct Scene {
     published: u64,
     revision: u64,
     worker: Option<paint::Worker>,
-    queued: Option<(u64, paint::Plan)>,
+    /// A plan that waits for the worker: its revision, and
+    /// `Surface::asked` when it was made.
+    queued: Option<(u64, u64, paint::Plan)>,
+    /// `Surface::asked` of the plan that the worker has, and of what the
+    /// backing shows (`Surface::drawn`, once that is published).
+    running: u64,
+    applied: u64,
     #[cfg(test)]
     raster_gate: Option<paint::RasterGate>,
     /// The resolved transform at raster time, including the program's camera.
@@ -196,6 +202,8 @@ impl Scene {
             revision: 0,
             worker: None,
             queued: None,
+            running: 0,
+            applied: 0,
             #[cfg(test)]
             raster_gate: None,
             base,
@@ -312,6 +320,7 @@ impl Scene {
         if let Some(done) = self.worker.as_mut().and_then(paint::Worker::take)
             && done.revision == self.revision
         {
+            self.applied = self.running;
             return Ok(Some(self.apply(done.result.ok_or(())?)));
         }
         let running = self.worker.as_ref().and_then(|w| w.pending);
@@ -320,13 +329,13 @@ impl Scene {
                 && self
                     .queued
                     .as_ref()
-                    .is_some_and(|(r, _)| *r == self.revision)
+                    .is_some_and(|(r, ..)| *r == self.revision)
         {
             return Ok(None);
         }
-        let mut plan = match self.queued.take() {
-            Some((revision, plan)) if revision == self.revision => plan,
-            _ => self.plan(surface, renderers).ok_or(())?,
+        let (asked, mut plan) = match self.queued.take() {
+            Some((revision, asked, plan)) if revision == self.revision => (asked, plan),
+            _ => (surface.asked, self.plan(surface, renderers).ok_or(())?),
         };
         if plan.inert_above {
             #[cfg(test)]
@@ -334,7 +343,7 @@ impl Scene {
                 plan.gate = self.raster_gate.take();
             }
             if running.is_some() {
-                self.queued = Some((self.revision, plan));
+                self.queued = Some((self.revision, asked, plan));
                 return Ok(None);
             }
             if self.worker.is_none() {
@@ -342,7 +351,10 @@ impl Scene {
             }
             if let Some(worker) = &mut self.worker {
                 match worker.submit(self.revision, plan) {
-                    Ok(()) => return Ok(None),
+                    Ok(()) => {
+                        self.running = asked;
+                        return Ok(None);
+                    }
                     Err(retry) => plan = *retry,
                 }
             }
@@ -350,6 +362,7 @@ impl Scene {
             // This revision must publish now. Disconnect the obsolete result.
             self.worker = None;
         }
+        self.applied = asked;
         Ok(Some(self.apply(plan.raster(renderers))))
     }
 
@@ -518,6 +531,12 @@ impl Surface {
         self.layers.scene.is_some()
     }
 
+    /// A change to the scene is still to be published: its pixels are
+    /// with the worker, and the pose alone goes out meanwhile.
+    pub(crate) fn feedback_owed(&self) -> bool {
+        self.layers.scene.is_some() && self.layers.change != Change::Pose
+    }
+
     pub(crate) fn feedback_done(&self) -> bool {
         self.layers
             .scene
@@ -568,12 +587,16 @@ impl Surface {
         let Some(mut scene) = self.layers.scene.take() else {
             return false;
         };
+        // `Host::cells_mark` of what the backing shows after this.
+        let mut drawn = self.asked;
         let damage = if matches!(self.layers.change, Change::Tiles | Change::TilesResolved) {
             // Scene is detached during resolve. Its raster-time properties
             // are still in the document, while the live pose stays visible.
             if self.layers.change != Change::Tiles || scene.resolve_change(self) {
                 self.layers.change = Change::TilesResolved;
-                scene.changed_runs(self, renderers)
+                let runs = scene.changed_runs(self, renderers);
+                drawn = scene.applied;
+                runs
             } else {
                 Err(())
             }
@@ -603,6 +626,8 @@ impl Surface {
         if damage.is_ok_and(|runs| runs.is_some()) {
             self.damage.clear();
             self.layers.change = Change::Pose;
+            // Published: the frame that the embedder has shows it.
+            self.drawn = self.drawn.max(drawn);
         }
         true
     }

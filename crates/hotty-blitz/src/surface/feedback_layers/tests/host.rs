@@ -838,3 +838,119 @@ fn camera_content_change_and_rejection_are_atomic() {
     );
     assert!(host.surfaces[SURFACE].camera_due().is_none());
 }
+
+/// A delta, and then a mark of the cells, as a plan that shows them raises
+/// it (`Host::mark_cells`): a stage shows those cells once the surfaces
+/// beside it are drawn for that mark (`Surface::drew`).
+fn marked_delta(host: &mut Host, ops: Value) -> (u64, Vec<Effect>) {
+    let effects = answer_delta(host, ops);
+    host.mark_cells();
+    (host.cells_mark, effects)
+}
+
+/// A surface that the embedder composes from layers (a pair of panes, a
+/// camera) gives its picture without a frame. It is drawn for the mark
+/// that this picture shows, though the surface changes again at once.
+#[test]
+fn panes_or_a_camera_are_drawn_for_a_mark_though_the_surface_changes_again() {
+    let panes = "<style>body{margin:0;background:white}div{position:absolute;inset:0;overflow:hidden}#a{background:red}#b{background:blue}</style><div id=a></div><div id=b></div>";
+    let pane_ops = |dy: f32| {
+        json!([
+            {"op":"attr","t":"a","k":"style","v":format!("transform:translateY({dy}px)")},
+            {"op":"attr","t":"b","k":"style","v":format!("transform:translateY({}px)",dy-240.)}
+        ])
+    };
+    let camera = |x: f32| camera_ops(x, 1.);
+    let cases: [(&str, &str, bool, &dyn Fn(f32) -> Value, Change); 2] = [
+        ("panes", panes, false, &pane_ops, Change::Pose),
+        ("camera", ATLAS, true, &camera, Change::Promote),
+    ];
+    for (what, doc, scene_layers, ops, shown) in cases {
+        let mut host = placed(2., doc);
+        host.pane_layers = true;
+        host.scene_layers = scene_layers;
+        let mut screen = Presenter::default();
+        screen.render(&mut host, vec![]);
+        let effects = answer_delta(&mut host, ops(20.));
+        screen.render(&mut host, effects);
+        assert_eq!(screen.change.take(), Some(Change::Promote), "{what}");
+        let (mark, effects) = marked_delta(&mut host, ops(30.));
+        assert!(!host.surfaces[SURFACE].drew(mark), "{what}");
+        screen.render(&mut host, effects);
+        assert_eq!(screen.change.take(), Some(shown), "{what}");
+        // The next change comes before anyone asks.
+        answer_delta(&mut host, ops(40.));
+        assert!(host.surfaces[SURFACE].dirty, "{what}");
+        assert!(host.surfaces[SURFACE].drew(mark), "{what}");
+    }
+}
+
+/// What stands still in a scene is painted on a worker while the pose
+/// stays live. The surface is drawn for a mark of the cells only when
+/// those pixels are published: not when the render that sent them away
+/// returns, and not when a pose goes out meanwhile. A raster that a later
+/// change supersedes publishes nothing, so the surface is drawn for its
+/// mark when the later one's pixels are there.
+#[test]
+fn a_scene_is_drawn_for_a_mark_when_its_raster_is_published() {
+    let mut host = diagnostic(0.0, "", FIRST);
+    let mut presenter = Presenter::default();
+    let keep_held =
+        |host: &mut Host| keep_wheel_live(host, Instant::now() + Duration::from_secs(30));
+    let drew = |host: &Host, mark: u64| host.surfaces[SURFACE].drew(mark);
+    presenter.render(&mut host, Vec::new());
+    let begin = wheel(&mut host, ScrollPhase::Begin, 8.0);
+    keep_held(&mut host);
+    presenter.render(&mut host, begin);
+    assert_eq!(presenter.change, Some(Change::Promote));
+
+    let (started, resume, finished) = hold_raster(&mut host);
+    let (first, effects) = marked_delta(&mut host, diagnostic_ops(SECOND));
+    assert!(!drew(&host, first));
+    presenter.render(&mut host, effects);
+    assert_eq!(presenter.change, None);
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stationary raster should run away");
+    assert!(!host.surfaces[SURFACE].dirty);
+    assert!(!drew(&host, first), "its pixels are away");
+    let moved = wheel(&mut host, ScrollPhase::Update, 18.0);
+    keep_held(&mut host);
+    presenter.render(&mut host, moved);
+    assert_eq!(presenter.change, Some(Change::Pose));
+    assert!(!drew(&host, first), "a pose is not its pixels");
+    resume.send(()).unwrap();
+    finished.recv_timeout(Duration::from_secs(3)).unwrap();
+    wait_for_raster(&host);
+    assert!(!drew(&host, first), "painted, not published");
+    presenter.render(&mut host, Vec::new());
+    assert!(matches!(presenter.change, Some(Change::PatchRuns(_))));
+    assert!(drew(&host, first));
+
+    // The next change comes before the last one's raster is in.
+    let (started, resume, finished) = hold_raster(&mut host);
+    let (second, effects) = marked_delta(&mut host, diagnostic_ops(THIRD));
+    presenter.render(&mut host, effects);
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (third, effects) = marked_delta(&mut host, diagnostic_ops(FIRST));
+    assert!(third > second);
+    presenter.render(&mut host, effects);
+    assert_eq!(presenter.change, None);
+    resume.send(()).unwrap();
+    finished.recv_timeout(Duration::from_secs(3)).unwrap();
+    wait_for_raster(&host);
+    presenter.render(&mut host, Vec::new());
+    assert_eq!(presenter.change, None, "the older raster was superseded");
+    assert!(!drew(&host, second), "no frame of it came");
+    wait_for_raster(&host);
+    presenter.render(&mut host, Vec::new());
+    assert!(matches!(presenter.change, Some(Change::PatchRuns(_))));
+    // Those pixels count for both, whatever changes the surface next.
+    let (fourth, effects) = marked_delta(&mut host, diagnostic_ops(SECOND));
+    assert!(drew(&host, third), "the third's are published");
+    assert!(!drew(&host, fourth));
+    presenter.render(&mut host, effects);
+    wait_for_raster(&host);
+    presenter.render(&mut host, Vec::new());
+    assert!(drew(&host, fourth));
+}

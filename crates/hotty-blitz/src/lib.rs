@@ -1865,6 +1865,8 @@ impl Host {
                 if !((s.dirty || s.pipe_done() || s.feedback_done()) && s.placed) {
                     return;
                 }
+                // What it shows from here on has all that changed it so far.
+                s.asked = self.cells_mark;
                 // Loops the embedder plays come off first: the frame this
                 // render delivers shows with that, so it draws here.
                 let took_off = self.handed.remove(name);
