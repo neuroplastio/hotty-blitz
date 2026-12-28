@@ -1616,12 +1616,39 @@ impl Host {
         w: &ScrollInput,
         cells: &CellsInput,
     ) -> WheelOutcome {
+        // A stage's scroll that begins anew, ends or stops coasting where
+        // the pointer is by now, over something else: the stage hears it.
+        let mut left = Vec::new();
+        if matches!(
+            w.phase,
+            ScrollPhase::Begin | ScrollPhase::End | ScrollPhase::MomentumEnd
+        ) {
+            for (name, s) in self.surfaces.iter_mut() {
+                if let Some(stage) = s.motion.as_deref_mut().filter(|_| name != surface) {
+                    stage.scroll_elsewhere(w.phase, cells.cancel);
+                    left.extend(stage.effects(name, None));
+                }
+            }
+        }
+        let mut out = self.scroll_routed(surface, w, cells);
+        out.effects.splice(0..0, left);
+        out
+    }
+
+    fn scroll_routed(
+        &mut self,
+        surface: &str,
+        w: &ScrollInput,
+        cells: &CellsInput,
+    ) -> WheelOutcome {
         let carried = match self.zone_held_scroll(surface, w, cells) {
             Ok(out) => return out,
             Err(effects) => effects,
         };
         let mut out = match self.motion_stage(surface) {
-            Some(_) => self.scroll_unzoned(surface, w),
+            Some(_) => self.scroll_stage(surface, w, cells.cancel),
+            // The end of momentum is no scroll, and only a stage hears it.
+            None if w.phase == ScrollPhase::MomentumEnd => WheelOutcome::default(),
             None => match self.zone_fresh_scroll(surface, w, cells) {
                 Some(out) => out,
                 None => self.scroll_unzoned(surface, w),
@@ -1631,17 +1658,21 @@ impl Host {
         out
     }
 
-    fn scroll_unzoned(&mut self, surface: &str, w: &ScrollInput) -> WheelOutcome {
-        if self.motion_stage(surface).is_some() {
-            let delta = self.scroll_css(surface, w, None);
-            if let Some(stage) = self.motion_stage(surface) {
-                let action = stage.wheel(w, delta);
-                return WheelOutcome {
-                    taken: true,
-                    effects: stage.effects(surface, action),
-                };
-            }
+    /// A scroll over a stage (SPEC §9.12). `cancel`: the platform cancelled
+    /// it, with its end.
+    fn scroll_stage(&mut self, surface: &str, w: &ScrollInput, cancel: bool) -> WheelOutcome {
+        let delta = self.scroll_css(surface, w, None);
+        let Some(stage) = self.motion_stage(surface) else {
+            return WheelOutcome::default();
+        };
+        let action = stage.wheel(w, delta, cancel);
+        WheelOutcome {
+            taken: true,
+            effects: stage.effects(surface, action),
         }
+    }
+
+    fn scroll_unzoned(&mut self, surface: &str, w: &ScrollInput) -> WheelOutcome {
         let _via = input::via(Some(w.device.kind()));
         let mut out = WheelOutcome::default();
         let fresh = !matches!(

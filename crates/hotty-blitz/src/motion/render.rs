@@ -26,9 +26,14 @@ impl Host {
     pub(crate) fn motion_due(&self, now: Instant) -> Option<Instant> {
         self.surfaces
             .values()
-            .filter(|s| s.placed && !s.unseen)
+            .filter(|s| s.placed)
             .filter_map(|s| {
                 let stage = s.motion.as_ref()?;
+                if s.unseen {
+                    // Nobody draws it, and the program still hears when
+                    // its camera comes to rest.
+                    return stage.phase_due(now);
+                }
                 if self.sources_changed(s.doc_id(), &stage.visible) {
                     return Some(now);
                 }
@@ -95,6 +100,18 @@ impl Host {
         feedback: &mut Option<&mut Presenter<'_>>,
     ) {
         let now = Instant::now();
+        // A stage that nobody draws makes no frame, and its program still
+        // hears when the camera comes to rest.
+        for (name, s) in self
+            .surfaces
+            .iter_mut()
+            .filter(|(_, s)| s.placed && s.unseen)
+        {
+            if let Some(stage) = s.motion.as_mut() {
+                stage.settle_unseen(now);
+                self.owed.extend(stage.effects(name, None));
+            }
+        }
         let names: Vec<_> = self
             .surfaces
             .iter()
@@ -155,6 +172,7 @@ impl Host {
         self.owed.extend(stage.effects(name, action));
         let swaps = offer && feedback.is_some() && self.scene_swaps && self.has_parts();
         let layers = stage.advance(now, interval, swaps);
+        self.owed.extend(stage.effects(name, None));
         self.owed.extend(stage.camera_moved(name, now));
         self.owed.extend(stage.landing(name));
 

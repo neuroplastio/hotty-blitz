@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     Config, Damage, Frame,
-    input::{Device, Phase, PointerInput, ScrollInput},
+    input::{Device, Phase, PinchInput, PinchPhase, PointerInput, ScrollInput, ScrollPhase},
 };
 use hotty::Message;
 use serde_json::{Value, json};
@@ -159,8 +159,8 @@ fn wheel_axis_is_latched_and_tail_cannot_start_a_second_visit() {
         precise: true,
         ..Default::default()
     };
-    assert!(s.wheel(&scroll, (10., 0.)).is_none());
-    assert!(s.wheel(&scroll, (10., 20.)).is_none());
+    assert!(s.wheel(&scroll, (10., 0.), false).is_none());
+    assert!(s.wheel(&scroll, (10., 20.), false).is_none());
     assert_eq!(s.pose.iter().find(|v| v.id == "a").unwrap().r[0], 20.25);
     assert_eq!(
         s.rest_wheel(Instant::now() + Duration::from_secs(1))
@@ -185,6 +185,7 @@ fn camera_zoom_and_cancel_keep_coordinates() {
             ..Default::default()
         },
         (0., -12.),
+        false,
     );
     let [x, y, k] = s.plan.camera.unwrap();
     assert!(k > 1.);
@@ -196,7 +197,8 @@ fn camera_zoom_and_cancel_keep_coordinates() {
                 y: 90.,
                 ..Default::default()
             },
-            (0., -130.)
+            (0., -130.),
+            false
         )
         .is_none()
     );
@@ -2094,4 +2096,533 @@ fn a_move_waits_for_no_frame_where_nobody_tells() {
             .flight
             .is_none()
     );
+}
+
+/// A plan with a camera, whose world opens "open" at a tap.
+fn camera_plan(rev: i64) -> Plan {
+    serde_json::from_value(json!({"rev":rev,"camera":[0,0,1],"views":[
+        {"id":"a","src":"ink","r":[0,0,50,30],"world":true,"hit":{"tap":"open"}}
+    ]}))
+    .unwrap()
+}
+fn camera_stage() -> Stage {
+    let mut s = Stage {
+        scale: 1.,
+        stops: true,
+        ..Default::default()
+    };
+    s.install(camera_plan(1), false, [0, 0, 10, 4]);
+    s
+}
+/// What a `camera` event says has the camera: its `phase`, `-` without
+/// one, and `+cut` where it says so.
+fn phase_of(e: Effect) -> String {
+    let v = detail(e);
+    let phase = v.get("phase").and_then(Value::as_str).unwrap_or("-");
+    let cut = v.get("cut").and_then(Value::as_bool).unwrap_or(false);
+    format!("{phase}{}", if cut { "+cut" } else { "" })
+}
+/// A `camera` event's detail, as it is on the wire.
+fn detail(e: Effect) -> Value {
+    let Effect::Reply(bytes) = e else {
+        panic!("no reply")
+    };
+    let hotty::Fed::Complete(m) = hotty::Decoder::new().feed(&bytes) else {
+        panic!("no message")
+    };
+    assert_eq!(m.get("e"), Some("camera"));
+    rmp_serde::from_slice(&m.payload).unwrap()
+}
+/// The reports of a change of phase that a call left to hand over.
+fn said(s: &mut Stage) -> Vec<String> {
+    s.effects("stage", None).into_iter().map(phase_of).collect()
+}
+/// The report that the camera's moves bring, 120 ms after the first.
+fn moved(s: &mut Stage) -> Option<String> {
+    let now = Instant::now();
+    s.advance(now, Duration::from_millis(16), false);
+    s.camera_moved("stage", now + Duration::from_millis(121))
+        .map(phase_of)
+}
+fn finger(id: u64, x: f32, phase: Phase) -> PointerInput {
+    PointerInput {
+        id,
+        device: Device::Touch,
+        ..pointer(x, phase)
+    }
+}
+fn pad(phase: ScrollPhase) -> ScrollInput {
+    ScrollInput {
+        x: 10.,
+        y: 10.,
+        precise: true,
+        phase,
+        ..Default::default()
+    }
+}
+/// A drag that ends too slowly to throw the camera.
+fn slow() {
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+/// SPEC §9.12: a press says `held` before anything moves, a pause says
+/// nothing, and a lift says `rest`. What the camera does between is
+/// reported as before, with the phase that lasts.
+#[test]
+fn a_press_holds_the_camera_and_a_lift_lets_it_rest() {
+    let mut s = camera_stage();
+    assert!(s.pointer(&pointer(10., Phase::Down)).is_none());
+    assert_eq!(said(&mut s), ["held"]);
+    assert_eq!(s.plan.camera.unwrap()[0], 0.);
+    s.pointer(&pointer(30., Phase::Move));
+    assert!(said(&mut s).is_empty());
+    assert_eq!(moved(&mut s).as_deref(), Some("held"));
+    slow();
+    assert!(said(&mut s).is_empty(), "a pause is no end");
+    assert!(s.pointer(&pointer(30., Phase::Up)).is_none());
+    assert_eq!(said(&mut s), ["rest"]);
+    assert_eq!(s.plan.camera.unwrap()[0], 20.);
+    // It was told with its camera: no report of the move follows.
+    assert_eq!(moved(&mut s), None);
+}
+
+/// A lift that throws the camera says `coast`, and the coast's end `rest`.
+/// A press catches it: `held` again.
+#[test]
+fn a_thrown_camera_coasts_and_then_rests() {
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    s.pointer(&pointer(30., Phase::Move));
+    s.pointer(&pointer(30., Phase::Up));
+    assert_eq!(said(&mut s), ["held", "coast"]);
+    let later = Instant::now() + Duration::from_secs(5);
+    s.advance(later, Duration::from_millis(16), false);
+    assert_eq!(said(&mut s), ["rest"]);
+
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    s.pointer(&pointer(30., Phase::Move));
+    s.pointer(&pointer(30., Phase::Up));
+    s.pointer(&pointer(30., Phase::Down));
+    assert_eq!(said(&mut s), ["held", "coast", "held"]);
+    // Caught, it is no tap.
+    slow();
+    assert!(s.pointer(&pointer(30., Phase::Up)).is_none());
+    assert_eq!(said(&mut s), ["rest"]);
+}
+
+/// A tap is a committed action: it ends the input without a report, and
+/// the stage is at rest for the program's answer.
+#[test]
+fn a_tap_ends_the_input_without_a_report() {
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    assert_eq!(said(&mut s), ["held"]);
+    let out = s.pointer(&pointer(10., Phase::Up));
+    assert_eq!(out.map(|o| o.action), Some("open".to_owned()));
+    assert!(said(&mut s).is_empty());
+    s.install(camera_plan(2), false, [0, 0, 10, 4]);
+    assert!(said(&mut s).is_empty());
+    // And the next press holds again.
+    s.pointer(&pointer(10., Phase::Down));
+    assert_eq!(said(&mut s), ["held"]);
+}
+
+/// A new plan ends what the user does with the camera, whatever that is:
+/// no report says so, and what is down then brings nothing more. What
+/// comes down after it is a new input, though the old one still rests on
+/// the glass.
+#[test]
+fn a_new_plan_ends_the_input_and_what_is_down_is_dead() {
+    // A button.
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    s.pointer(&pointer(20., Phase::Move));
+    assert_eq!(said(&mut s), ["held"]);
+    s.install(camera_plan(2), false, [0, 0, 10, 4]);
+    s.pointer(&pointer(40., Phase::Move));
+    assert_eq!(s.plan.camera.unwrap()[0], 0.);
+    s.pointer(&pointer(40., Phase::Up));
+    assert!(said(&mut s).is_empty());
+    assert_eq!(moved(&mut s), None);
+
+    // A coast.
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    s.pointer(&pointer(30., Phase::Move));
+    s.pointer(&pointer(30., Phase::Up));
+    assert_eq!(said(&mut s), ["held", "coast"]);
+    s.install(camera_plan(2), false, [0, 0, 10, 4]);
+    let later = Instant::now() + Duration::from_secs(5);
+    s.advance(later, Duration::from_millis(16), false);
+    assert!(said(&mut s).is_empty());
+    assert_eq!(s.plan.camera.unwrap()[0], 0.);
+
+    // Fingers: the one that was down is dead, the next one is not.
+    let mut s = camera_stage();
+    s.pointer(&finger(1, 10., Phase::Down));
+    s.pointer(&finger(1, 20., Phase::Move));
+    assert_eq!(said(&mut s), ["held"]);
+    s.install(camera_plan(2), false, [0, 0, 10, 4]);
+    s.pointer(&finger(1, 40., Phase::Move));
+    assert!(said(&mut s).is_empty());
+    assert_eq!(s.plan.camera.unwrap()[0], 0.);
+    s.pointer(&finger(2, 10., Phase::Down));
+    assert_eq!(said(&mut s), ["held"]);
+    s.pointer(&finger(2, 25., Phase::Move));
+    assert_eq!(s.plan.camera.unwrap()[0], 15., "it moves by itself");
+    assert!(s.pinch.is_none(), "and makes no pinch with the dead one");
+    s.pointer(&finger(1, 40., Phase::Up));
+    assert!(said(&mut s).is_empty());
+    slow();
+    s.pointer(&finger(2, 25., Phase::Up));
+    assert_eq!(said(&mut s), ["rest"]);
+
+    // At rest a plan changes nothing that is told.
+    let mut s = camera_stage();
+    s.install(camera_plan(2), false, [0, 0, 10, 4]);
+    assert!(said(&mut s).is_empty());
+}
+
+/// An input that is cancelled ends at `rest` with `cut`: nobody let go.
+/// With several fingers the last to end decides.
+#[test]
+fn a_cancelled_input_rests_with_cut() {
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    s.pointer(&pointer(30., Phase::Move));
+    s.pointer(&pointer(30., Phase::Cancel));
+    assert_eq!(said(&mut s), ["held", "rest+cut"]);
+
+    // One of two fingers lifting is no end, and the last is cancelled.
+    let mut s = camera_stage();
+    s.pointer(&finger(1, 10., Phase::Down));
+    s.pointer(&finger(2, 40., Phase::Down));
+    assert_eq!(said(&mut s), ["held"]);
+    s.pointer(&finger(2, 40., Phase::Up));
+    s.pointer(&finger(1, 12., Phase::Move));
+    assert!(said(&mut s).is_empty());
+    s.pointer(&finger(1, 12., Phase::Cancel));
+    assert_eq!(said(&mut s), ["rest+cut"]);
+
+    // The first is cancelled, and the last is lifted: no cut.
+    let mut s = camera_stage();
+    s.pointer(&finger(1, 10., Phase::Down));
+    s.pointer(&finger(2, 40., Phase::Down));
+    s.pointer(&finger(1, 10., Phase::Cancel));
+    assert_eq!(said(&mut s), ["held"]);
+    s.pointer(&finger(2, 40., Phase::Up));
+    assert_eq!(said(&mut s), ["rest"]);
+}
+
+/// An input that holds the camera opens nothing at 1.5, neither then nor
+/// at its lift: a touchpad's pinch past the limit and back in one gesture
+/// ends at rest with the scale it has, and the program decides.
+#[test]
+fn a_held_zoom_opens_nothing_at_the_limit() {
+    let pinch = |phase, scale| PinchInput {
+        phase,
+        x: 10.,
+        y: 10.,
+        scale,
+        ..Default::default()
+    };
+    let mut s = camera_stage();
+    assert!(s.pinch(&pinch(PinchPhase::Begin, 1.)).is_none());
+    assert_eq!(said(&mut s), ["held"]);
+    assert!(s.pinch(&pinch(PinchPhase::Update, 2.)).is_none());
+    assert_eq!(s.plan.camera.unwrap()[2], 1.5);
+    assert!(s.pinch(&pinch(PinchPhase::Update, 1.2)).is_none());
+    assert!(s.pinch(&pinch(PinchPhase::End, 1.2)).is_none());
+    assert_eq!(said(&mut s), ["rest"]);
+    assert!((s.plan.camera.unwrap()[2] - 1.2).abs() < 1e-4);
+    assert!(s.pending.is_empty());
+
+    // Cancelled, it is where it began, and says cut.
+    let mut s = camera_stage();
+    s.pinch(&pinch(PinchPhase::Begin, 1.));
+    s.pinch(&pinch(PinchPhase::Update, 1.3));
+    s.pinch(&pinch(PinchPhase::Cancel, 1.3));
+    assert_eq!(said(&mut s), ["held", "rest+cut"]);
+    assert_eq!(s.plan.camera.unwrap()[2], 1.);
+
+    // Fingers on the screen, and Ctrl with a touchpad's direct scroll.
+    let mut s = camera_stage();
+    s.pointer(&finger(1, 10., Phase::Down));
+    s.pointer(&finger(2, 20., Phase::Down));
+    assert!(s.pointer(&finger(2, 45., Phase::Move)).is_none());
+    assert_eq!(s.plan.camera.unwrap()[2], 1.5);
+    assert!(s.pointer(&finger(2, 45., Phase::Up)).is_none());
+    assert!(s.pointer(&finger(1, 10., Phase::Up)).is_none());
+    assert_eq!(said(&mut s), ["held", "rest"]);
+    assert!(s.pending.is_empty());
+    let mut s = camera_stage();
+    let mut ctrl = pad(ScrollPhase::Begin);
+    ctrl.mods.ctrl = true;
+    s.wheel(&ctrl, (0., 0.), false);
+    ctrl.phase = ScrollPhase::Update;
+    assert!(s.wheel(&ctrl, (0., -130.), false).is_none());
+    assert_eq!(s.plan.camera.unwrap()[2], 1.5);
+    ctrl.phase = ScrollPhase::End;
+    assert!(s.wheel(&ctrl, (0., 0.), false).is_none());
+    assert_eq!(said(&mut s), ["held", "rest"]);
+    assert!(s.pending.is_empty());
+}
+
+/// A wheel's notch has no phase: its reports leave it out, and it opens
+/// what it reaches at 1.5 at once, as before. While a finger holds the
+/// camera it does nothing. One that ends a coast says `rest` first.
+#[test]
+fn a_wheels_notch_has_no_phase() {
+    let notch = ScrollInput {
+        x: 10.,
+        y: 10.,
+        ..Default::default()
+    };
+    let mut s = camera_stage();
+    assert!(s.wheel(&notch, (0., -12.), false).is_none());
+    assert!(said(&mut s).is_empty());
+    assert_eq!(moved(&mut s).as_deref(), Some("-"));
+    let out = s.wheel(&notch, (0., -130.), false);
+    assert_eq!(out.map(|o| o.action), Some("open".to_owned()));
+    assert!(said(&mut s).is_empty());
+
+    let mut s = camera_stage();
+    s.pointer(&finger(1, 10., Phase::Down));
+    assert!(s.wheel(&notch, (0., -130.), false).is_none());
+    assert_eq!(s.plan.camera.unwrap()[2], 1.);
+    assert_eq!(said(&mut s), ["held"]);
+
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    s.pointer(&pointer(30., Phase::Move));
+    s.pointer(&pointer(30., Phase::Up));
+    assert_eq!(said(&mut s), ["held", "coast"]);
+    s.wheel(&notch, (0., -12.), false);
+    assert_eq!(said(&mut s), ["rest"]);
+    assert!(s.plan.camera.unwrap()[2] > 1.);
+    assert_eq!(moved(&mut s).as_deref(), Some("-"));
+}
+
+/// A touchpad's direct scroll holds the camera from its begin to its end.
+/// Where the platform sends momentum after it, the end waits a moment for
+/// that: `coast` or `rest`, never both.
+#[test]
+fn a_direct_scroll_holds_and_its_momentum_coasts() {
+    let frame = Duration::from_millis(16);
+    // No momentum on this platform: rest at the end.
+    let mut s = camera_stage();
+    s.wheel(&pad(ScrollPhase::Begin), (0., 0.), false);
+    assert_eq!(said(&mut s), ["held"]);
+    s.wheel(&pad(ScrollPhase::Update), (5., 0.), false);
+    assert_eq!(s.plan.camera.unwrap()[0], -5.);
+    assert_eq!(moved(&mut s).as_deref(), Some("held"));
+    s.wheel(&pad(ScrollPhase::End), (0., 0.), false);
+    assert_eq!(said(&mut s), ["rest"]);
+
+    // Momentum comes, and its end is told.
+    let mut s = camera_stage();
+    s.flings = true;
+    s.wheel(&pad(ScrollPhase::Begin), (0., 0.), false);
+    s.wheel(&pad(ScrollPhase::Update), (5., 0.), false);
+    s.wheel(&pad(ScrollPhase::End), (0., 0.), false);
+    assert_eq!(said(&mut s), ["held"]);
+    s.wheel(&pad(ScrollPhase::Momentum), (5., 0.), false);
+    assert_eq!(said(&mut s), ["coast"]);
+    assert_eq!(s.plan.camera.unwrap()[0], -10.);
+    s.wheel(&pad(ScrollPhase::Momentum), (5., 0.), false);
+    assert!(said(&mut s).is_empty());
+    s.wheel(&pad(ScrollPhase::MomentumEnd), (0., 0.), false);
+    assert_eq!(said(&mut s), ["rest"]);
+
+    // None comes: rest after the wait.
+    let mut s = camera_stage();
+    s.flings = true;
+    s.wheel(&pad(ScrollPhase::Begin), (0., 0.), false);
+    s.wheel(&pad(ScrollPhase::End), (0., 0.), false);
+    assert_eq!(said(&mut s), ["held"]);
+    let now = Instant::now();
+    s.advance(now, frame, false);
+    assert!(said(&mut s).is_empty());
+    s.advance(now + Duration::from_millis(60), frame, false);
+    assert_eq!(said(&mut s), ["rest"]);
+
+    // An embedder that never says the momentum's end: a pause is its end.
+    let mut s = camera_stage();
+    s.flings = true;
+    s.wheel(&pad(ScrollPhase::Begin), (0., 0.), false);
+    s.wheel(&pad(ScrollPhase::End), (0., 0.), false);
+    s.wheel(&pad(ScrollPhase::Momentum), (5., 0.), false);
+    assert_eq!(said(&mut s), ["held", "coast"]);
+    let now = Instant::now();
+    s.advance(now + Duration::from_millis(60), frame, false);
+    assert!(said(&mut s).is_empty());
+    s.advance(now + Duration::from_millis(120), frame, false);
+    assert_eq!(said(&mut s), ["rest"]);
+
+    // Cancelled, it rests with cut, and waits for nothing.
+    let mut s = camera_stage();
+    s.flings = true;
+    s.wheel(&pad(ScrollPhase::Begin), (0., 0.), false);
+    s.wheel(&pad(ScrollPhase::End), (0., 0.), true);
+    assert_eq!(said(&mut s), ["held", "rest+cut"]);
+
+    // A plan ends it, and the rest of it brings nothing.
+    let mut s = camera_stage();
+    s.flings = true;
+    s.wheel(&pad(ScrollPhase::Begin), (0., 0.), false);
+    assert_eq!(said(&mut s), ["held"]);
+    s.install(camera_plan(2), false, [0, 0, 10, 4]);
+    s.wheel(&pad(ScrollPhase::Update), (5., 0.), false);
+    s.wheel(&pad(ScrollPhase::End), (0., 0.), false);
+    s.wheel(&pad(ScrollPhase::Momentum), (5., 0.), false);
+    assert!(said(&mut s).is_empty());
+    assert_eq!(s.plan.camera.unwrap()[0], 0.);
+    s.wheel(&pad(ScrollPhase::Begin), (0., 0.), false);
+    assert_eq!(said(&mut s), ["held"]);
+
+    // A terminal that guesses the begin from a pause and tells no stop:
+    // the scroll is a wheel's, without a phase, and zooms as one.
+    let mut s = camera_stage();
+    s.stops = false;
+    s.wheel(&pad(ScrollPhase::Begin), (0., 0.), false);
+    s.wheel(&pad(ScrollPhase::Update), (5., 0.), false);
+    assert!(said(&mut s).is_empty());
+    assert_eq!(moved(&mut s).as_deref(), Some("-"));
+    let mut ctrl = pad(ScrollPhase::Update);
+    ctrl.mods.ctrl = true;
+    let out = s.wheel(&ctrl, (0., -130.), false);
+    assert_eq!(out.map(|o| o.action), Some("open".to_owned()));
+}
+
+/// A stage that nobody draws makes no frame, and its program still hears
+/// that the camera came to rest: the clock alone ends the coast, where it
+/// would have ended.
+#[test]
+fn a_coast_that_nobody_draws_still_comes_to_rest() {
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    s.pointer(&pointer(30., Phase::Move));
+    s.pointer(&pointer(30., Phase::Up));
+    assert_eq!(said(&mut s), ["held", "coast"]);
+    let now = Instant::now();
+    assert_eq!(s.phase_due(now), Some(now));
+    s.settle_unseen(now);
+    assert_eq!(said(&mut s), ["rest"]);
+    assert!(s.plan.camera.unwrap()[0] > 100.);
+    assert_eq!(s.phase_due(now), None);
+}
+
+/// What has the camera comes back from the input's own call and not with a
+/// frame: a window that is hidden draws nothing, and its program still
+/// hears of the lift. A coast there ends by the clock, which the host says
+/// is due, and the render that follows hands the `rest` over.
+#[test]
+fn the_input_call_hands_the_phase_back_and_a_hidden_stage_comes_to_rest() {
+    let mut h = host();
+    sources(&mut h);
+    let world = json!({"id":"a","src":"ink","r":[0,0,50,30],"world":true,"hit":{"tap":"open"}});
+    let plan = json!({"rev":1,"camera":[0,0,1],"views":[world]});
+    send(&mut h, &STAGE, &body(&plan));
+    h.set_zones(false, true);
+    h.render_dirty(&mut |_, _, _| {});
+    h.take_events();
+    h.set_seen("stage", false);
+    let phases = |fx: Vec<Effect>| fx.into_iter().map(phase_of).collect::<Vec<_>>();
+    // The window loses the focus while a button holds the camera: cut,
+    // and the button brings nothing more. At rest it says nothing.
+    let out = h.input(Some("stage"), &pointer(10., Phase::Down));
+    assert_eq!(phases(out.effects), ["held"]);
+    assert_eq!(phases(h.cancel_cells_input()), ["rest+cut"]);
+    assert!(h.cancel_cells_input().is_empty());
+    let out = h.input(Some("stage"), &pointer(40., Phase::Move));
+    assert!(out.effects.is_empty());
+    let out = h.input(Some("stage"), &pointer(40., Phase::Up));
+    assert!(out.effects.is_empty());
+
+    let out = h.input(Some("stage"), &pointer(10., Phase::Down));
+    assert_eq!(phases(out.effects), ["held"]);
+    let out = h.input(Some("stage"), &pointer(30., Phase::Move));
+    assert!(out.effects.is_empty());
+    let out = h.input(Some("stage"), &pointer(30., Phase::Up));
+    assert_eq!(phases(out.effects), ["coast"]);
+    assert!(h.has_dirty(), "the coast's end is due");
+    h.render_dirty(&mut |_, _, _| {});
+    assert_eq!(phases(h.take_events()), ["rest"]);
+    assert!(h.motion_due(Instant::now()).is_none());
+
+    // A pinch's and a scroll's calls hand theirs back the same way.
+    let pinch = |phase| PinchInput {
+        phase,
+        x: 10.,
+        y: 10.,
+        scale: 1.,
+        ..Default::default()
+    };
+    let out = h.pinch("stage", &pinch(PinchPhase::Begin));
+    assert_eq!(phases(out.effects), ["held"]);
+    let out = h.pinch("stage", &pinch(PinchPhase::Cancel));
+    assert_eq!(phases(out.effects), ["rest+cut"]);
+    let out = h.scroll("stage", &pad(ScrollPhase::Begin));
+    assert_eq!(phases(out.effects), ["held"]);
+    let cut = crate::CellsInput {
+        cancel: true,
+        ..Default::default()
+    };
+    let out = h.scroll_cells("stage", &pad(ScrollPhase::End), &cut);
+    assert_eq!(phases(out.effects), ["rest+cut"]);
+
+    // A scroll that ends where the pointer is by now, over the cells, is
+    // the stage's all the same; one that begins there without the end of
+    // the stage's is a scroll that nobody saw end.
+    let out = h.scroll("stage", &pad(ScrollPhase::Begin));
+    assert_eq!(phases(out.effects), ["held"]);
+    let out = h.scroll("", &pad(ScrollPhase::End));
+    assert_eq!(phases(out.effects), ["rest"]);
+    let out = h.scroll("stage", &pad(ScrollPhase::Begin));
+    assert_eq!(phases(out.effects), ["held"]);
+    let out = h.scroll("", &pad(ScrollPhase::Begin));
+    assert_eq!(phases(out.effects), ["rest+cut"]);
+    assert!(h.scroll("", &pad(ScrollPhase::End)).effects.is_empty());
+}
+
+/// The report as hotty's vectors have it: `phase` beside the revision and
+/// the camera, `cut` only where the input was cancelled, and neither after
+/// a wheel.
+#[test]
+fn a_camera_report_is_as_the_vectors_have_it() {
+    let keys = |v: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let x = |v: &Value| v["camera"][0].as_f64().unwrap();
+    let mut s = camera_stage();
+    s.pointer(&pointer(10., Phase::Down));
+    s.pointer(&pointer(30., Phase::Move));
+    slow();
+    s.pointer(&pointer(30., Phase::Up));
+    s.pointer(&pointer(30., Phase::Down));
+    s.pointer(&pointer(30., Phase::Cancel));
+    let got: Vec<Value> = s.effects("stage", None).into_iter().map(detail).collect();
+    assert_eq!(got.len(), 4, "{got:?}");
+    // held where it was pressed, before anything moved.
+    assert_eq!(keys(&got[0]), ["camera", "phase", "rev"]);
+    assert_eq!((got[0]["rev"].as_i64(), x(&got[0])), (Some(1), 0.));
+    assert_eq!(got[0]["phase"], "held");
+    // rest where it was let go: no `cut`.
+    assert_eq!(keys(&got[1]), ["camera", "phase", "rev"]);
+    assert_eq!((got[1]["phase"].as_str(), x(&got[1])), (Some("rest"), 20.));
+    assert_eq!(keys(&got[3]), ["camera", "cut", "phase", "rev"]);
+    assert_eq!(got[3]["cut"], true);
+    let notch = ScrollInput {
+        x: 10.,
+        y: 10.,
+        ..Default::default()
+    };
+    s.wheel(&notch, (0., -12.), false);
+    let now = Instant::now();
+    s.advance(now, Duration::from_millis(16), false);
+    let e = s.camera_moved("stage", now + Duration::from_millis(121));
+    assert_eq!(keys(&detail(e.unwrap())), ["camera", "rev"]);
 }

@@ -196,8 +196,15 @@ pub enum Detail {
         drop: String,
         camera: [f64; 3],
     },
-    /// `camera` (§9.12): where the user took a stage's camera.
-    Camera { rev: i64, camera: [f64; 3] },
+    /// `camera` (§9.12): where the user took a stage's camera, and what
+    /// has it. No `phase` after a wheel, whose stop nobody can tell; `cut`
+    /// at a rest that a cancelled input left.
+    Camera {
+        rev: i64,
+        camera: [f64; 3],
+        phase: Option<&'static str>,
+        cut: bool,
+    },
     /// `landed`: a stage rests in the pose of the plan `rev`.
     Landed { rev: i64 },
     /// `caps` (§9): the capabilities that changed, as the capabilities
@@ -501,9 +508,16 @@ pub fn event(
             e.drop = Some(drop.clone());
             e.camera = Some(*camera);
         }
-        Detail::Camera { rev, camera } => {
+        Detail::Camera {
+            rev,
+            camera,
+            phase,
+            cut,
+        } => {
             e.rev = Some(*rev);
             e.camera = Some(*camera);
+            e.phase = phase.map(str::to_owned);
+            e.cut = *cut;
         }
         Detail::Landed { rev } => e.rev = Some(*rev),
         Detail::Caps(c) => e.changed = Some(c.clone()),

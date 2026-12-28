@@ -26,6 +26,8 @@ pub(super) struct Drag {
     /// The button that began it, as the DOM numbers it. Any that a stage
     /// takes moves it, and only the primary's click is a tap (SPEC §9).
     button: u32,
+    /// The finger whose it is; none for a mouse's or a pen's.
+    finger: Option<u64>,
 }
 pub(super) struct Wheel {
     action: String,
@@ -40,7 +42,52 @@ pub(super) struct Pinch {
     span: f32,
     camera: Option<[f32; 3]>,
     progress: f32,
+    /// Two fingers on the screen make it, not a touchpad.
+    fingers: bool,
 }
+/// What has a stage's camera (`phase`, SPEC §9.12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Had {
+    /// Neither an input nor the camera's own way.
+    #[default]
+    Rest,
+    /// An input that can move it is down on the stage: a finger, a button,
+    /// or a touchpad's direct scroll or pinch.
+    Held,
+    /// It was let go and moves on by itself.
+    Coast,
+}
+impl Had {
+    fn name(self) -> &'static str {
+        match self {
+            Had::Rest => "rest",
+            Had::Held => "held",
+            Had::Coast => "coast",
+        }
+    }
+}
+/// What was down when a new plan or a committed action ended the input: it
+/// moves nothing and brings no report until it is up. What comes down after
+/// that is a new input, though one of these still rests on the glass.
+#[derive(Default)]
+pub(super) struct Dead {
+    fingers: std::collections::BTreeSet<u64>,
+    button: bool,
+    scroll: bool,
+    pinch: bool,
+}
+/// The platform's momentum after a touchpad's direct scroll.
+pub(super) enum Momentum {
+    /// The scroll ended, and until then its first momentum may still come:
+    /// the camera is held as it was told, and is at rest if none comes.
+    Awaited(Instant),
+    /// It runs, and has stopped if no more of it comes until then.
+    Running(Instant),
+}
+/// How long a direct scroll's end waits for the momentum's first event,
+/// and after which pause a momentum that nobody ended is over.
+const MOMENTUM_WAIT: Duration = Duration::from_millis(50);
+const MOMENTUM_PAUSE: Duration = Duration::from_millis(100);
 /// An action the user committed to, for the program.
 pub(crate) struct Outcome {
     rev: i64,
@@ -50,9 +97,151 @@ pub(crate) struct Outcome {
     pub(super) action: String,
 }
 impl Stage {
-    /// The `motion` event of an action.
-    pub(crate) fn effects(&self, name: &str, result: Option<Outcome>) -> Vec<Effect> {
-        let Some(o) = result else { return vec![] };
+    /// What has the camera now.
+    fn has(&self) -> Had {
+        if self.plan.camera.is_none() {
+            return Had::Rest;
+        }
+        let fingers = self.touching && !self.fingers.is_empty();
+        let awaited = matches!(self.momentum, Some(Momentum::Awaited(_)));
+        if self.drag.is_some() || self.pinch.is_some() || self.scrolling || fingers || awaited {
+            Had::Held
+        } else if self.coast.is_some() || self.momentum.is_some() {
+            Had::Coast
+        } else {
+            Had::Rest
+        }
+    }
+    /// Tells the program what has the camera, if that is not what it was
+    /// told last: at once, with the camera as it is, and in place of a
+    /// report that waits. `cut`: at rest because the input was cancelled.
+    pub(super) fn tell(&mut self, cut: bool) {
+        let has = self.has();
+        let Some(camera) = self.plan.camera else {
+            self.told = Had::Rest;
+            return;
+        };
+        if has == self.told {
+            return;
+        }
+        self.told = has;
+        self.camera_due = None;
+        self.camera_sent = Some(camera);
+        self.notched = false;
+        self.said.push(Event {
+            kind: "camera",
+            target: String::new(),
+            detail: Some(Detail::Camera {
+                rev: self.plan.rev,
+                camera: camera.map(float),
+                phase: Some(has.name()),
+                cut: cut && has == Had::Rest,
+            }),
+        });
+    }
+    /// A new plan or a committed action ends what the user does with the
+    /// camera: it is at rest, no report says so, and what is down brings
+    /// nothing more (SPEC §9.12).
+    pub(super) fn kill(&mut self) {
+        self.bury();
+        self.drag = None;
+        self.pinch = None;
+        self.coast = None;
+        self.momentum = None;
+        self.told = Had::Rest;
+    }
+    /// What is down brings nothing more until it is up.
+    fn bury(&mut self) {
+        self.dead.fingers.extend(self.fingers.keys().copied());
+        self.dead.button |= self.drag.as_ref().is_some_and(|d| d.finger.is_none());
+        self.dead.scroll |= self.scrolling || self.momentum.is_some();
+        self.dead.pinch |= self.pinch.as_ref().is_some_and(|g| !g.fingers);
+        self.fingers.clear();
+        self.scrolling = false;
+        self.touching = false;
+    }
+    /// The window lost the focus, or the host ended the input itself: what
+    /// holds the camera is cancelled there, and the report says `cut`. A
+    /// camera that was let go moves on.
+    pub(crate) fn cut(&mut self) {
+        let fingers = self.touching && !self.fingers.is_empty();
+        if self.plan.camera.is_none()
+            || !(self.drag.is_some() || self.pinch.is_some() || self.scrolling || fingers)
+        {
+            return;
+        }
+        self.bury();
+        if self.pinch.is_some() {
+            self.end_pinch(true);
+        } else if self.drag.is_some() {
+            self.rollback();
+        }
+        self.momentum = None;
+        self.tell(true);
+    }
+    /// The scroll that holds this camera, or its momentum, began anew,
+    /// ended or stopped over something else than this stage, where the
+    /// pointer is by now. An end is the fingers' lift, and a new begin
+    /// without one is a scroll whose end the host never heard: cut.
+    pub(crate) fn scroll_elsewhere(&mut self, phase: ScrollPhase, cancel: bool) {
+        let held = std::mem::take(&mut self.scrolling);
+        if phase != ScrollPhase::End {
+            self.dead.scroll = false;
+        }
+        if !held && self.momentum.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        match phase {
+            ScrollPhase::End if held => {
+                self.momentum =
+                    (!cancel && self.flings).then(|| Momentum::Awaited(now + MOMENTUM_WAIT));
+                self.momentum_due(now);
+                self.tell(cancel);
+            }
+            ScrollPhase::End => {}
+            _ => {
+                self.momentum = None;
+                self.tell(held);
+            }
+        }
+    }
+    /// What the clock alone does to a camera that nobody draws: a coast is
+    /// over where it would have come to rest, and so is a momentum that
+    /// stopped coming.
+    pub(super) fn settle_unseen(&mut self, now: Instant) {
+        if let Some((_, [vx, vy])) = self.coast.take() {
+            self.pan(vx * 0.275, vy * 0.275);
+        }
+        self.momentum_due(now);
+        self.tell(false);
+    }
+    /// When the clock alone changes what has the camera.
+    pub(super) fn phase_due(&self, now: Instant) -> Option<Instant> {
+        match self.momentum {
+            Some(Momentum::Awaited(t) | Momentum::Running(t)) => Some(t),
+            None => self.coast.map(|_| now),
+        }
+    }
+    /// A momentum that was awaited did not come, or one that ran stopped.
+    fn momentum_due(&mut self, now: Instant) {
+        if let Some(Momentum::Awaited(t) | Momentum::Running(t)) = self.momentum {
+            if now >= t {
+                self.momentum = None;
+            } else {
+                self.due = Some(self.due.map_or(t, |d| d.min(t)));
+            }
+        }
+    }
+    /// The reports of what has the camera that wait, and the `motion`
+    /// event of an action.
+    pub(crate) fn effects(&mut self, name: &str, result: Option<Outcome>) -> Vec<Effect> {
+        let mut out: Vec<_> = self
+            .said
+            .drain(..)
+            .map(|e| Effect::Reply(e.encode(name)))
+            .collect();
+        let Some(o) = result else { return out };
         let e = Event {
             kind: "motion",
             target: o.action,
@@ -63,7 +252,8 @@ impl Stage {
                 camera: o.camera.map(float),
             }),
         };
-        vec![Effect::Reply(e.encode(name))]
+        out.push(Effect::Reply(e.encode(name)));
+        out
     }
     /// The `camera` event that is due at `now`, if one is.
     pub(super) fn camera_moved(&mut self, name: &str, now: Instant) -> Option<Effect> {
@@ -76,6 +266,8 @@ impl Stage {
             detail: Some(Detail::Camera {
                 rev: self.plan.rev,
                 camera: self.plan.camera?.map(float),
+                phase: (!std::mem::take(&mut self.notched)).then(|| self.told.name()),
+                cut: false,
             }),
         };
         Some(Effect::Reply(e.encode(name)))
@@ -106,6 +298,7 @@ impl Stage {
         if action.is_empty() {
             return None;
         }
+        self.kill();
         self.pending.clone_from(&action);
         if let Some(route) = self.plan.routes.get(&action) {
             let to = self.project(&route.views, route.camera);
@@ -158,6 +351,7 @@ impl Stage {
             self.coast = (vx.hypot(vy) * decay > 25.).then_some((now, [vx * decay, vy * decay]));
             self.due = self.coast.map(|_| now + interval);
         }
+        self.momentum_due(now);
         if let Some(w) = &self.wheel {
             self.due = Some(self.due.map_or(w.rest, |t| t.min(w.rest)));
         }
@@ -174,7 +368,10 @@ impl Stage {
             }
         }
     }
-    fn zoom(&mut self, old: [f32; 3], p: Point, at: Point, k: f32) -> Option<Outcome> {
+    /// `acts`: a wheel's notch zooms, which opens what it reaches at 1.5.
+    /// An input that holds the camera opens nothing, then or at its lift:
+    /// the program decides at the lift, whose report has the scale.
+    fn zoom(&mut self, old: [f32; 3], p: Point, at: Point, k: f32, acts: bool) -> Option<Outcome> {
         let growing = k > old[2];
         let k = k.clamp(0.035, 1.5);
         let [x, y, z] = old;
@@ -186,7 +383,8 @@ impl Stage {
         self.pose = self.base();
         self.flight = None;
         self.wake();
-        if k >= 1.5
+        if acts
+            && k >= 1.5
             && growing
             && let Some(view) = self.hit(at)
             && view.world
@@ -256,7 +454,7 @@ impl Stage {
         let g = self.pinch.as_mut()?;
         if let Some(camera) = g.camera {
             let origin = g.origin;
-            return self.zoom(camera, origin, at, camera[2] * ratio);
+            return self.zoom(camera, origin, at, camera[2] * ratio, false);
         }
         let p = ((1. - ratio) / 0.52).clamp(0., 1.);
         g.progress = p;
@@ -276,8 +474,27 @@ impl Stage {
         }
         None
     }
+    /// A touchpad's pinch.
     pub(crate) fn pinch(&mut self, p: &PinchInput) -> Option<Outcome> {
+        let held = self.has() == Had::Held;
+        let out = self.pinched(p);
+        self.tell(held && p.phase == PinchPhase::Cancel);
+        out
+    }
+    fn pinched(&mut self, p: &PinchInput) -> Option<Outcome> {
+        let ends = matches!(p.phase, PinchPhase::End | PinchPhase::Cancel);
+        if self.dead.pinch {
+            if p.phase != PinchPhase::Begin {
+                self.dead.pinch = !ends;
+                return None;
+            }
+            self.dead.pinch = false;
+        }
         if !self.pending.is_empty() || self.steer.is_some() {
+            // Its end is its end, though the stage takes nothing now.
+            if ends && self.pinch.as_ref().is_some_and(|g| !g.fingers) {
+                self.pinch = None;
+            }
             return None;
         }
         let at = [p.x / self.scale, p.y / self.scale];
@@ -286,14 +503,14 @@ impl Stage {
         }
         match p.phase {
             PinchPhase::Begin => {
-                self.start_pinch(at, 1.);
+                self.start_pinch(at, 1., false);
                 None
             }
             PinchPhase::Update => self.magnify(at, p.scale as f32),
             PinchPhase::End | PinchPhase::Cancel => self.end_pinch(p.phase == PinchPhase::Cancel),
         }
     }
-    fn start_pinch(&mut self, at: Point, span: f32) {
+    fn start_pinch(&mut self, at: Point, span: f32, fingers: bool) {
         self.drag = None;
         self.scrubbed = None;
         self.flight = None;
@@ -306,26 +523,72 @@ impl Stage {
             span: span.max(1.),
             camera: self.plan.camera,
             progress: 0.,
+            fingers,
         });
     }
+    /// A button's or a finger's press, move and end.
     pub(crate) fn pointer(&mut self, p: &PointerInput) -> Option<Outcome> {
+        let held = self.has() == Had::Held;
+        let out = self.pointed(p);
+        self.tell(held && p.phase == Phase::Cancel);
+        out
+    }
+    fn pointed(&mut self, p: &PointerInput) -> Option<Outcome> {
         let at = [p.x / self.scale, p.y / self.scale];
-        if !self.pending.is_empty() || self.steer.is_some() || !at.into_iter().all(bounded) {
+        let touch = p.device == Device::Touch;
+        let ends = matches!(p.phase, Phase::Up | Phase::Cancel);
+        let known = at.into_iter().all(bounded);
+        if touch && self.dead.fingers.contains(&p.id) {
+            if ends {
+                self.dead.fingers.remove(&p.id);
+            }
             return None;
         }
-        let now = Instant::now();
-        if p.device == Device::Touch {
+        if !touch && self.dead.button {
             match p.phase {
-                Phase::Down | Phase::Move => {
+                Phase::Move => return None,
+                Phase::Up | Phase::Cancel => {
+                    self.dead.button = false;
+                    return None;
+                }
+                Phase::Down => self.dead.button = false,
+                _ => {}
+            }
+        }
+        // The fingers that are down, also while the stage takes nothing: a
+        // plan that comes then ends them with the rest.
+        if touch {
+            match p.phase {
+                Phase::Down | Phase::Move if known => {
                     self.fingers.insert(p.id, at);
                 }
                 Phase::Cancel | Phase::Up => {
                     self.fingers.remove(&p.id);
-                    if self.pinch.is_some() {
-                        return self.end_pinch(p.phase == Phase::Cancel);
-                    }
+                    self.touching &= !self.fingers.is_empty();
                 }
                 _ => {}
+            }
+        }
+        if !self.pending.is_empty() || self.steer.is_some() || !known {
+            // Its end is its end, though the stage takes nothing now.
+            if ends {
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|d| d.finger == touch.then_some(p.id))
+                {
+                    self.drag = None;
+                }
+                if touch && self.pinch.as_ref().is_some_and(|g| g.fingers) {
+                    self.pinch = None;
+                }
+            }
+            return None;
+        }
+        let now = Instant::now();
+        if touch {
+            if ends && self.pinch.is_some() {
+                return self.end_pinch(p.phase == Phase::Cancel);
             }
             if self.fingers.len() >= 2 {
                 let mut all = self.fingers.values();
@@ -336,7 +599,8 @@ impl Stage {
                 if let Some(g) = &self.pinch {
                     return self.magnify(center, span / g.span);
                 }
-                self.start_pinch(center, span);
+                self.start_pinch(center, span, true);
+                self.touching = true;
                 return None;
             }
         }
@@ -374,7 +638,9 @@ impl Stage {
                     can_sort,
                     caught,
                     button: p.button,
+                    finger: touch.then_some(p.id),
                 });
+                self.touching |= touch;
             }
             Phase::Hold => {
                 if let Some(d) = &mut self.drag
@@ -520,21 +786,77 @@ impl Stage {
         }
     }
 
-    pub(crate) fn wheel(&mut self, w: &ScrollInput, delta: (f64, f64)) -> Option<Outcome> {
+    /// A wheel's notch, or a step of a touchpad's scroll. `cancel`: the
+    /// platform cancelled the scroll, with its end.
+    pub(crate) fn wheel(
+        &mut self,
+        w: &ScrollInput,
+        delta: (f64, f64),
+        cancel: bool,
+    ) -> Option<Outcome> {
+        let held = self.has() == Had::Held;
+        let out = self.wheeled(w, delta, cancel);
+        self.tell(held && cancel);
+        out
+    }
+    fn wheeled(&mut self, w: &ScrollInput, delta: (f64, f64), cancel: bool) -> Option<Outcome> {
         let now = Instant::now();
+        let fresh = matches!(w.phase, ScrollPhase::None | ScrollPhase::Begin);
+        if std::mem::replace(&mut self.dead.scroll, false) && !fresh {
+            // The rest of a scroll that a plan ended, to the end of its
+            // momentum.
+            self.dead.scroll = w.phase != ScrollPhase::MomentumEnd;
+            return None;
+        }
         let pt = [w.x / self.scale, w.y / self.scale];
         let (mut dx, mut dy) = (delta.0 as f32, delta.1 as f32);
         if dx == 0. && w.mods.shift {
             dx = dy;
             dy = 0.;
         }
-        if ![dx, dy, pt[0], pt[1]].into_iter().all(bounded) || !self.pending.is_empty() {
+        let taken = self.pending.is_empty()
+            && self.drag.is_none()
+            && self.pinch.is_none()
+            && self.steer.is_none();
+        // What has the camera, also where the stage takes nothing now: a
+        // scroll's end is its end.
+        let held = self.scrolling;
+        match w.phase {
+            ScrollPhase::Begin => {
+                self.momentum = None;
+                self.scrolling = taken && self.stops && self.plan.camera.is_some();
+            }
+            ScrollPhase::End => {
+                self.scrolling = false;
+                self.momentum = (held && !cancel && self.flings)
+                    .then(|| Momentum::Awaited(now + MOMENTUM_WAIT));
+                self.momentum_due(now);
+            }
+            ScrollPhase::Momentum if self.momentum.is_some() => {
+                self.momentum = Some(Momentum::Running(now + MOMENTUM_PAUSE));
+                self.momentum_due(now);
+            }
+            ScrollPhase::MomentumEnd => {
+                self.momentum = None;
+                return None;
+            }
+            _ => {}
+        }
+        if ![dx, dy, pt[0], pt[1]].into_iter().all(bounded) || !taken {
             return None;
         }
-        if self.drag.is_some() || self.pinch.is_some() || self.steer.is_some() {
+        // A scroll that says where it begins and ends holds the camera,
+        // and so does the momentum that the platform sends after it. Any
+        // other is a wheel, whose stop nobody can tell.
+        let phased = held || self.scrolling || self.momentum.is_some();
+        if !phased && self.has() == Had::Held {
+            // A wheel does nothing while a finger holds the camera.
             return None;
         }
-        self.coast = None;
+        if self.coast.take().is_some() {
+            // What ends a coast says so before it moves anything.
+            self.tell(false);
+        }
         if self.wheel_until.is_some_and(|t| t > now) && w.phase != ScrollPhase::Begin {
             self.wheel_until = Some(now + Duration::from_millis(150));
             return None;
@@ -545,13 +867,16 @@ impl Stage {
                     return None;
                 }
                 let rate = if w.precise { 0.009 } else { 0.0095 };
-                let output = self.zoom(c, pt, pt, c[2] * (-dy * rate).exp());
+                let acts = !phased;
+                let output = self.zoom(c, pt, pt, c[2] * (-dy * rate).exp(), acts);
                 if output.is_some() {
                     self.wheel_until = Some(now + Duration::from_millis(240));
                 }
+                self.notched |= !phased && output.is_none();
                 return output;
             }
             self.pan(-dx, -dy);
+            self.notched |= !phased && (dx != 0. || dy != 0.);
             return None;
         }
         if let Some(burst) = self.wheel.as_mut() {
@@ -595,7 +920,7 @@ impl Stage {
                     rest: now,
                     threshold,
                 });
-                return self.wheel(w, delta);
+                return self.wheeled(w, delta, cancel);
             }
             self.wheel_until = Some(now + Duration::from_millis(150));
             return self.activate(action, [-dx, -dy], String::new());

@@ -1289,6 +1289,8 @@ pub const HOTTY_SCROLL_BEGIN: u32 = 1;
 pub const HOTTY_SCROLL_UPDATE: u32 = 2;
 pub const HOTTY_SCROLL_END: u32 = 3;
 pub const HOTTY_SCROLL_MOMENTUM: u32 = 4;
+/// The platform's momentum is over or was cancelled: no scroll.
+pub const HOTTY_SCROLL_MOMENTUM_END: u32 = 5;
 
 /// A scroll: see `hotty_host_scroll` and include/hotty_blitz.h.
 #[repr(C)]
@@ -1402,6 +1404,7 @@ unsafe fn scroll_with(
             HOTTY_SCROLL_UPDATE => ScrollPhase::Update,
             HOTTY_SCROLL_END => ScrollPhase::End,
             HOTTY_SCROLL_MOMENTUM => ScrollPhase::Momentum,
+            HOTTY_SCROLL_MOMENTUM_END => ScrollPhase::MomentumEnd,
             _ => ScrollPhase::None,
         },
         velocity: (w.vx, w.vy),
@@ -2005,7 +2008,8 @@ pub unsafe extern "C" fn hotty_host_set_zones(h: *mut HottyHost, on: bool, padsw
 
 /// The terminal's window lost focus: a swipe or a gesture a zone holds
 /// ends with `cut`, its events to `fx`, and the rest of what the zones
-/// hold goes nowhere (SPEC §9.13).
+/// hold goes nowhere (SPEC §9.13). An input that holds a stage's camera
+/// ends the same way: at rest, with `cut` in its report (§9.12).
 ///
 /// # Safety
 /// `h` must be valid; `fx` may be null.

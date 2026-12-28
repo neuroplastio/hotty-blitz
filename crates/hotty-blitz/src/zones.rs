@@ -26,6 +26,10 @@ pub(crate) struct Zones {
     pub on: bool,
     /// And tells a direct touchpad scroll's begin and stop: `padswipe`.
     pub padswipe: bool,
+    /// The terminal tells a direct touchpad scroll's begin and stop,
+    /// whether it offers zones or not: such a scroll holds a stage's
+    /// camera (SPEC §9.12).
+    pub pad_stops: bool,
     /// The main screen's list and the alternate screen's.
     pub lists: [Vec<hotty::Zone>; 2],
     /// The swipe under way.
@@ -165,6 +169,11 @@ impl Host {
     /// a touchpad swipes (`padswipe`). A program has them only after a
     /// query answered in 0.13; a program that asked hears `caps`. Turning
     /// them off ends what they hold.
+    ///
+    /// Where it tells the begin and the stop, with zones or without, a
+    /// direct scroll holds a stage's camera from one to the other (SPEC
+    /// §9.12). Where it doesn't, a stage takes every scroll for a wheel's,
+    /// whose stop nobody can tell.
     pub fn set_zones(&mut self, on: bool, padswipe: bool) {
         if !on {
             let cut = self.cut_zones();
@@ -173,6 +182,7 @@ impl Host {
         }
         self.zones.on = on;
         self.zones.padswipe = on && padswipe;
+        self.zones.pad_stops = padswipe;
         let owed = self.caps_changed();
         self.owed.extend(owed);
     }
@@ -266,8 +276,18 @@ impl Host {
     /// The terminal lost what holds the input over cells: its window lost
     /// focus. A swipe or a gesture under way ends with `cut`, and the rest
     /// of what a zone held goes nowhere (SPEC §9.13).
+    ///
+    /// So does an input that holds a stage's camera: the stage is at rest,
+    /// and its report says `cut` (SPEC §9.12).
     pub fn cancel_cells_input(&mut self) -> Vec<Effect> {
-        self.cut_zones()
+        let mut effects = self.cut_zones();
+        for (name, s) in self.surfaces.iter_mut().filter(|(_, s)| s.placed) {
+            if let Some(stage) = s.motion.as_deref_mut() {
+                stage.cut();
+                effects.extend(stage.effects(name, None));
+            }
+        }
+        effects
     }
 
     /// Full reset (RIS): the lists go and what they hold is dropped, with
@@ -984,11 +1004,15 @@ impl Host {
                     self.zones.drain_momentum = true;
                     return Ok(taken(Vec::new()));
                 }
-                ScrollPhase::Update | ScrollPhase::Momentum => return Ok(taken(Vec::new())),
+                ScrollPhase::Update | ScrollPhase::Momentum | ScrollPhase::MomentumEnd => {
+                    return Ok(taken(Vec::new()));
+                }
                 ScrollPhase::Begin | ScrollPhase::None => self.zones.drain_pad = false,
             }
         }
-        if w.phase == ScrollPhase::Momentum && self.zones.drain_momentum {
+        if matches!(w.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd)
+            && self.zones.drain_momentum
+        {
             return Ok(taken(Vec::new()));
         }
         if starts(w) {

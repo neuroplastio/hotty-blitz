@@ -541,6 +541,10 @@ bool hotty_host_menu_key(hotty_host *h, const char *surface, bool shift_f10,
 #define HOTTY_SCROLL_UPDATE 2
 #define HOTTY_SCROLL_END 3      /* the fingers lifted */
 #define HOTTY_SCROLL_MOMENTUM 4 /* the platform's momentum after a fling */
+/* The platform's momentum is over or was cancelled; dx and dy are not read.
+ * A stage's camera says "rest" then (SPEC 9.12). An embedder that never
+ * sends it is taken to have stopped 100 ms after its last momentum. */
+#define HOTTY_SCROLL_MOMENTUM_END 5
 
 typedef struct {
   uint32_t kind;    /* HOTTY_POINTER_MOUSE for a wheel, _TOUCHPAD for its
@@ -663,12 +667,18 @@ uint32_t hotty_host_input_cells(hotty_host *h, const char *surface, const hotty_
 /* The terminal offers input over cells (SPEC 9.13): a 0.13 session's
  * features list zones, and padswipe with it where the terminal passes
  * HOTTY_CELLS_DIRECT. Off by default; turning it off ends what the zones
- * hold. */
+ * hold.
+ *
+ * padswipe says that HOTTY_SCROLL_BEGIN and HOTTY_SCROLL_END of a touchpad's
+ * scroll are the platform's, not guessed from a pause. With it, on or off,
+ * such a scroll holds a stage's camera from one to the other (SPEC 9.12);
+ * without it a stage takes every scroll for a wheel's. */
 void hotty_host_set_zones(hotty_host *h, bool on, bool padswipe);
 
 /* The terminal's window lost focus: a swipe or a gesture a zone holds ends
  * cut, its events through fx, and the rest of what the zones hold goes
- * nowhere until it ends (SPEC 9.13). */
+ * nowhere until it ends (SPEC 9.13). An input that holds a stage's camera
+ * ends the same way: at rest, with cut in its report (SPEC 9.12). */
 void hotty_host_cancel_cells_input(hotty_host *h, const hotty_effects *fx);
 
 /* The pointers of the device the terminal draws on (SPEC 8, HOST.md 4.2), for

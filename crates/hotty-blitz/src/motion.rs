@@ -17,9 +17,10 @@ mod paint;
 mod plan;
 mod render;
 
+use crate::input::Event;
 use crate::{Effect, Host, Metrics};
 use handover::Layer;
-use input::{Drag, Pinch, Wheel};
+use input::{Dead, Drag, Had, Momentum, Pinch, Wheel};
 pub(crate) use plan::Plan;
 pub(crate) use plan::{Ease, ease_valid};
 use plan::{View, bounded, duration, eased};
@@ -249,6 +250,30 @@ pub(crate) struct Stage {
     again: bool,
     /// Where the stage is and its size, in cells.
     area: [u16; 4],
+    /// What has the camera, as the program was last told (`phase`, SPEC
+    /// §9.12), and the reports of a change that wait for the call or the
+    /// render that made them to hand them over (`effects`).
+    told: Had,
+    said: Vec<Event>,
+    /// A wheel's notch moved the camera since the last report. Nobody can
+    /// tell its stop, so the next report leaves `phase` out.
+    notched: bool,
+    /// What was down when a plan or an action ended the input.
+    dead: Dead,
+    /// A touchpad's direct scroll is between its begin and its end.
+    scrolling: bool,
+    /// Fingers that took the camera are down. It is held until the last of
+    /// them is up, whatever the others did meanwhile.
+    touching: bool,
+    /// The platform's momentum after a direct scroll.
+    momentum: Option<Momentum>,
+    /// The terminal tells a touchpad's scroll's begin and stop
+    /// (`Host::set_zones`): it holds the camera between them. Any other
+    /// scroll is a wheel's.
+    pub(crate) stops: bool,
+    /// The platform sends momentum after a direct scroll (AppKit), so a
+    /// scroll's end waits a moment for it: `coast` or `rest`, never both.
+    pub(crate) flings: bool,
 }
 
 /// The part `grid` of the surface `name`, taken for the moves since `shot`.
@@ -414,14 +439,11 @@ impl Stage {
         self.settle_views();
         self.reduced = reduced;
         self.hover.clear();
-        self.drag = None;
-        self.pinch = None;
+        self.kill();
         self.wheel = None;
         self.camera_sent = plan.camera;
         self.camera_due = None;
         self.tells = plan.ms > 0 && (plan.uses_parts() || self.steer.is_some());
-        self.coast = None;
-        self.fingers.clear();
         self.shot = 0;
         let confirmed = !self.pending.is_empty() && self.pending == plan.ack;
         let answered = !self.pending.is_empty();
@@ -563,6 +585,7 @@ impl Stage {
             }
         }
         self.inertia(now, interval);
+        self.tell(false);
         if self.camera_sent != self.plan.camera
             && self.plan.camera.is_some()
             && self.camera_due.is_none()
@@ -878,6 +901,8 @@ impl Host {
         let stage = s.motion.as_deref_mut()?;
         stage.scale = self.config.metrics.scale.max(0.01);
         stage.reduced = self.reduced_motion;
+        stage.stops = self.zones.pad_stops;
+        stage.flings = cfg!(target_os = "macos");
         Some(stage)
     }
 }

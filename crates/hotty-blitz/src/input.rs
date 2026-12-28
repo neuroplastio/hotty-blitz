@@ -534,6 +534,11 @@ pub enum ScrollPhase {
     /// What the platform sends after a fling (AppKit's momentum phase): a
     /// scroll like an update.
     Momentum,
+    /// The platform's momentum is over, or was cancelled (AppKit's momentum
+    /// phase ended or cancelled). No scroll: a stage's camera is at rest
+    /// (SPEC §9.12). An embedder that never says so is taken to have
+    /// stopped 100 ms after its last momentum.
+    MomentumEnd,
 }
 
 /// A wheel's turn, a touchpad's scroll, or a finger's pan the terminal
