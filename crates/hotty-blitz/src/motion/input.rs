@@ -14,7 +14,10 @@ pub(super) struct Drag {
     time: Instant,
     down: Instant,
     velocity: Point,
-    view: View,
+    /// The view that was pressed, and its map. None and an empty map for a
+    /// press on the ground of a stage with a camera, or on a view without
+    /// a map there: it moves the camera and nothing else.
+    view: Option<View>,
     zone: Zone,
     axis: Option<usize>,
     action: String,
@@ -619,8 +622,18 @@ impl Stage {
                 let caught = self.coast.take().is_some();
                 self.hover.clear();
                 self.wake();
-                let view = self.hit(at)?;
-                let zone = view.hit.clone()?;
+                // A camera lets the user pan the world by dragging, and asks
+                // for no view under the press (SPEC §9.12): the ground, and
+                // a view without a map, which stops no press, hold it too.
+                // Such a press taps nothing and has no action.
+                let view = self.hit(at);
+                if view.is_none() && (self.plan.camera.is_none() || self.live_cell_at(at)) {
+                    return None;
+                }
+                let zone = view
+                    .as_ref()
+                    .and_then(|v| v.hit.clone())
+                    .unwrap_or_default();
                 let can_sort = !zone.reorder.is_empty() && p.device != Device::Mouse;
                 self.drag = Some(Drag {
                     start: at,
@@ -683,7 +696,11 @@ impl Stage {
                     }
                     d.action = if d.held {
                         &d.zone.reorder
-                    } else if !d.zone.resize.is_empty() && vertical == (d.view.r[2] > d.view.r[3]) {
+                    } else if !d.zone.resize.is_empty()
+                        && d.view
+                            .as_ref()
+                            .is_some_and(|v| vertical == (v.r[2] > v.r[3]))
+                    {
                         &d.zone.resize
                     } else if vertical {
                         if dy < 0. { &d.zone.up } else { &d.zone.down }
@@ -695,9 +712,10 @@ impl Stage {
                     .clone();
                 }
                 if d.moved {
-                    if d.held {
+                    if d.held
+                        && let Some(mut ghost) = d.view.clone()
+                    {
                         self.pose = self.base();
-                        let mut ghost = d.view.clone();
                         ghost.r[0] += dx;
                         ghost.r[1] += dy;
                         ghost.alpha = 0.8;
@@ -713,10 +731,19 @@ impl Stage {
                             d.time = now;
                             self.pan(delta[0], delta[1]);
                         }
-                    } else if d.action.is_empty() && !d.view.scroll.is_empty() {
-                        self.scroll_by(&d.view.scroll, d.last[1] - at[1]);
-                    } else if !d.zone.resize.is_empty() && d.action == d.zone.resize {
-                        let delta = if d.view.r[2] > d.view.r[3] { dy } else { dx };
+                    } else if let Some(scroll) = d
+                        .view
+                        .as_ref()
+                        .map(|v| &v.scroll)
+                        .filter(|s| d.action.is_empty() && !s.is_empty())
+                    {
+                        self.scroll_by(scroll, d.last[1] - at[1]);
+                    } else if let Some(v) = d
+                        .view
+                        .as_ref()
+                        .filter(|_| !d.zone.resize.is_empty() && d.action == d.zone.resize)
+                    {
+                        let delta = if v.r[2] > v.r[3] { dy } else { dx };
                         let key = format!("{}{}", d.action, if delta < 0. { "L" } else { "R" });
                         if let Some(r) = self.plan.routes.get(&key) {
                             self.scrub(&key, (delta.abs() / r.distance.max(1.)).min(1.));

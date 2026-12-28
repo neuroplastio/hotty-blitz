@@ -2626,3 +2626,87 @@ fn a_camera_report_is_as_the_vectors_have_it() {
     let e = s.camera_moved("stage", now + Duration::from_millis(121));
     assert_eq!(keys(&detail(e.unwrap())), ["camera", "rev"]);
 }
+
+/// A camera lets the user pan the world by dragging, and asks for no view
+/// under the press (SPEC §9.12): on the ground of a stage with a camera,
+/// or on a view without a map, a button or a finger holds the camera, pans
+/// it and lets it coast or rest. Such a press taps nothing and commits no
+/// action. Without a camera it is nothing, as before.
+#[test]
+fn a_press_on_the_ground_pans_a_stage_with_a_camera() {
+    let ground = || {
+        let plan: Plan = serde_json::from_value(json!({"rev":1,"camera":[0,0,1],"views":[
+            {"id":"a","src":"ink","r":[0,0,50,30],"world":true,"hit":{"tap":"open"}},
+            {"id":"b","src":"ink","r":[60,0,20,30],"world":true}
+        ]}))
+        .unwrap();
+        let mut s = Stage {
+            scale: 1.,
+            stops: true,
+            ..Default::default()
+        };
+        s.install(plan, false, [0, 0, 10, 4]);
+        s
+    };
+    for (what, x) in [("the ground", 90.), ("a view without a map", 70.)] {
+        // A button: held before anything moves, and at rest where it is
+        // let go.
+        let mut s = ground();
+        assert!(s.pointer(&pointer(x, Phase::Down)).is_none());
+        assert_eq!(said(&mut s), ["held"], "{what}");
+        s.pointer(&pointer(x + 20., Phase::Move));
+        slow();
+        assert!(s.pointer(&pointer(x + 20., Phase::Up)).is_none());
+        assert_eq!(said(&mut s), ["rest"], "{what}");
+        assert_eq!(s.plan.camera.unwrap(), [20., 0., 1.], "{what}");
+
+        // A finger that throws it: the camera coasts.
+        let mut s = ground();
+        s.pointer(&finger(1, x, Phase::Down));
+        s.pointer(&finger(1, x + 20., Phase::Move));
+        s.pointer(&finger(1, x + 20., Phase::Up));
+        assert_eq!(said(&mut s), ["held", "coast"], "{what}");
+
+        // A click there taps nothing: no action, and the stage goes on
+        // taking input.
+        let mut s = ground();
+        s.pointer(&pointer(x, Phase::Down));
+        assert!(s.pointer(&pointer(x, Phase::Up)).is_none(), "{what}");
+        assert_eq!(said(&mut s), ["held", "rest"], "{what}");
+        assert!(s.pending.is_empty(), "{what}");
+
+        // The middle button moves it too, as it does on a view.
+        let mut s = ground();
+        let middle = |x, phase| PointerInput {
+            button: 1,
+            ..pointer(x, phase)
+        };
+        s.pointer(&middle(x, Phase::Down));
+        s.pointer(&middle(x + 20., Phase::Move));
+        slow();
+        s.pointer(&middle(x + 20., Phase::Up));
+        assert_eq!(s.plan.camera.unwrap()[0], 20., "{what}");
+
+        // Alt with a mouse is the program's there as anywhere, and the
+        // secondary button is not the stage's.
+        let mut s = ground();
+        let mut alt = pointer(x, Phase::Down);
+        alt.mods.alt = true;
+        s.pointer(&alt);
+        let right = PointerInput {
+            button: 2,
+            ..pointer(x, Phase::Down)
+        };
+        s.pointer(&right);
+        assert!(said(&mut s).is_empty(), "{what}");
+        assert!(s.drag.is_none(), "{what}");
+    }
+
+    // A stage without a camera: nothing, as before.
+    let mut s = stage();
+    assert!(s.pointer(&pointer(55., Phase::Down)).is_none());
+    assert!(s.drag.is_none());
+    s.pointer(&pointer(75., Phase::Move));
+    assert!(s.pointer(&pointer(75., Phase::Up)).is_none());
+    assert_eq!(s.pose[0].r[0], 0.);
+}
