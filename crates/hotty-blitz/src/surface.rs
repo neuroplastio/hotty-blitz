@@ -3,6 +3,7 @@
 
 use crate::body::{Detail, MAX_INT, Steps, View};
 use crate::feedback::{Feedback, Motion};
+use crate::glide::Pace;
 use crate::input::{self, Event, Key, KeyName, Mods, PointerKind};
 use crate::policy::Policy;
 use crate::scroll::{self, Route, Scroller};
@@ -1681,7 +1682,7 @@ impl Surface {
         if (cols, rows) != (self.cols, self.rows) {
             self.cols = cols;
             self.rows = rows;
-            self.settle_scroll();
+            self.arrive_scroll();
             self.drop_bands();
             self.set_dirty();
             self.damage.full = true;
@@ -3455,14 +3456,14 @@ impl Surface {
             return;
         }
         self.resolve();
-        let coasted = self.gliding();
+        let mut before = self.before_scroll(Some(id), Pace::Program);
         let (align, boxes) = (scroll::Align::Nearest, scroll::Boxes::Clipping);
         for s in scroll::into_view(&mut self.doc, id, self.scroll_axes, align, boxes) {
             // It took a coasting scroller over, and has snapped it.
-            self.wheel_from.retain(|(w, _)| !coasted || *w != s);
-            self.end_coast(s);
-            self.scrolled(s);
+            self.wheel_from.retain(|(w, _)| !before.moved || *w != s);
+            self.scrolled_to(&mut before, s, Pace::Program);
         }
+        self.scrolls_done(before);
     }
 
     /// `reveal` (SPEC §6.1): scrolls each box that holds element `t`, the
@@ -3505,12 +3506,12 @@ impl Surface {
         let boxes = scroll::Boxes::Scrolling;
         // The program's scroll takes over, at once, from the coast of
         // each scroller it moves.
-        let coasted = self.gliding();
+        let mut before = self.before_scroll(Some(id), Pace::Program);
         for s in scroll::into_view(&mut self.doc, id, self.scroll_axes, align, boxes) {
-            self.wheel_from.retain(|(w, _)| !coasted || *w != s);
-            self.end_coast(s);
-            self.scrolled(s);
+            self.wheel_from.retain(|(w, _)| !before.moved || *w != s);
+            self.scrolled_to(&mut before, s, Pace::Program);
         }
+        self.scrolls_done(before);
         Ok(())
     }
 
@@ -3545,23 +3546,24 @@ impl Surface {
         if from.is_some_and(|id| !scroll::laid_out(&self.doc, id)) {
             return Ok(());
         }
-        self.scroll_step(from, k);
+        self.scroll_step(from, k, Pace::Program);
         Ok(())
     }
 
-    fn scroll_step(&mut self, from: Option<NodeId>, k: scroll::KeyScroll) {
-        // The program's step takes over from a coast, at once, where it
-        // scrolls.
+    fn scroll_step(&mut self, from: Option<NodeId>, k: scroll::KeyScroll, pace: Pace) {
+        // A key's step or the program's takes over from a coast, at once:
+        // the key's from every coast, the program's where it scrolls.
+        let mut before = self.before_scroll(from, pace);
         if let Route::Doc(s) =
             scroll::route(&self.doc, from, self.scroll_axes, k.axis, k.sign, false)
         {
             // The step takes over this scroller and snaps on its own.
             self.wheel_from.retain(|(w, _)| *w != s);
             if scroll::scroll_key(&mut self.doc, s, self.scroll_axes, k) {
-                self.end_coast(s);
-                self.scrolled(s);
+                self.scrolled_to(&mut before, s, pace);
             }
         }
+        self.scrolls_done(before);
     }
 
     pub fn blur(&mut self) -> Vec<Event> {
@@ -5270,9 +5272,7 @@ impl Surface {
             && self.scroll_axes & step.axis.bit() != 0
         {
             self.resolve();
-            // A key is the user's: it ends every coast, where it is.
-            self.settle_scroll();
-            self.scroll_step(focused, step);
+            self.scroll_step(focused, step, Pace::Key);
             return (true, Vec::new());
         }
         self.scroll_key(key, focused)
@@ -5753,12 +5753,14 @@ impl Surface {
             Route::Doc(s) => {
                 // The key's step takes over from a coast, at once, and
                 // snaps on its own.
-                if self.settle_scroll() {
+                let mut before = self.before_scroll(focused, Pace::Key);
+                if before.moved {
                     self.wheel_from.retain(|(w, _)| *w != s);
                 }
                 if scroll::scroll_key(&mut self.doc, s, self.scroll_axes, k) {
-                    self.scrolled(s);
+                    self.scrolled_to(&mut before, s, Pace::Key);
                 }
+                self.scrolls_done(before);
                 (true, Vec::new())
             }
         }

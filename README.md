@@ -193,6 +193,14 @@ moves, whatever its CSS, and nothing shows a scrollbar.
   that says so in its own media query. On macOS the momentum's steps
   stretch it and the momentum's end lets it go; that was not tried on a
   Mac.
+- CSS `scroll-behavior: smooth` on the box that scrolls, the root
+  element's for the document: `reveal`, the `scroll` op, the focus
+  brought into view and the scrolling keys go to their target over a
+  short time, timed as Chromium times them (the program's by the square
+  root of the distance in frames, a second and a half at most; a key's
+  150 ms). A new target on the way goes on from there with its speed,
+  the user's next scroll or press on its surface takes over where it is,
+  and with snapping it goes straight to the snap position.
 - `reveal` (SPEC §6.1) scrolls an element into view for the program: its
   top to the top of each box that holds it (`start`), its bottom to the
   bottom (`end`), or as little as it takes; across, as little as it

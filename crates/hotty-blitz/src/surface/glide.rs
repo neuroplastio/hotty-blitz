@@ -9,12 +9,35 @@
 //! scroll snapped to device pixels. Text a delta appends while a box is
 //! past its end leaves the offset where a delta leaves it, and the band
 //! goes on from the distance it shows.
+//!
+//! A smooth scroll (CSS `scroll-behavior`) is found after the fact: the
+//! program's scroll or a key's is done as ever, snapping and all, and a
+//! scroller it moved whose style says `smooth` is put back and goes there
+//! over a short time ([`Surface::before_scroll`],
+//! [`Surface::scrolled_to`]).
 
 use super::Surface;
-use crate::glide::{Band, Curve, Mover};
+use crate::glide::{Band, Curve, Mover, Pace};
 use crate::scroll::{self, Axis, Scroller};
 use blitz_dom::{NodeId, Point, ScrollSnapIntent};
 use std::time::Instant;
+
+/// The scrollers the program's scroll or a key's may move, as they stood
+/// before it ([`Surface::before_scroll`]).
+#[derive(Default)]
+pub(super) struct Before {
+    /// Something moved by itself, and no longer does.
+    pub moved: bool,
+    /// Where each stood, as it was shown.
+    was: Vec<(Scroller, (f64, f64))>,
+    /// How fast the ones that moved did, CSS px per ms.
+    speed: Vec<(Scroller, Axis, f64)>,
+    /// The smooth scrolls under way, now standing at their targets.
+    kept: Vec<Mover>,
+    /// The coasts under way, which go on where the scroll moves another
+    /// scroller.
+    coasts: Vec<Mover>,
+}
 
 impl Surface {
     /// Whether a scroll of the document moves by itself: a `view` waits
@@ -130,6 +153,9 @@ impl Surface {
                 Axis::X => (got.0 - to.0).abs() > 0.5,
                 Axis::Y => (got.1 - to.1).abs() > 0.5,
             };
+            // An edge ends a coast. A smooth scroll goes for its target
+            // through whatever keeps it back for a while.
+            let short = |m: &Mover| m.coasts() && short(m);
             let thrown: Vec<(Axis, f64)> = self
                 .glide
                 .movers
@@ -151,16 +177,6 @@ impl Surface {
             }
         }
         moved
-    }
-
-    /// The program's scroll moved `s`: its coast is over, taken over
-    /// where it was. A coast of a scroller the program did not move goes
-    /// on.
-    pub(super) fn end_coast(&mut self, s: Scroller) {
-        if self.glide.movers.iter().any(|m| m.scroller == s) {
-            self.glide.replace(s, []);
-            self.set_dirty();
-        }
     }
 
     /// The pictures of `s` change with its band: what it shows is painted
@@ -373,10 +389,146 @@ impl Surface {
         }
     }
 
+    /// The program's scroll or a key's (`pace`) is about to move the
+    /// scrollers that hold `from` (the root alone without it). A key is
+    /// the user's, and stops every coast where it is; the program's
+    /// scroll ends a coast only where it moves that scroller
+    /// ([`Surface::scrolled_to`]). A smooth scroll under way stands at
+    /// its target for the new scroll to start from, as Chromium adds a
+    /// key's step to the target it has; [`Surface::scrolls_done`] puts
+    /// back what the new scroll left alone. Returns where each stood and
+    /// how fast it moved, for [`Surface::scrolled_to`].
+    pub(super) fn before_scroll(&mut self, from: Option<NodeId>, pace: Pace) -> Before {
+        let now = Instant::now().max(self.tick);
+        let movers = std::mem::take(&mut self.glide.movers);
+        let mut before = Before {
+            moved: !movers.is_empty(),
+            ..Before::default()
+        };
+        if before.moved {
+            self.set_dirty();
+        }
+        for m in &movers {
+            before.speed.push((m.scroller, m.axis, m.speed(now)));
+            if !before.was.iter().any(|(s, _)| *s == m.scroller) {
+                let at = scroll::state(&self.doc, m.scroller, 3).0;
+                before.was.push((m.scroller, at));
+            }
+        }
+        let (coasts, smooth): (Vec<Mover>, Vec<Mover>) =
+            movers.into_iter().partition(|m| m.coasts());
+        if pace != Pace::Key {
+            before.coasts = coasts;
+        }
+        for m in smooth {
+            let mut to = scroll::state(&self.doc, m.scroller, 3).0;
+            match m.axis {
+                Axis::X => to.0 = m.rest(),
+                Axis::Y => to.1 = m.rest(),
+            }
+            scroll::scroll_to(&mut self.doc, m.scroller, to.0, to.1, None);
+            before.kept.push(m);
+        }
+        let mut chain = vec![Scroller::Viewport];
+        let mut node = from;
+        while let Some(n) = node.and_then(|id| self.doc.get_node(id)) {
+            if n.is_element() {
+                chain.push(Scroller::Node(n.id));
+            }
+            node = n.parent;
+        }
+        for s in chain {
+            if !before.was.iter().any(|(w, _)| *w == s) {
+                before.was.push((s, scroll::state(&self.doc, s, 3).0));
+            }
+        }
+        before
+    }
+
+    /// The program's scroll or a key's has put `s` where it goes. Where
+    /// `s`'s computed `scroll-behavior` is `smooth` it is put back where
+    /// it stood and moves there over a short time, timed as `pace` says,
+    /// from the speed it had; otherwise it is there at once.
+    pub(super) fn scrolled_to(&mut self, before: &mut Before, s: Scroller, pace: Pace) {
+        let now = Instant::now().max(self.tick);
+        let (kept, others): (Vec<Mover>, Vec<Mover>) = std::mem::take(&mut before.kept)
+            .into_iter()
+            .partition(|m| m.scroller == s);
+        before.kept = others;
+        // Its coast is over: the scroll took it from there.
+        before.coasts.retain(|m| m.scroller != s);
+        let to = scroll::state(&self.doc, s, 3).0;
+        let was = before.was.iter().find(|(w, _)| *w == s).map(|(_, at)| *at);
+        let Some(was) = was.filter(|_| scroll::smooth(&self.doc, s)) else {
+            self.scrolled(s);
+            return;
+        };
+        let speed = |axis: Axis| {
+            let had = before.speed.iter().find(|(w, a, _)| *w == s && *a == axis);
+            had.map_or(0.0, |(_, _, v)| *v)
+        };
+        let movers: Vec<Mover> = [(Axis::X, was.0, to.0), (Axis::Y, was.1, to.1)]
+            .into_iter()
+            .filter_map(|(axis, was, to)| {
+                // The target it had already: it goes on as it went.
+                let same = kept
+                    .iter()
+                    .find(|m| m.axis == axis && (m.rest() - to).abs() < 0.01);
+                same.copied()
+                    .or_else(|| Mover::smooth(s, axis, (was, to), speed(axis), pace, now))
+            })
+            .collect();
+        scroll::scroll_to(&mut self.doc, s, was.0, was.1, None);
+        self.glide.replace(s, movers);
+        self.scrolled(s);
+    }
+
+    /// The scroll [`Surface::before_scroll`] was for is done: a smooth
+    /// scroll it left alone goes on as it went, and so does a coast.
+    pub(super) fn scrolls_done(&mut self, before: Before) {
+        self.glide.movers.extend(before.coasts);
+        for m in before.kept {
+            if let Some((_, was)) = before.was.iter().find(|(w, _)| *w == m.scroller) {
+                scroll::scroll_to(&mut self.doc, m.scroller, was.0, was.1, None);
+            }
+            self.glide.movers.push(m);
+        }
+    }
+
+    /// Another size, or the surface is hidden: a smooth scroll is at its
+    /// target at once, where the program wanted it, and a coast stops
+    /// where it is.
+    pub fn arrive_scroll(&mut self) {
+        for m in std::mem::take(&mut self.glide.movers) {
+            if m.coasts() {
+                continue;
+            }
+            let mut to = scroll::state(&self.doc, m.scroller, 3).0;
+            match m.axis {
+                Axis::X => to.0 = m.rest(),
+                Axis::Y => to.1 = m.rest(),
+            }
+            if scroll::scroll_to(&mut self.doc, m.scroller, to.0, to.1, None) {
+                self.scrolled(m.scroller);
+            }
+        }
+        self.set_dirty();
+    }
+
+    /// The coasts stop where they are, as in [`Surface::settle_scroll`]:
+    /// the user's next scroll, press or touch landed on another surface,
+    /// and what scrolls smoothly here goes on to its target.
+    pub fn settle_coasts(&mut self) {
+        let before = self.glide.movers.len();
+        self.glide.movers.retain(|m| !m.coasts());
+        if self.glide.movers.len() != before {
+            self.set_dirty();
+        }
+    }
+
     /// What scrolls by itself stops where it is: the user's next scroll,
-    /// press or touch, a key that scrolls, another size. What a gesture
-    /// scrolled snaps then as after a gesture with no coast. True if
-    /// anything moved by itself.
+    /// press or touch on this surface. What a gesture scrolled snaps then
+    /// as after a gesture with no coast. True if anything moved by itself.
     pub fn settle_scroll(&mut self) -> bool {
         let moving = self.gliding();
         if moving {

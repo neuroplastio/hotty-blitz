@@ -137,6 +137,18 @@ pub fn bounces(doc: &BaseDocument, s: Scroller, axes: u8, axis: Axis) -> bool {
     span >= 1.0 && !none
 }
 
+/// Whether the program's scrolls of `s`, and a key's, go to their target
+/// over a short time: its computed `scroll-behavior` is `smooth`, the root
+/// element's for the viewport (CSSOM View).
+pub fn smooth(doc: &BaseDocument, s: Scroller) -> bool {
+    element(doc, s)
+        .and_then(|id| doc.get_node(id))
+        .and_then(|n| n.primary_styles())
+        .is_some_and(|s| {
+            s.clone_scroll_behavior() == style::computed_values::scroll_behavior::T::Smooth
+        })
+}
+
 /// The length of `s`'s scrollport along `axis`, in CSS pixels.
 pub fn port_along(doc: &BaseDocument, s: Scroller, axis: Axis) -> f64 {
     let (w, h) = port(doc, s);

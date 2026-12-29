@@ -491,7 +491,7 @@ impl Host {
         let mut out = TouchOutcome::default();
         // A touch stops what coasts where it is (SPEC §5.3), and holds
         // what springs back from past an edge.
-        self.settle_scrolls();
+        self.settle_scrolls(Some(surface));
         self.hold_bands();
         // The same finger again: the platform lost its lift.
         if self.finger_at(p.id).is_some() {
@@ -1626,7 +1626,7 @@ impl Host {
         // The user's next scroll stops what coasts where it is (SPEC
         // §5.3): a touchpad's begins as its fingers touch.
         if !matches!(w.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd) {
-            self.settle_scrolls();
+            self.settle_scrolls(Some(surface));
         }
         // The fingers on the touchpad hold what springs back from past an
         // edge, and their lift lets it go: a finger's pan ends so too.

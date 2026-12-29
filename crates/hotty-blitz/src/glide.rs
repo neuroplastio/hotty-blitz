@@ -2,7 +2,9 @@
 //! scroll or a finger's pan that ended with a speed, and the band, the
 //! content shown past an edge where such a scroll stops, with a resistance
 //! that grows, until it springs back; as browsers on touch devices have
-//! them.
+//! them. And the smooth scroll of CSS `scroll-behavior`: the program's
+//! scroll or a key's that goes to its target over a short time, as
+//! Chromium times it.
 //!
 //! Every position here is a closed form of the time since the motion
 //! began, so where it rests does not depend on when its frames fall. The
@@ -36,9 +38,53 @@ pub(crate) const SPRING: f64 = 0.012;
 const BAND_REST: f64 = 0.3;
 /// No coast throws a band further than this much of the port's length.
 const THROW: f64 = 0.5;
-/// An ease lasts the square root of its distance in frames of a sixtieth
-/// of a second, and this many at most, as Chromium's programmatic scroll.
+/// An ease to a snap position lasts the square root of its distance in
+/// frames, and this many at most.
 const EASE_FRAMES: f64 = 20.0;
+/// The frame the eases are counted in, in ms: Chromium counts its scroll
+/// animations in sixtieths of a second, whatever the display's rate.
+const FRAME: f64 = 1000.0 / 60.0;
+/// CSS `ease-in-out`: an ease to a snap position, and a key's smooth
+/// scroll (Chromium's for the user's scrolls).
+const EASE: [f64; 4] = [0.42, 0.0, 0.58, 1.0];
+/// The program's smooth scroll: Chromium's curve for it on the desktop.
+const PROGRAM: [f64; 4] = [0.4, 0.0, 0.0, 1.0];
+/// The program's smooth scroll lasts the square root of its distance in
+/// frames, and this many at most: a second and a half, Chromium's.
+const PROGRAM_FRAMES: f64 = 90.0;
+/// A key's smooth scroll lasts this many frames, whatever its distance:
+/// Chromium's, 150 ms.
+const KEY_FRAMES: f64 = 9.0;
+/// A smooth scroll that takes a moving one over lasts no longer than this
+/// many times what its distance takes at the speed it has, so that a near
+/// target does not slow it to a crawl first: Chromium's.
+const CARRIED: f64 = 2.5;
+
+/// Who asks for a smooth scroll: each is timed as Chromium times it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    /// The program's `reveal` or `scroll`, or the focus brought into view.
+    Program,
+    /// A key that scrolls.
+    Key,
+}
+
+impl Pace {
+    /// How long a scroll by `by` CSS pixels lasts, in ms.
+    fn ms(self, by: f64) -> f64 {
+        match self {
+            Pace::Program => by.abs().sqrt().min(PROGRAM_FRAMES) * FRAME,
+            Pace::Key => KEY_FRAMES * FRAME,
+        }
+    }
+
+    fn curve(self) -> [f64; 4] {
+        match self {
+            Pace::Program => PROGRAM,
+            Pace::Key => EASE,
+        }
+    }
+}
 
 /// A coast along its own direction: how far it has gone after a time,
 /// from the speed it began with.
@@ -91,8 +137,9 @@ pub(crate) enum Drive {
     /// A coast: `per` CSS pixels of the axis for each one of the curve's,
     /// its share of the direction, scaled where it ends on a snap position.
     Coast { per: f64, curve: Curve },
-    /// An ease to `to` over `ms`.
-    Ease { to: f64, ms: f64 },
+    /// An ease to `to` over `ms`, along the cubic Bézier `curve` (x1, y1,
+    /// x2, y2, as CSS writes one).
+    Ease { to: f64, ms: f64, curve: [f64; 4] },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +149,8 @@ pub(crate) struct Mover {
     from: f64,
     start: Instant,
     drive: Drive,
+    /// Who asked for it, if it is a smooth scroll; none for a coast.
+    pace: Option<Pace>,
 }
 
 impl Mover {
@@ -134,6 +183,7 @@ impl Mover {
                     Drive::Ease {
                         to: aim,
                         ms: ease_ms(by),
+                        curve: EASE,
                     }
                 }
             }
@@ -144,6 +194,7 @@ impl Mover {
             from,
             start: now,
             drive,
+            pace: None,
         })
     }
 
@@ -166,25 +217,73 @@ impl Mover {
                     (self.from + per * curve.travel(ms), false)
                 }
             }
-            Drive::Ease { to, ms: all } => {
+            Drive::Ease { to, ms: all, curve } => {
                 if ms >= all {
                     (to, true)
                 } else {
-                    (self.from + (to - self.from) * ease(ms / all), false)
+                    (
+                        self.from + (to - self.from) * ease(curve, ms / all).0,
+                        false,
+                    )
                 }
             }
         }
     }
+
+    /// A smooth scroll of `scroller` along `axis` from offset `from` to
+    /// `to`, timed as `pace` says. `speed` (CSS px per ms) is how fast the
+    /// offset moves already, by a smooth scroll or a coast this one takes
+    /// over: it goes on from that speed, as Chromium's does. None if it is
+    /// there already.
+    pub fn smooth(
+        scroller: Scroller,
+        axis: Axis,
+        (from, to): (f64, f64),
+        speed: f64,
+        pace: Pace,
+        now: Instant,
+    ) -> Option<Mover> {
+        let by = to - from;
+        if by.abs() < 0.01 {
+            return None;
+        }
+        let (mut ms, mut curve) = (pace.ms(by), pace.curve());
+        if speed.abs() > 1e-6 {
+            // Towards the target already: no longer than its speed takes.
+            let bound = by / speed * CARRIED;
+            if bound > 0.0 {
+                ms = ms.min(bound);
+            }
+            // The curve leaves its start at the speed it has.
+            let slope = (speed * ms / by).clamp(-1000.0, 1000.0);
+            curve[1] = curve[0] * slope;
+        }
+        Some(Mover {
+            scroller,
+            axis,
+            from,
+            start: now,
+            drive: Drive::Ease { to, ms, curve },
+            pace: Some(pace),
+        })
+    }
+
+    /// Whether it is a coast: what a gesture left, which an edge stops,
+    /// also where it eases to a snap position.
+    pub fn coasts(&self) -> bool {
+        self.pace.is_none()
+    }
 }
 
 impl Mover {
-    /// How fast it moves at `now`, CSS px per ms: a coast's, for the band
-    /// it throws at an edge. An ease throws none.
+    /// How fast it moves at `now`, CSS px per ms: for the band a coast
+    /// throws at an edge, and for the smooth scroll that takes it over.
     pub fn speed(&self, now: Instant) -> f64 {
         let ms = now.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
         match self.drive {
             Drive::Coast { per, curve } => per * curve.speed(ms),
-            Drive::Ease { .. } => 0.0,
+            Drive::Ease { ms: all, .. } if ms >= all => 0.0,
+            Drive::Ease { to, ms: all, curve } => (to - self.from) / all * ease(curve, ms / all).1,
         }
     }
 }
@@ -340,34 +439,45 @@ impl Band {
 
 /// How long an ease over `by` CSS pixels lasts, in milliseconds.
 fn ease_ms(by: f64) -> f64 {
-    by.abs().sqrt().min(EASE_FRAMES) * 1000.0 / 60.0
+    by.abs().sqrt().min(EASE_FRAMES) * FRAME
 }
 
-/// CSS `ease-in-out`, cubic-bezier(0.42, 0, 0.58, 1), at `x` of its time.
-fn ease(x: f64) -> f64 {
-    const X1: f64 = 0.42;
-    const X2: f64 = 0.58;
+/// The cubic Bézier `curve` (x1, y1, x2, y2) at `x` of its time: how much
+/// of the way is done, and how steep it is there (1 is the whole way in
+/// the whole time).
+fn ease([x1, y1, x2, y2]: [f64; 4], x: f64) -> (f64, f64) {
     if x <= 0.0 {
-        return 0.0;
+        return (0.0, if x1 > 0.0 { y1 / x1 } else { 0.0 });
     }
     if x >= 1.0 {
-        return 1.0;
+        return (1.0, 0.0);
     }
     let bezier = |a: f64, b: f64, t: f64| {
         let u = 1.0 - t;
         3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
     };
+    let slope = |a: f64, b: f64, t: f64| {
+        let u = 1.0 - t;
+        3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
+    };
     // The curve's x rises with t: halve the interval down to its t.
     let (mut lo, mut hi) = (0.0, 1.0);
     for _ in 0..40 {
         let mid = (lo + hi) / 2.0;
-        if bezier(X1, X2, mid) < x {
+        if bezier(x1, x2, mid) < x {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    bezier(0.0, 1.0, (lo + hi) / 2.0)
+    let t = (lo + hi) / 2.0;
+    let dx = slope(x1, x2, t);
+    let steep = if dx > 1e-9 {
+        slope(y1, y2, t) / dx
+    } else {
+        0.0
+    };
+    (bezier(y1, y2, t), steep)
 }
 
 /// The scrolls of a surface that move by themselves.
@@ -669,14 +779,112 @@ mod tests {
 
     #[test]
     fn an_ease_is_css_ease_in_out() {
-        assert_eq!(ease(0.0), 0.0);
-        assert_eq!(ease(1.0), 1.0);
-        assert!((ease(0.5) - 0.5).abs() < 1e-6);
+        let e = |x| ease(EASE, x).0;
+        assert_eq!(e(0.0), 0.0);
+        assert_eq!(e(1.0), 1.0);
+        assert!((e(0.5) - 0.5).abs() < 1e-6);
         // Chromium's cubic-bezier(0.42, 0, 0.58, 1) at a quarter.
-        assert!((ease(0.25) - 0.1291).abs() < 0.001, "{}", ease(0.25));
-        assert!((ease(0.25) + ease(0.75) - 1.0).abs() < 1e-6);
+        assert!((e(0.25) - 0.1291).abs() < 0.001, "{}", e(0.25));
+        assert!((e(0.25) + e(0.75) - 1.0).abs() < 1e-6);
+        // It starts and ends with no speed, and is fastest half-way.
+        assert_eq!(ease(EASE, 0.0).1, 0.0);
+        assert!(ease(EASE, 0.999).1 < 0.01);
+        assert!((ease(EASE, 0.5).1 - 1.5 / 0.87).abs() < 1e-6);
         // 100 px: ten frames of a sixtieth; never more than twenty.
         assert!((ease_ms(100.0) - 1000.0 / 6.0).abs() < 1e-9);
         assert!((ease_ms(-90000.0) - 1000.0 / 3.0).abs() < 1e-9);
+    }
+
+    fn smooth(from: f64, to: f64, speed: f64, pace: Pace, now: Instant) -> Mover {
+        Mover::smooth(Scroller::Viewport, Axis::Y, (from, to), speed, pace, now).unwrap()
+    }
+
+    #[test]
+    fn a_smooth_scroll_is_timed_as_chromium_times_it() {
+        let t0 = Instant::now();
+        // The program's: 900 px in thirty frames of a sixtieth, along
+        // cubic-bezier(0.4, 0, 0, 1), which is most of the way at half time.
+        let m = smooth(100.0, 1000.0, 0.0, Pace::Program, t0);
+        assert_eq!(m.at(t0), (100.0, false));
+        assert!(!m.at(t0 + ms(499.0)).1);
+        assert_eq!(m.at(t0 + ms(501.0)), (1000.0, true));
+        let half = m.at(t0 + ms(250.0)).0;
+        assert!((half - (100.0 + 900.0 * 0.861)).abs() < 5.0, "{half}");
+        let mut last = 100.0;
+        for t in 1..=500 {
+            let at = m.at(t0 + ms(f64::from(t))).0;
+            assert!(at >= last && at <= 1000.0, "{t} ms: {at} after {last}");
+            last = at;
+        }
+        // However far: a second and a half.
+        let far = smooth(0.0, -20000.0, 0.0, Pace::Program, t0);
+        assert!(!far.at(t0 + ms(1499.0)).1);
+        assert_eq!(far.at(t0 + ms(1501.0)), (-20000.0, true));
+        // A key's: 150 ms whatever the distance, ease-in-out.
+        for by in [40.0, 700.0] {
+            let k = smooth(0.0, by, 0.0, Pace::Key, t0);
+            assert!((k.at(t0 + ms(75.0)).0 - by / 2.0).abs() < 1e-6);
+            assert!(!k.at(t0 + ms(149.0)).1);
+            assert_eq!(k.at(t0 + ms(151.0)), (by, true));
+        }
+        // Nowhere to go: none.
+        let none = Mover::smooth(
+            Scroller::Viewport,
+            Axis::Y,
+            (5.0, 5.004),
+            0.0,
+            Pace::Key,
+            t0,
+        );
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn a_smooth_scroll_that_takes_a_moving_one_over_goes_on_at_its_speed() {
+        let t0 = Instant::now();
+        let a = smooth(0.0, 700.0, 0.0, Pace::Key, t0);
+        let t1 = t0 + ms(75.0);
+        let (at, v) = (a.at(t1).0, a.speed(t1));
+        // Half-way it is at its fastest: 1.72 times its mean speed.
+        assert!((v - 700.0 / 150.0 * 1.5 / 0.87).abs() < 1e-6, "{v}");
+        // A target further on: from where it is, at the speed it has.
+        let b = smooth(at, 1400.0, v, Pace::Key, t1);
+        assert!((b.speed(t1) - v).abs() < 1e-6);
+        assert!((b.at(t1 + ms(1.0)).0 - at - v).abs() < v * 0.05);
+        assert_eq!(b.rest(), 1400.0);
+        assert_eq!(b.at(t1 + ms(151.0)), (1400.0, true));
+        let mut last = at;
+        for t in 1..=150 {
+            let x = b.at(t1 + ms(f64::from(t))).0;
+            assert!(x > last, "{t} ms: no stall, {x} after {last}");
+            last = x;
+        }
+        // A target near by: no longer than two and a half times what the
+        // distance takes at that speed.
+        let c = smooth(at, at + 10.0, v, Pace::Key, t1);
+        let bound = 10.0 / v * 2.5;
+        assert!(!c.at(t1 + ms(bound - 0.5)).1);
+        assert_eq!(c.at(t1 + ms(bound + 0.01)), (at + 10.0, true));
+        // A target behind it: it goes on a little, turns and comes back,
+        // in a key's time.
+        let d = smooth(at, 0.0, v, Pace::Key, t1);
+        assert!((d.speed(t1) - v).abs() < 1e-6);
+        assert!(d.at(t1 + ms(2.0)).0 > at);
+        assert!(d.at(t1 + ms(100.0)).0 < at);
+        assert_eq!(d.at(t1 + ms(151.0)), (0.0, true));
+        // A coast taken over gives its speed the same way.
+        let coast = Mover::coast(
+            Scroller::Viewport,
+            Axis::Y,
+            0.0,
+            1.0,
+            Curve::new(2.0).unwrap(),
+            None,
+            t0,
+        )
+        .unwrap();
+        let v = coast.speed(t1);
+        let e = smooth(coast.at(t1).0, 5000.0, v, Pace::Program, t1);
+        assert!((e.speed(t1) - v).abs() < 1e-6);
     }
 }

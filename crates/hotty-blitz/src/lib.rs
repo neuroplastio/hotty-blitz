@@ -3597,7 +3597,7 @@ impl Host {
         // shown past an edge is back at once: what is under the pointer
         // is what the press hits.
         if kind == PointerKind::Down {
-            self.settle_scrolls();
+            self.settle_scrolls(Some(surface));
             for s in self.surfaces.values_mut() {
                 s.drop_bands();
             }
@@ -3871,7 +3871,7 @@ impl Host {
         match phase {
             TouchPhase::Down => {
                 // A touch stops what coasts where it is (SPEC §5.3).
-                self.settle_scrolls();
+                self.settle_scrolls(None);
                 self.hold_bands();
                 // A touch that never lifted: the program's button is
                 // released.
@@ -4321,12 +4321,19 @@ impl Host {
         self.coasts = on;
     }
 
-    /// Every scroll that moves by itself stops where it is: the user's
-    /// next scroll, press or touch (SPEC §5.3).
-    pub(crate) fn settle_scrolls(&mut self) {
+    /// The user's next scroll, press or touch, on `surface` or on the
+    /// cells without one: every coast stops where it is, wherever it is,
+    /// as the hand's own (SPEC §5.3). A smooth scroll is on its way to a
+    /// target, the program's or a key's: it stops only on `surface`, and
+    /// on the others it arrives.
+    pub(crate) fn settle_scrolls(&mut self, surface: Option<&str>) {
         for (name, s) in self.surfaces.iter_mut().filter(|(_, s)| s.gliding()) {
             enter(&mut self.working, name);
-            s.settle_scroll();
+            if surface == Some(name.as_str()) {
+                s.settle_scroll();
+            } else {
+                s.settle_coasts();
+            }
         }
     }
 
@@ -4543,7 +4550,7 @@ impl Host {
             s.placed = false;
             s.motion = None;
             s.window = None;
-            s.settle_scroll();
+            s.arrive_scroll();
             s.drop_bands();
             s.hidden();
         }
