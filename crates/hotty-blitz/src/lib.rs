@@ -3593,9 +3593,14 @@ impl Host {
         if matches!(kind, PointerKind::Down | PointerKind::Leave) {
             self.gesture = None;
         }
-        // A press stops what coasts where it is (SPEC §5.3).
+        // A press stops what coasts where it is (SPEC §5.3), and what is
+        // shown past an edge is back at once: what is under the pointer
+        // is what the press hits.
         if kind == PointerKind::Down {
             self.settle_scrolls();
+            for s in self.surfaces.values_mut() {
+                s.drop_bands();
+            }
         }
         if self.program_press {
             return self.program_pointer(surface, kind, mods);
@@ -3858,11 +3863,16 @@ impl Host {
         self.leave();
         // A tap is a click of its own (SPEC §9).
         self.click_run = None;
+        // What a finger held past an edge springs back as it lifts.
+        if matches!(phase, TouchPhase::Up | TouchPhase::Cancel) {
+            self.release_bands();
+        }
         let mut out = CellsTouchOutcome::default();
         match phase {
             TouchPhase::Down => {
                 // A touch stops what coasts where it is (SPEC §5.3).
                 self.settle_scrolls();
+                self.hold_bands();
                 // A touch that never lifted: the program's button is
                 // released.
                 if let Some(f) = self.cells_finger.take()
@@ -4182,7 +4192,10 @@ impl Host {
 
     /// A scroll by (`dx`, `dy`) CSS pixels at device pixel (`x`, `y`) of
     /// `surface`, through the gesture's route (Host::scroll); `pan`: a
-    /// finger's, which goes with its contact point and hovers nothing.
+    /// finger's, which goes with its contact point and hovers nothing;
+    /// `band`: a hand's step, a touchpad's scroll or a finger's pan under
+    /// way, which shows the content past an edge where it stops (SPEC
+    /// §5.3).
     #[allow(clippy::too_many_arguments)]
     fn wheel_css(
         &mut self,
@@ -4193,6 +4206,7 @@ impl Host {
         dy: f64,
         mods: Mods,
         pan: bool,
+        band: bool,
     ) -> WheelOutcome {
         if dx == 0.0 && dy == 0.0 {
             return WheelOutcome::default();
@@ -4262,7 +4276,13 @@ impl Host {
         let mut out = WheelOutcome::default();
         match route {
             scroll::Route::Terminal => {}
-            scroll::Route::Stop => out.taken = true,
+            scroll::Route::Stop => {
+                out.taken = true;
+                // Where its way outward ended, the box shows the band.
+                if band && let Some(s) = self.surfaces.get_mut(surface) {
+                    s.wheel_stopped(cx, cy, dx, dy);
+                }
+            }
             scroll::Route::Doc(scroller) => {
                 out.taken = true;
                 let m = self.config.metrics;
@@ -4271,7 +4291,7 @@ impl Host {
                 // (SPEC §9.4: a touch's moves scroll, and hover nothing).
                 let hover = !pan && !self.button_hold.as_ref().is_some_and(|hold| hold.taken);
                 if let Some(s) = self.surfaces.get_mut(surface) {
-                    s.wheel_scroll(scroller, cx, cy, dx, dy, hover);
+                    s.wheel_scroll(scroller, cx, cy, dx, dy, hover, band);
                     // What the pointer is over changed under it (SPEC §9.4).
                     let cell = (
                         (x / m.cell_w.max(1) as f32).floor() as i32,
@@ -4307,6 +4327,21 @@ impl Host {
         for (name, s) in self.surfaces.iter_mut().filter(|(_, s)| s.gliding()) {
             enter(&mut self.working, name);
             s.settle_scroll();
+        }
+    }
+
+    /// A hand landed, a finger or the fingers on the touchpad: what
+    /// springs back from past an edge stays where it is, under it.
+    pub(crate) fn hold_bands(&mut self) {
+        for s in self.surfaces.values_mut() {
+            s.hold_bands();
+        }
+    }
+
+    /// The hand lifted: what it held past an edge springs back.
+    pub(crate) fn release_bands(&mut self) {
+        for s in self.surfaces.values_mut() {
+            s.release_bands();
         }
     }
 
@@ -4509,6 +4544,7 @@ impl Host {
             s.motion = None;
             s.window = None;
             s.settle_scroll();
+            s.drop_bands();
             s.hidden();
         }
         s.backdrop = false;

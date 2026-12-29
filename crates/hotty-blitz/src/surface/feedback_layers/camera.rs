@@ -217,6 +217,7 @@ impl Surface {
             return false;
         };
         if !self.dirty
+            || self.banded()
             || self.redeliver
             || self.unseen
             || self.has_feedback_scene()

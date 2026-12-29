@@ -1682,6 +1682,7 @@ impl Surface {
             self.cols = cols;
             self.rows = rows;
             self.settle_scroll();
+            self.drop_bands();
             self.set_dirty();
             self.damage.full = true;
         }
@@ -1981,11 +1982,23 @@ impl Surface {
         // The root's scroll as painted is whole device pixels, as a
         // browser snaps it: a scroll then moves pixels already painted
         // (`blit`), and they are the ones a whole repaint would paint.
+        //
+        // What a scroller shows past an edge (the band, surface/glide.rs)
+        // is added for the paint alone: to the root's scroll here, and to
+        // each box's offset, put back with it below.
         let exact = self.doc.viewport_scroll();
+        let band = self.glide.shown(Scroller::Viewport, self.tick);
         let dev = (
-            (exact.x * scale).round() as i64,
-            (exact.y * scale).round() as i64,
+            ((exact.x + band.0) * scale).round() as i64,
+            ((exact.y + band.1) * scale).round() as i64,
         );
+        let lifted = self.lift_bands();
+        // What changed in such a box was measured where it scrolls to, and
+        // was painted where its band showed it: the box is painted whole,
+        // as it is while its band moves.
+        for (id, _) in &lifted {
+            self.damage.touch(&self.doc, *id, scale);
+        }
         self.doc.set_viewport_scroll(blitz_dom::Point {
             x: dev.0 as f64 / scale,
             y: dev.1 as f64 / scale,
@@ -2034,6 +2047,7 @@ impl Surface {
             pan,
             (t0, t1, s1),
         );
+        self.lower_bands(lifted);
         self.doc.set_viewport_scroll(exact);
         self.track_root_scroll();
         // A piped frame that sent nothing to raster leaves the last one
@@ -5764,13 +5778,17 @@ impl Surface {
     }
 
     /// Where a step by (`dx`, `dy`) of a finger's pan that is latched to
-    /// `s` goes: to `s`, unless `s` can take none of it and the way
-    /// outward from it ends at the terminal. Then
+    /// `s` goes: to `s`, unless `s` can take none of it, shows nothing past
+    /// that edge, and the way outward from it ends at the terminal. Then
     /// it is the terminal's, as a pan past a document's edge was before
     /// pans were latched (SPEC §5.3).
     pub fn pan_route(&mut self, s: Scroller, dx: f64, dy: f64, stop_at_edge: bool) -> Route {
         self.resolve_for_input();
         let (axis, sign) = scroll::main_axis(dx, dy);
+        // What it shows past that edge it goes on pulling.
+        if self.glide.band(s, axis).is_some() {
+            return Route::Doc(s);
+        }
         let from = match s {
             Scroller::Viewport => None,
             Scroller::Node(id) => Some(id),
@@ -5786,14 +5804,39 @@ impl Surface {
     /// when the gesture comes to rest ([`Surface::wheel_rest`]). A pointer's
     /// scroll (`hover`) then hovers what came under it; a finger's hovers
     /// nothing, and what a pointer last hovered stays as it was.
-    pub fn wheel_scroll(&mut self, s: Scroller, x: f32, y: f32, dx: f64, dy: f64, hover: bool) {
+    ///
+    /// `band`: the step is a hand's, a touchpad's scroll or a finger's pan
+    /// under way. What `s` cannot take of it shows its content past the
+    /// edge, where its `overscroll-behavior` lets it (SPEC §5.3), and a
+    /// band it shows already takes the step first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wheel_scroll(
+        &mut self,
+        s: Scroller,
+        x: f32,
+        y: f32,
+        dx: f64,
+        dy: f64,
+        hover: bool,
+        band: bool,
+    ) {
         let pointer = std::mem::replace(&mut self.pointer_at, hover.then_some((x, y)));
         self.resolve_for_input();
         if !self.wheel_from.iter().any(|(w, _)| *w == s) {
             self.wheel_from.push((s, scroll::state(&self.doc, s, 3).0));
         }
+        let (dx, dy) = if band {
+            self.pull_bands(s, dx, dy)
+        } else {
+            (dx, dy)
+        };
+        let before = scroll::state(&self.doc, s, 3).0;
         if scroll::scroll_by(&mut self.doc, s, self.scroll_axes, dx, dy) {
             self.scrolled(s);
+        }
+        if band {
+            let after = scroll::state(&self.doc, s, 3).0;
+            self.stretch_by(s, dx - (after.0 - before.0), dy - (after.1 - before.1));
         }
         if !hover {
             self.pointer_at = pointer;
@@ -5810,6 +5853,8 @@ impl Surface {
     /// scrolled snaps, past where the gesture began, nearest where it ended
     /// (CSS Scroll Snap's intended direction and end position).
     pub fn wheel_rest(&mut self) {
+        // The hand is off: what it held past an edge springs back.
+        self.release_bands();
         if self.wheel_from.is_empty() {
             return;
         }

@@ -179,8 +179,20 @@ moves, whatever its CSS, and nothing shows a scrollbar.
   any other.
   A trackpad's momentum on macOS scrolls on as AppKit sends it
   (`HOTTY_SCROLL_MOMENTUM`), and nothing coasts on top of it.
-- A document's scroll does not bounce at an edge: it stops where it can
-  go no further.
+- Past an edge, where a touchpad's scroll, a finger's pan or a coast
+  stops, the content goes on with a resistance that grows and springs
+  back (SPEC §5.3), by the computed `overscroll-behavior` of the box that
+  scrolls, the root element's for the document, along each axis: `auto`
+  bounces where the scroll has nowhere further to go, `contain` at its
+  own edge, `none` not at all. Content that fits does not bounce, and a
+  wheel's notches never do. It is only shown: the offset the program
+  hears, `view`, hit tests and the scrollbar know nothing of it. A
+  surface that shows it is painted whole for as long, by no layers of
+  its panes, its stage or a drag. Reduced
+  motion turns neither this nor the coast off; a document that wants
+  that says so in its own media query. On macOS the momentum's steps
+  stretch it and the momentum's end lets it go; that was not tried on a
+  Mac.
 - `reveal` (SPEC §6.1) scrolls an element into view for the program: its
   top to the top of each box that holds it (`start`), its bottom to the
   bottom (`end`), or as little as it takes; across, as little as it

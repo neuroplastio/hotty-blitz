@@ -602,6 +602,7 @@ impl Surface {
 
     pub(crate) fn can_offer_feedback(&self) -> bool {
         let candidate = self.layers.declined.is_none()
+            && !self.banded()
             && self.feedback.parts.len() == 1
             && !self.handed
             && self.playing.is_empty();

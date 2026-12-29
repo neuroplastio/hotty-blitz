@@ -1300,3 +1300,119 @@ fn a_scene_without_a_worker_publishes_with_the_render() {
         presenter.matches_diagnostic(diagnostic(-8.0, "", state), "painted by the render");
     }
 }
+
+/// Two panes as a program slides them, and in the first a box that
+/// scrolls. The document scrolls (`scroll=3`), so its boxes bounce.
+fn panes_with_a_box(layers: bool) -> Host {
+    let rows: String = (0..20).map(|i| format!("<p>{i}</p>")).collect();
+    let doc = format!(
+        "<style>body{{margin:0;background:white}}\
+         #a,#b{{position:absolute;inset:0;overflow:hidden}}#a{{background:red}}\
+         #b{{background:blue}}\
+         #list{{width:100px;height:100px;overflow-y:auto;scrollbar-width:none;\
+         background:#123}}\
+         #list p{{margin:0;height:20px;background:#4a6}}</style>\
+         <div id=a><div id=list>{rows}</div></div>\
+         <div id=b style=\"transform:translateY(-240px)\"></div>"
+    );
+    let mut host = Host::new(crate::Config {
+        metrics: crate::Metrics {
+            cell_w: 8,
+            cell_h: 8,
+            scale: 1.,
+        },
+        ..crate::Config::default()
+    });
+    let effects = host.handle(&cmd(&[("a", "q"), ("n", "1"), ("v", "0.12")], ""));
+    host.pace(effects);
+    host.handle(&cmd(&[("a", "doc"), ("s", SURFACE), ("scroll", "3")], doc));
+    host.handle(&cmd(
+        &[
+            ("a", "place"),
+            ("s", SURFACE),
+            ("c", "50"),
+            ("r", "30"),
+            ("pace", "1"),
+        ],
+        "",
+    ));
+    host.render_dirty(&mut |_, _, _| {});
+    host.pane_layers = layers;
+    host
+}
+
+fn slide_panes(host: &mut Host, dy: f32) -> Vec<Effect> {
+    answer_delta(
+        host,
+        json!([
+            {"op":"attr","t":"a","k":"style","v":format!("transform:translateY({dy}px)")},
+            {"op":"attr","t":"b","k":"style","v":format!("transform:translateY({}px)",dy-240.)}
+        ]),
+    )
+}
+
+#[test]
+fn a_surface_that_shows_a_band_is_painted_the_ordinary_way() {
+    // A finger's pan: what it shows past an edge is held until it lifts.
+    let pad = |phase, dy| ScrollInput {
+        device: Device::Touch,
+        x: 50.0,
+        y: 50.0,
+        dy,
+        precise: true,
+        phase,
+        unit: ScrollUnit::Pixels,
+        ..ScrollInput::default()
+    };
+    // Without a band the panes are the embedder's to move.
+    let mut plain = panes_with_a_box(true);
+    let mut screen = Presenter::default();
+    screen.render(&mut plain, vec![]);
+    let effects = slide_panes(&mut plain, 20.);
+    screen.render(&mut plain, effects);
+    assert_eq!(screen.change, Some(Change::Promote));
+
+    // The hand holds the box past its start, and the program slides the
+    // panes: the frame shows the band, as one painted whole does.
+    let mut frames = Vec::new();
+    for layers in [true, false] {
+        let mut host = panes_with_a_box(layers);
+        let mut screen = Presenter::default();
+        screen.render(&mut host, vec![]);
+        assert!(host.scroll(SURFACE, &pad(ScrollPhase::Begin, 10.0)).taken);
+        let effects = host
+            .scroll(SURFACE, &pad(ScrollPhase::Update, -70.0))
+            .effects;
+        screen.render(&mut host, effects);
+        assert_eq!(screen.change, Some(Change::Flat));
+        let px = |flat: &[u8], x: usize, y: usize| flat[(y * 400 + x) * 4..][..3].to_vec();
+        assert_eq!(
+            px(&screen.flat, 50, 3),
+            [0x11, 0x22, 0x33],
+            "past the start"
+        );
+        for dy in [20., 60.] {
+            let effects = slide_panes(&mut host, dy);
+            screen.render(&mut host, effects);
+            assert_eq!(screen.change, Some(Change::Flat), "layers {layers}, {dy}");
+            assert!(!screen.attempted, "layers {layers}, {dy}");
+            let y = dy as usize + 3;
+            assert_eq!(
+                px(&screen.flat, 50, y),
+                [0x11, 0x22, 0x33],
+                "the band, {dy}"
+            );
+        }
+        frames.push(screen.flat.clone());
+        if layers {
+            // Let go and back at its edge, the panes are layers again.
+            host.scroll("", &pad(ScrollPhase::End, 0.0));
+            host.animate(Instant::now() + Duration::from_secs(5));
+            screen.render(&mut host, vec![]);
+            let effects = slide_panes(&mut host, 80.);
+            screen.render(&mut host, effects);
+            assert_eq!(screen.change, Some(Change::Promote));
+        }
+    }
+    assert!(frames[0] == frames[1], "as a host without layers paints it");
+}

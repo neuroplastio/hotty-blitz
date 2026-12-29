@@ -1,10 +1,19 @@
 //! The scrolls of a surface that move by themselves (SPEC §5.3, glide.rs):
-//! where one begins, its step at each frame, and what ends it.
+//! where one begins, its step at each frame, and what ends it; and the
+//! band, what a scroller shows past an edge.
+//!
+//! The band is only shown. A scroller's offset stays in its range, so what
+//! the program hears (`view`, §9.5), hit tests and deltas know nothing of
+//! it: the painter is given the offset with the band added for the time
+//! of the paint ([`Surface::lift_bands`]), as it is given the root's
+//! scroll snapped to device pixels. Text a delta appends while a box is
+//! past its end leaves the offset where a delta leaves it, and the band
+//! goes on from the distance it shows.
 
 use super::Surface;
-use crate::glide::{Curve, Mover};
+use crate::glide::{Band, Curve, Mover};
 use crate::scroll::{self, Axis, Scroller};
-use blitz_dom::ScrollSnapIntent;
+use blitz_dom::{NodeId, Point, ScrollSnapIntent};
 use std::time::Instant;
 
 impl Surface {
@@ -15,10 +24,13 @@ impl Surface {
         self.glide.moving()
     }
 
-    /// When the scrolls that move by themselves want their next frame: the
-    /// display's next after the last drawn.
+    /// When the scrolls that move by themselves, and the bands springing
+    /// back, want their next frame: the display's next after the last
+    /// drawn.
     pub(super) fn glide_due(&self) -> Option<Instant> {
-        self.gliding().then(|| self.framed + self.frame_interval)
+        self.glide
+            .playing()
+            .then(|| self.framed + self.frame_interval)
     }
 
     /// The gesture that scrolled `s` ended at `speed` (CSS px per ms, the
@@ -60,23 +72,41 @@ impl Surface {
             Mover::coast(s, Axis::X, at.0, share.0, curve, aim(snap.0, rest.0), now),
             Mover::coast(s, Axis::Y, at.1, share.1, curve, aim(snap.1, rest.1), now),
         ];
-        self.glide.replace(s, movers.into_iter().flatten());
+        // Past an edge already, the band springs back: nothing coasts on
+        // from there.
+        let banded: Vec<Axis> = self
+            .glide
+            .bands
+            .iter()
+            .filter(|b| b.scroller == s)
+            .map(|b| b.axis)
+            .collect();
+        let movers = movers
+            .into_iter()
+            .flatten()
+            .filter(|m| !banded.contains(&m.axis));
+        self.glide.replace(s, movers);
+        if !self.glide.movers.iter().any(|m| m.scroller == s) {
+            return;
+        }
         if !self.wheel_from.iter().any(|(w, _)| *w == s) {
             self.wheel_from.push((s, at));
         }
     }
 
-    /// Moves what scrolls by itself to where it is at `now`. A scroller
-    /// that came to rest, or to its edge, moves no more, and what it
-    /// scrolled has snapped. True if anything moved.
+    /// Moves what scrolls by itself to where it is at `now`, and the bands
+    /// let go to where they have sprung back to. A scroller that came to
+    /// rest, or to its edge, moves no more, and what it scrolled has
+    /// snapped; a coast that reaches an edge throws the band there by the
+    /// speed it has left. True if anything moved.
     pub(super) fn glide(&mut self, now: Instant) -> bool {
-        if !self.gliding() {
+        if !self.glide.playing() {
             return false;
         }
         // Forward only, as the document's time (`tick`).
         let now = now.max(self.tick);
         self.resolve_for_input();
-        let mut moved = false;
+        let mut moved = self.spring_bands(now);
         for s in self.glide.scrollers() {
             let at = scroll::state(&self.doc, s, 3).0;
             let mut to = at;
@@ -100,6 +130,17 @@ impl Surface {
                 Axis::X => (got.0 - to.0).abs() > 0.5,
                 Axis::Y => (got.1 - to.1).abs() > 0.5,
             };
+            let thrown: Vec<(Axis, f64)> = self
+                .glide
+                .movers
+                .iter()
+                .filter(|m| m.scroller == s && short(m))
+                .map(|m| (m.axis, m.speed(now)))
+                .collect();
+            for (axis, speed) in thrown {
+                self.throw_band(s, axis, speed, now);
+                moved = true;
+            }
             self.glide
                 .movers
                 .retain(|m| m.scroller != s || !(resting || short(m)));
@@ -119,6 +160,216 @@ impl Surface {
         if self.glide.movers.iter().any(|m| m.scroller == s) {
             self.glide.replace(s, []);
             self.set_dirty();
+        }
+    }
+
+    /// The pictures of `s` change with its band: what it shows is painted
+    /// again. The root's pixels move at the next render, as for a scroll.
+    fn band_moved(&mut self, s: Scroller) {
+        if let Scroller::Node(id) = s {
+            let scale = self.viewport.2 as f64;
+            self.damage.touch(&self.doc, id, scale);
+        }
+        self.set_dirty();
+    }
+
+    /// A precise scroll's step went `by` CSS pixels past where `s` stops
+    /// along `axis`: `s` shows its content that far past the edge, less
+    /// the resistance (SPEC §5.3), if its `overscroll-behavior` lets it,
+    /// as its computed style says now.
+    fn stretch(&mut self, s: Scroller, axis: Axis, by: f64, now: Instant) {
+        if by.abs() < 0.01 {
+            return;
+        }
+        if !scroll::bounces(&self.doc, s, self.scroll_axes, axis) {
+            if self.glide.band(s, axis).is_some() {
+                self.glide
+                    .bands
+                    .retain(|b| !(b.scroller == s && b.axis == axis));
+                self.band_moved(s);
+            }
+            return;
+        }
+        if self.glide.band(s, axis).is_none() {
+            let port = scroll::port_along(&self.doc, s, axis);
+            self.glide.bands.push(Band::held(s, axis, port));
+        }
+        if let Some(b) = self.glide.band(s, axis) {
+            b.pull(by, now);
+        }
+        self.band_moved(s);
+    }
+
+    /// A coast of `s` reached its edge along `axis` at `speed`: the band
+    /// it throws, where `s` bounces and shows none already.
+    fn throw_band(&mut self, s: Scroller, axis: Axis, speed: f64, now: Instant) {
+        if speed == 0.0
+            || self.glide.band(s, axis).is_some()
+            || !scroll::bounces(&self.doc, s, self.scroll_axes, axis)
+        {
+            return;
+        }
+        let port = scroll::port_along(&self.doc, s, axis);
+        self.glide
+            .bands
+            .push(Band::thrown(s, axis, port, speed, now));
+        self.band_moved(s);
+    }
+
+    /// The hand's step by (`dx`, `dy`) on `s` takes first what `s` shows
+    /// past an edge, where it is by now: back towards the content the band
+    /// shortens, and what is left of the step once it is gone scrolls.
+    /// Returns that.
+    pub(super) fn pull_bands(&mut self, s: Scroller, dx: f64, dy: f64) -> (f64, f64) {
+        let now = Instant::now().max(self.tick);
+        let mut left = (dx, dy);
+        let mut pulled = false;
+        for (axis, d) in [(Axis::X, &mut left.0), (Axis::Y, &mut left.1)] {
+            if *d == 0.0 || self.glide.band(s, axis).is_none() {
+                continue;
+            }
+            pulled = true;
+            // Its `overscroll-behavior` as it is by now: one that no
+            // longer bounces shows nothing past its edge from this step.
+            if !scroll::bounces(&self.doc, s, self.scroll_axes, axis) {
+                self.glide
+                    .bands
+                    .retain(|b| !(b.scroller == s && b.axis == axis));
+            } else if let Some(b) = self.glide.band(s, axis) {
+                *d = b.pull(*d, now);
+            }
+        }
+        if pulled {
+            self.glide.bands.retain(|b| !b.slack());
+            self.band_moved(s);
+        }
+        left
+    }
+
+    /// What `s` could not take of the hand's step, (`dx`, `dy`) past its
+    /// edges: the band there.
+    pub(super) fn stretch_by(&mut self, s: Scroller, dx: f64, dy: f64) {
+        let now = Instant::now().max(self.tick);
+        self.stretch(s, Axis::X, dx, now);
+        self.stretch(s, Axis::Y, dy, now);
+    }
+
+    /// A precise scroll by (`dx`, `dy`) at CSS pixel (`x`, `y`) that
+    /// nothing took: where its way outward ended (`overscroll-behavior`,
+    /// or the root on a screen that hands nothing on), the box there shows
+    /// the band, along the axis the scroll mostly moves.
+    pub fn wheel_stopped(&mut self, x: f32, y: f32, dx: f64, dy: f64) {
+        if self.scroll_axes == 0 {
+            return;
+        }
+        self.resolve_for_input();
+        let (px, py) = self.page(x, y);
+        let from = self.doc.hit(px, py).map(|h| h.node_id);
+        let (axis, _) = scroll::main_axis(dx, dy);
+        let Some(s) = scroll::stopped_at(&self.doc, from, self.scroll_axes, axis) else {
+            return;
+        };
+        // Its rest lets the band go, as a gesture's that scrolled.
+        if !self.wheel_from.iter().any(|(w, _)| *w == s) {
+            self.wheel_from.push((s, scroll::state(&self.doc, s, 3).0));
+        }
+        let (dx, dy) = match axis {
+            Axis::X => (dx, 0.0),
+            Axis::Y => (0.0, dy),
+        };
+        let (dx, dy) = self.pull_bands(s, dx, dy);
+        self.stretch_by(s, dx, dy);
+    }
+
+    /// The hand lifted: every band it held springs back.
+    pub fn release_bands(&mut self) {
+        let now = Instant::now().max(self.tick);
+        let mut any = false;
+        for b in self.glide.bands.iter_mut().filter(|b| b.is_held()) {
+            b.release(now);
+            any = true;
+        }
+        if any {
+            self.set_dirty();
+        }
+    }
+
+    /// A hand landed: every band springing back stays where it is, under
+    /// it.
+    pub fn hold_bands(&mut self) {
+        let now = Instant::now().max(self.tick);
+        for b in self.glide.bands.iter_mut() {
+            b.hold(now);
+        }
+    }
+
+    /// Every band is gone at once: a press, so that what is under the
+    /// pointer is what it hits; another size, a hide.
+    pub fn drop_bands(&mut self) {
+        for s in std::mem::take(&mut self.glide.bands)
+            .into_iter()
+            .map(|b| b.scroller)
+        {
+            self.band_moved(s);
+        }
+    }
+
+    /// The bands let go, at `now`: painted where they have sprung back
+    /// to, and gone once they rest. True if any moved.
+    fn spring_bands(&mut self, now: Instant) -> bool {
+        let sprung: Vec<Scroller> = self
+            .glide
+            .bands
+            .iter()
+            .filter(|b| !b.is_held())
+            .map(|b| b.scroller)
+            .collect();
+        self.glide.bands.retain(|b| !b.rests(now));
+        for s in &sprung {
+            self.band_moved(*s);
+        }
+        !sprung.is_empty()
+    }
+
+    /// Whether a scroller of the surface shows its content past an edge.
+    /// The band is added for an ordinary paint alone, so the surface is
+    /// painted that way, and by no layers of its own, for as long.
+    pub(super) fn banded(&self) -> bool {
+        !self.glide.bands.is_empty()
+    }
+
+    /// For the time of a paint, every box that shows a band has its scroll
+    /// offset with the band added, past its range. Returns what
+    /// [`Surface::lower_bands`] puts back, before anything else reads an
+    /// offset. The root's band goes with the scroll the render paints at.
+    pub(super) fn lift_bands(&mut self) -> Vec<(NodeId, Point<f64>)> {
+        let now = self.tick;
+        let mut lifted: Vec<(NodeId, Point<f64>)> = Vec::new();
+        for b in &self.glide.bands {
+            let Scroller::Node(id) = b.scroller else {
+                continue;
+            };
+            if lifted.iter().any(|(l, _)| *l == id) {
+                continue;
+            }
+            let (bx, by) = self.glide.shown(b.scroller, now);
+            if let Some(node) = self.doc.get_node_mut(id) {
+                let real = *node.scroll_offset();
+                *node.scroll_offset_mut() = Point {
+                    x: real.x + bx,
+                    y: real.y + by,
+                };
+                lifted.push((id, real));
+            }
+        }
+        lifted
+    }
+
+    pub(super) fn lower_bands(&mut self, lifted: Vec<(NodeId, Point<f64>)>) {
+        for (id, real) in lifted {
+            if let Some(node) = self.doc.get_node_mut(id) {
+                *node.scroll_offset_mut() = real;
+            }
         }
     }
 

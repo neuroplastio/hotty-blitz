@@ -111,6 +111,101 @@ fn contains(doc: &BaseDocument, id: NodeId, axis: Axis) -> bool {
         })
 }
 
+/// Whether `s`, at an edge along `axis`, shows its content past it (SPEC
+/// §5.3, the band): it scrolls along `axis`, and its `overscroll-behavior`
+/// there, the root element's for the viewport, is not `none`. One whose
+/// content fits does not scroll, and does not bounce.
+pub fn bounces(doc: &BaseDocument, s: Scroller, axes: u8, axis: Axis) -> bool {
+    let Some(id) = element(doc, s) else {
+        return false;
+    };
+    let (_, max) = state(doc, s, axes);
+    let span = match axis {
+        Axis::X => max.0,
+        Axis::Y => max.1,
+    };
+    let none = doc
+        .get_node(id)
+        .and_then(|n| n.primary_styles())
+        .is_some_and(|s| {
+            let b = match axis {
+                Axis::X => s.slow_clone_overscroll_behavior_x(),
+                Axis::Y => s.slow_clone_overscroll_behavior_y(),
+            };
+            b == OverscrollBehavior::None
+        });
+    span >= 1.0 && !none
+}
+
+/// The length of `s`'s scrollport along `axis`, in CSS pixels.
+pub fn port_along(doc: &BaseDocument, s: Scroller, axis: Axis) -> f64 {
+    let (w, h) = port(doc, s);
+    match axis {
+        Axis::X => w,
+        Axis::Y => h,
+    }
+}
+
+/// Where a scroll that [`route`] stopped ([`Route::Stop`]) ended its way
+/// outward from `from`: the box whose `overscroll-behavior` kept it, or,
+/// where none did and it stopped past the root, the outermost scroller on
+/// the way that scrolls along `axis`. That one shows the band, if it
+/// [`bounces`]. None where nothing on the way scrolls along `axis`.
+pub fn stopped_at(
+    doc: &BaseDocument,
+    from: Option<NodeId>,
+    axes: u8,
+    axis: Axis,
+) -> Option<Scroller> {
+    if axes & axis.bit() == 0 {
+        return None;
+    }
+    let root = root(doc)?;
+    let source = viewport_source(doc);
+    let mut last = None;
+    let mut cur = from.or(Some(root));
+    while let Some(id) = cur {
+        let node = doc.get_node(id)?;
+        let next = node.parent;
+        if !node.is_element() || source.is_some_and(|(_, body)| body == Some(id)) {
+            cur = next;
+            continue;
+        }
+        let (s, scrolls) = if id == root {
+            let (src, _) = source.unwrap_or((root, None));
+            let o = overflow(doc, src, axis);
+            (
+                Scroller::Viewport,
+                !matches!(o, Overflow::Hidden | Overflow::Clip),
+            )
+        } else {
+            let o = overflow(doc, id, axis);
+            (
+                Scroller::Node(id),
+                matches!(o, Overflow::Auto | Overflow::Scroll),
+            )
+        };
+        if scrolls {
+            let (_, max) = state(doc, s, axes);
+            let span = match axis {
+                Axis::X => max.0,
+                Axis::Y => max.1,
+            };
+            if span >= 1.0 {
+                last = Some(s);
+                if contains(doc, id, axis) {
+                    return last;
+                }
+            }
+        }
+        if id == root {
+            break;
+        }
+        cur = next;
+    }
+    last
+}
+
 /// The element whose overflow the viewport takes (CSS Overflow 3): the
 /// root's, or the body's where the root's is `visible` both ways. The body
 /// then scrolls nothing itself.

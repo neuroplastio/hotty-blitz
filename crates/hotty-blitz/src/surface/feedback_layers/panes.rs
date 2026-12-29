@@ -157,6 +157,7 @@ impl Surface {
             return false;
         };
         if self.layers.camera.is_some()
+            || self.banded()
             || !self.dirty
             || self.redeliver
             || self.unseen

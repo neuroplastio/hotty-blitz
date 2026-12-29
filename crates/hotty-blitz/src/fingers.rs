@@ -489,8 +489,10 @@ impl Host {
 
     fn finger_down(&mut self, surface: &str, p: &PointerInput) -> TouchOutcome {
         let mut out = TouchOutcome::default();
-        // A touch stops what coasts where it is (SPEC §5.3).
+        // A touch stops what coasts where it is (SPEC §5.3), and holds
+        // what springs back from past an edge.
         self.settle_scrolls();
+        self.hold_bands();
         // The same finger again: the platform lost its lift.
         if self.finger_at(p.id).is_some() {
             out.effects = self.finger_cancel(p.id).effects;
@@ -861,6 +863,8 @@ impl Host {
 
     fn finger_up(&mut self, p: &PointerInput) -> TouchOutcome {
         let mut out = TouchOutcome::default();
+        // What the finger held past an edge springs back.
+        self.release_bands();
         let Some(i) = self.finger_at(p.id) else {
             return out;
         };
@@ -904,6 +908,7 @@ impl Host {
     /// gesture it was in ends (SPEC §9.1, §9.8), and it is gone.
     fn finger_cancel(&mut self, id: u64) -> TouchOutcome {
         let mut out = TouchOutcome::default();
+        self.release_bands();
         if self.finger_at(id).is_none() {
             return out;
         }
@@ -1623,6 +1628,15 @@ impl Host {
         if !matches!(w.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd) {
             self.settle_scrolls();
         }
+        // The fingers on the touchpad hold what springs back from past an
+        // edge, and their lift lets it go: a finger's pan ends so too.
+        // Where the platform sends momentum after the lift, its steps take
+        // the band over again, and its end lets it go.
+        match w.phase {
+            ScrollPhase::Begin => self.hold_bands(),
+            ScrollPhase::End | ScrollPhase::MomentumEnd => self.release_bands(),
+            _ => {}
+        }
         // A stage's scroll that begins anew, ends or stops coasting where
         // the pointer is by now, over something else: the stage hears it.
         let mut left = Vec::new();
@@ -1763,6 +1777,13 @@ impl Host {
                         dy,
                         w.mods,
                         w.device == Device::Touch,
+                        // What follows the hand shows past an edge: its
+                        // own steps, and the platform's momentum after.
+                        w.precise
+                            && matches!(
+                                w.phase,
+                                ScrollPhase::Begin | ScrollPhase::Update | ScrollPhase::Momentum
+                            ),
                     );
                     out.taken = o.taken;
                     out.effects.extend(o.effects);
