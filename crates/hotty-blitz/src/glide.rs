@@ -4,7 +4,8 @@
 //! that grows, until it springs back; as browsers on touch devices have
 //! them. And the smooth scroll of CSS `scroll-behavior`: the program's
 //! scroll or a key's that goes to its target over a short time, as
-//! Chromium times it.
+//! Chromium times it; and a wheel's notch that does, where the document
+//! asks for it.
 //!
 //! Every position here is a closed form of the time since the motion
 //! began, so where it rests does not depend on when its frames fall. The
@@ -55,6 +56,14 @@ const PROGRAM_FRAMES: f64 = 90.0;
 /// A key's smooth scroll lasts this many frames, whatever its distance:
 /// Chromium's, 150 ms.
 const KEY_FRAMES: f64 = 9.0;
+/// A notch's smooth scroll lasts fewer frames the further it goes, one
+/// less for every `WHEEL_PER` CSS pixels from `WHEEL_FRAMES`, between
+/// `WHEEL_LEAST` and `WHEEL_MOST`: Chromium's, 200 ms up to 120 px and
+/// 100 ms from 480 px.
+const WHEEL_FRAMES: f64 = 14.0;
+const WHEEL_PER: f64 = 60.0;
+const WHEEL_LEAST: f64 = 6.0;
+const WHEEL_MOST: f64 = 12.0;
 /// A smooth scroll that takes a moving one over lasts no longer than this
 /// many times what its distance takes at the speed it has, so that a near
 /// target does not slow it to a crawl first: Chromium's.
@@ -67,6 +76,9 @@ pub(crate) enum Pace {
     Program,
     /// A key that scrolls.
     Key,
+    /// A wheel's notch, where the document asks for it
+    /// (`--hotty-wheel-behavior`).
+    Wheel,
 }
 
 impl Pace {
@@ -75,13 +87,16 @@ impl Pace {
         match self {
             Pace::Program => by.abs().sqrt().min(PROGRAM_FRAMES) * FRAME,
             Pace::Key => KEY_FRAMES * FRAME,
+            Pace::Wheel => {
+                (WHEEL_FRAMES - by.abs() / WHEEL_PER).clamp(WHEEL_LEAST, WHEEL_MOST) * FRAME
+            }
         }
     }
 
     fn curve(self) -> [f64; 4] {
         match self {
             Pace::Program => PROGRAM,
-            Pace::Key => EASE,
+            Pace::Key | Pace::Wheel => EASE,
         }
     }
 }
@@ -272,6 +287,12 @@ impl Mover {
     /// also where it eases to a snap position.
     pub fn coasts(&self) -> bool {
         self.pace.is_none()
+    }
+
+    /// Whether it is a wheel's notches': the next notch adds to its
+    /// target, where any other scroll of the user's stops it.
+    pub fn wheels(&self) -> bool {
+        self.pace == Some(Pace::Wheel)
     }
 }
 

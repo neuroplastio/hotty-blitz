@@ -25,6 +25,7 @@ use blitz_dom::{
 };
 use std::time::{Duration, Instant};
 use style::computed_values::visibility::T as Visibility;
+use style::custom_properties::Name;
 use style::values::computed::{Overflow, OverscrollBehavior, TouchAction};
 
 /// The axes a document asked to scroll along (`scroll`, SPEC §5.1): 1
@@ -146,6 +147,28 @@ pub fn smooth(doc: &BaseDocument, s: Scroller) -> bool {
         .and_then(|n| n.primary_styles())
         .is_some_and(|s| {
             s.clone_scroll_behavior() == style::computed_values::scroll_behavior::T::Smooth
+        })
+}
+
+/// The custom property, without its `--`, by which a document asks for a
+/// wheel's notches to move its scrollers smoothly: `smooth`, and anything
+/// else is at once. It inherits, as a custom property does. The name is
+/// here and nowhere else.
+pub const WHEEL_BEHAVIOR: &str = "hotty-wheel-behavior";
+
+/// Whether a wheel's notch moves `s` to its target over a short time: its
+/// computed [`WHEEL_BEHAVIOR`] is `smooth`, the root element's for the
+/// viewport. Apart from `scroll-behavior`, which is the program's scrolls
+/// and the keys' ([`smooth`]).
+pub fn wheel_smooth(doc: &BaseDocument, s: Scroller) -> bool {
+    element(doc, s)
+        .and_then(|id| doc.get_node(id))
+        .and_then(|n| n.primary_styles())
+        .is_some_and(|s| {
+            s.custom_properties()
+                .get_for_cssom(&Name::from(WHEEL_BEHAVIOR))
+                .and_then(|v| v.as_universal())
+                .is_some_and(|v| v.css.trim().eq_ignore_ascii_case("smooth"))
         })
 }
 

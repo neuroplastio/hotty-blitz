@@ -145,6 +145,12 @@ fn on_screen(p: &PointerInput, offset: (f32, f32)) -> PointerInput {
     }
 }
 
+/// A wheel's notch: a mouse's scroll that is not precise. A touchpad's
+/// scroll and a finger's pan follow the hand, and are none.
+fn notch(w: &ScrollInput) -> bool {
+    w.device == Device::Mouse && !w.precise
+}
+
 /// Whether `a` and `b` come from one pointer: the mouse, the pen and a
 /// touchpad's pointer are one, a finger is its own by its id.
 pub(crate) fn same_pointer(a: &PointerInput, b: &PointerInput) -> bool {
@@ -1625,7 +1631,10 @@ impl Host {
     ) -> WheelOutcome {
         // The user's next scroll stops what coasts where it is (SPEC
         // §5.3): a touchpad's begins as its fingers touch.
-        if !matches!(w.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd) {
+        // A wheel's notch may add to what the notches before it left.
+        if notch(w) {
+            self.settle_for_notch(surface);
+        } else if !matches!(w.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd) {
             self.settle_scrolls(Some(surface));
         }
         // The fingers on the touchpad hold what springs back from past an
@@ -1784,6 +1793,7 @@ impl Host {
                                 w.phase,
                                 ScrollPhase::Begin | ScrollPhase::Update | ScrollPhase::Momentum
                             ),
+                        notch(w),
                     );
                     out.taken = o.taken;
                     out.effects.extend(o.effects);

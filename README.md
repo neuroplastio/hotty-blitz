@@ -201,6 +201,14 @@ moves, whatever its CSS, and nothing shows a scrollbar.
   150 ms). A new target on the way goes on from there with its speed,
   the user's next scroll or press on its surface takes over where it is,
   and with snapping it goes straight to the snap position.
+- A wheel's notches move a box smoothly where its computed
+  `--hotty-wheel-behavior` is `smooth` (a custom property, inherited;
+  the root element's for the document), timed as Chromium times a
+  wheel's: a notch on the way adds to the target and keeps the speed.
+  Anything else is at once, as ever. At an edge it stops, with no band
+  and no coast, and a touchpad and a finger follow the hand whatever it
+  says. It is apart from `scroll-behavior`; the host lists the feature
+  `smoothscroll` for the two.
 - `reveal` (SPEC §6.1) scrolls an element into view for the program: its
   top to the top of each box that holds it (`start`), its bottom to the
   bottom (`end`), or as little as it takes; across, as little as it

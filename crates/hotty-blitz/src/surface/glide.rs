@@ -515,6 +515,96 @@ impl Surface {
         self.set_dirty();
     }
 
+    /// A wheel's notch for `s`, which its gesture at CSS pixel (`x`, `y`)
+    /// is latched to, by (`dx`, `dy`) CSS pixels. Where `s`'s style asks
+    /// for it ([`scroll::wheel_smooth`], read at each notch) `s` goes to
+    /// where the notch puts it over a short time, timed as Chromium times
+    /// a wheel's: a notch that comes on the way adds to the target and
+    /// keeps the speed. Where `s` snaps, the target is the snap position
+    /// the notches so far come to. At an edge it stops: a notch shows
+    /// nothing past it and leaves no coast. Where the style does not ask,
+    /// the notch scrolls at once, as [`Surface::wheel_scroll`] has it.
+    pub fn wheel_notch(&mut self, s: Scroller, at: (f32, f32), by: (f64, f64), hover: bool) {
+        self.resolve_for_input();
+        let own: Vec<Mover> = self
+            .glide
+            .movers
+            .iter()
+            .filter(|m| m.scroller == s)
+            .copied()
+            .collect();
+        if !scroll::wheel_smooth(&self.doc, s) {
+            // No longer asked for, by a delta or a class: what the
+            // notches before left stops where it is.
+            if !own.is_empty() {
+                self.glide.replace(s, []);
+                self.set_dirty();
+            }
+            // On the document resolved above: a notch costs one resolve
+            // either way.
+            let pointer = std::mem::replace(&mut self.pointer_at, hover.then_some(at));
+            self.wheel_resolved(s, by.0, by.1, false);
+            if !hover {
+                self.pointer_at = pointer;
+            }
+            return;
+        }
+        let now = Instant::now().max(self.tick);
+        let axes = self.scroll_axes;
+        let (is, max) = scroll::state(&self.doc, s, 3);
+        let from = match self.wheel_from.iter().find(|(w, _)| *w == s) {
+            Some((_, from)) => *from,
+            None => {
+                self.wheel_from.push((s, is));
+                is
+            }
+        };
+        let mover = |axis: Axis| own.iter().find(|m| m.axis == axis);
+        let want = |axis: Axis, is: f64, by: f64, max: f64| {
+            let by = if axes & axis.bit() != 0 { by } else { 0.0 };
+            (mover(axis).map_or(is, |m| m.rest()) + by).clamp(0.0, max)
+        };
+        let want = (
+            want(Axis::X, is.0, by.0, max.0),
+            want(Axis::Y, is.1, by.1, max.1),
+        );
+        let to = scroll::snap_target(&self.doc, s, from, want, ScrollSnapIntent::Direction)
+            .unwrap_or(want);
+        let movers: Vec<Mover> = [(Axis::X, is.0, to.0), (Axis::Y, is.1, to.1)]
+            .into_iter()
+            .filter_map(|(axis, is, to)| match mover(axis) {
+                // The target it has already: it goes on as it went.
+                Some(m) if (m.rest() - to).abs() < 0.01 => Some(*m),
+                had => {
+                    let speed = had.map_or(0.0, |m| m.speed(now));
+                    Mover::smooth(s, axis, (is, to), speed, Pace::Wheel, now)
+                }
+            })
+            .collect();
+        if movers.is_empty() && own.is_empty() {
+            return;
+        }
+        self.glide.replace(s, movers);
+        // Its scrollbars show, and what the pointer is over is found
+        // again at each of its frames.
+        let pointer = std::mem::replace(&mut self.pointer_at, hover.then_some(at));
+        self.scrolled(s);
+        if !hover {
+            self.pointer_at = pointer;
+        }
+    }
+
+    /// A wheel's notch came: what scrolls by itself stops where it is, as
+    /// for any scroll of the user's ([`Surface::settle_scroll`]), but for
+    /// what the notches before it left, which this one may add to.
+    pub fn settle_for_notch(&mut self) {
+        let before = self.glide.movers.len();
+        self.glide.movers.retain(|m| m.wheels());
+        if self.glide.movers.len() != before {
+            self.set_dirty();
+        }
+    }
+
     /// The coasts stop where they are, as in [`Surface::settle_scroll`]:
     /// the user's next scroll, press or touch landed on another surface,
     /// and what scrolls smoothly here goes on to its target.

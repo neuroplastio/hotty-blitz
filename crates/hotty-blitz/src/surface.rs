@@ -5824,6 +5824,15 @@ impl Surface {
     ) {
         let pointer = std::mem::replace(&mut self.pointer_at, hover.then_some((x, y)));
         self.resolve_for_input();
+        self.wheel_resolved(s, dx, dy, band);
+        if !hover {
+            self.pointer_at = pointer;
+        }
+    }
+
+    /// [`Surface::wheel_scroll`]'s step, on a document resolved for it and
+    /// with the pointer where the step has it.
+    fn wheel_resolved(&mut self, s: Scroller, dx: f64, dy: f64, band: bool) {
         if !self.wheel_from.iter().any(|(w, _)| *w == s) {
             self.wheel_from.push((s, scroll::state(&self.doc, s, 3).0));
         }
@@ -5839,9 +5848,6 @@ impl Surface {
         if band {
             let after = scroll::state(&self.doc, s, 3).0;
             self.stretch_by(s, dx - (after.0 - before.0), dy - (after.1 - before.1));
-        }
-        if !hover {
-            self.pointer_at = pointer;
         }
     }
 
@@ -5861,7 +5867,13 @@ impl Surface {
             return;
         }
         self.resolve();
-        for (s, from) in std::mem::take(&mut self.wheel_from) {
+        // What still moves by itself, a notch's smooth scroll, rests
+        // where it goes: on its snap position already.
+        let (moving, rests): (Vec<_>, Vec<_>) = std::mem::take(&mut self.wheel_from)
+            .into_iter()
+            .partition(|(s, _)| self.glide.movers.iter().any(|m| m.scroller == *s));
+        self.wheel_from = moving;
+        for (s, from) in rests {
             if scroll::snap_at_rest(&mut self.doc, s, from, ScrollSnapIntent::Direction) {
                 self.scrolled(s);
             }

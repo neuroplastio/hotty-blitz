@@ -294,7 +294,7 @@ fn caps_report_the_settings_and_their_changes() {
     );
     assert_eq!(
         caps["features"],
-        serde_json::json!(["passthrough", "hover", "menu"])
+        serde_json::json!(["passthrough", "hover", "menu", "smoothscroll"])
     );
     for gone in [
         "keys", "menu", "events", "ops", "cell", "scroll", "steps", "drop",
@@ -320,7 +320,7 @@ fn caps_report_the_settings_and_their_changes() {
     let changed = body(&replies(&fx)[0].payload);
     assert_eq!(
         changed,
-        serde_json::json!({"mod": "ctrl", "edit": {}, "features": ["passthrough", "hover"]})
+        serde_json::json!({"mod": "ctrl", "edit": {}, "features": ["passthrough", "hover", "smoothscroll"]})
     );
 }
 
@@ -333,7 +333,7 @@ fn caps_list_backdrop_where_the_terminal_draws_them() {
     let r = replies(&h.handle(&cmd(&[("a", "q"), ("v", "0.11")], b"")));
     assert_eq!(
         body(&r[0].payload)["features"],
-        serde_json::json!(["hover"])
+        serde_json::json!(["hover", "smoothscroll"])
     );
     h.set_backdrops(true);
     let r = replies(&h.take_events());
@@ -344,20 +344,20 @@ fn caps_list_backdrop_where_the_terminal_draws_them() {
     );
     assert_eq!(
         body(&r[0].payload),
-        serde_json::json!({"features": ["hover", "backdrop"]})
+        serde_json::json!({"features": ["hover", "backdrop", "smoothscroll"]})
     );
     h.set_passthrough(true);
     h.take_events();
     let r = replies(&h.handle(&cmd(&[("a", "q"), ("v", "0.11")], b"")));
     assert_eq!(
         body(&r[0].payload)["features"],
-        serde_json::json!(["passthrough", "hover", "backdrop"])
+        serde_json::json!(["passthrough", "hover", "backdrop", "smoothscroll"])
     );
     h.set_backdrops(false);
     let r = replies(&h.take_events());
     assert_eq!(
         body(&r[0].payload),
-        serde_json::json!({"features": ["passthrough", "hover"]})
+        serde_json::json!({"features": ["passthrough", "hover", "smoothscroll"]})
     );
 }
 
@@ -397,7 +397,10 @@ fn caps_list_backdrop_however_they_are_chunked() {
     let r = replies(&fx);
     assert_eq!(r.len(), 1, "{r:?}");
     let caps = body(&r[0].payload);
-    assert_eq!(caps["features"], serde_json::json!(["hover", "backdrop"]));
+    assert_eq!(
+        caps["features"],
+        serde_json::json!(["hover", "backdrop", "smoothscroll"])
+    );
     assert_eq!(caps["net"]["img-src"].as_array().map(Vec::len), Some(200));
 
     // A `caps` event with `features` and an `edit` long enough to be
@@ -427,7 +430,7 @@ fn caps_list_backdrop_however_they_are_chunked() {
     let changed = body(&r[0].payload);
     assert_eq!(
         changed["features"],
-        serde_json::json!(["hover", "menu", "backdrop"])
+        serde_json::json!(["hover", "menu", "backdrop", "smoothscroll"])
     );
     assert_eq!(changed["edit"]["copy"].as_array().map(Vec::len), Some(52));
 
@@ -437,7 +440,7 @@ fn caps_list_backdrop_however_they_are_chunked() {
     assert_eq!(chunks(&fx), 1);
     assert_eq!(
         body(&replies(&fx)[0].payload),
-        serde_json::json!({"features": ["passthrough", "hover", "menu", "backdrop"]})
+        serde_json::json!({"features": ["passthrough", "hover", "menu", "backdrop", "smoothscroll"]})
     );
 }
 

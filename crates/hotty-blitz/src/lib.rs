@@ -1032,6 +1032,9 @@ impl Host {
             // Input over cells (SPEC §9.13), only in a 0.13 session.
             ("zones", self.zones_offered()),
             ("padswipe", self.zones_offered() && self.zones.padswipe),
+            // CSS `scroll-behavior`, and a wheel's notches by
+            // `--hotty-wheel-behavior` (SPEC §5.3).
+            ("smoothscroll", true),
         ];
         Heard {
             cellcss: cellcss(&self.config.metrics),
@@ -4195,7 +4198,8 @@ impl Host {
     /// finger's, which goes with its contact point and hovers nothing;
     /// `band`: a hand's step, a touchpad's scroll or a finger's pan under
     /// way, which shows the content past an edge where it stops (SPEC
-    /// §5.3).
+    /// §5.3); `notch`: a wheel's, which moves smoothly where the document
+    /// asks for it.
     #[allow(clippy::too_many_arguments)]
     fn wheel_css(
         &mut self,
@@ -4207,6 +4211,7 @@ impl Host {
         mods: Mods,
         pan: bool,
         band: bool,
+        notch: bool,
     ) -> WheelOutcome {
         if dx == 0.0 && dy == 0.0 {
             return WheelOutcome::default();
@@ -4291,7 +4296,11 @@ impl Host {
                 // (SPEC §9.4: a touch's moves scroll, and hover nothing).
                 let hover = !pan && !self.button_hold.as_ref().is_some_and(|hold| hold.taken);
                 if let Some(s) = self.surfaces.get_mut(surface) {
-                    s.wheel_scroll(scroller, cx, cy, dx, dy, hover, band);
+                    if notch {
+                        s.wheel_notch(scroller, (cx, cy), (dx, dy), hover);
+                    } else {
+                        s.wheel_scroll(scroller, cx, cy, dx, dy, hover, band);
+                    }
                     // What the pointer is over changed under it (SPEC §9.4).
                     let cell = (
                         (x / m.cell_w.max(1) as f32).floor() as i32,
@@ -4331,6 +4340,20 @@ impl Host {
             enter(&mut self.working, name);
             if surface == Some(name.as_str()) {
                 s.settle_scroll();
+            } else {
+                s.settle_coasts();
+            }
+        }
+    }
+
+    /// [`Host::settle_scrolls`] for a wheel's notch on `surface`: there
+    /// the smooth scrolls of the notches before it go on, and it may add
+    /// to one.
+    pub(crate) fn settle_for_notch(&mut self, surface: &str) {
+        for (name, s) in self.surfaces.iter_mut().filter(|(_, s)| s.gliding()) {
+            enter(&mut self.working, name);
+            if name == surface {
+                s.settle_for_notch();
             } else {
                 s.settle_coasts();
             }
