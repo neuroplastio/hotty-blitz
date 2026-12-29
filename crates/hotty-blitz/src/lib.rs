@@ -15,6 +15,7 @@ pub mod fetch;
 pub mod ffi;
 mod fingers;
 pub mod fonts;
+mod glide;
 mod inlet;
 pub mod input;
 mod loops;
@@ -338,6 +339,9 @@ pub struct Host {
     /// The wheel gesture under way (SPEC §5.3): where its first wheel sent
     /// it, which the rest of it follows.
     gesture: Option<Gesture>,
+    /// A scroll that ends with a speed coasts on (SPEC §5.3): not where
+    /// the platform sends momentum of its own after it (AppKit).
+    coasts: bool,
     mouse_tracking: bool,
     button_hold: Option<ButtonHold>,
     middle_paste: bool,
@@ -724,9 +728,53 @@ struct Gesture {
     /// A finger's pan under way: it ends when the platform says, not when
     /// the finger holds still.
     held: bool,
+    /// A finger's pan's last steps, when and by how much (CSS px): the
+    /// speed it lifts with, where the terminal tells none.
+    recent: std::collections::VecDeque<(std::time::Instant, f64, f64)>,
 }
 
 impl Gesture {
+    fn new(at: std::time::Instant) -> Gesture {
+        Gesture {
+            route_x: None,
+            route_y: None,
+            scrolled: BTreeSet::new(),
+            at,
+            held: false,
+            recent: Default::default(),
+        }
+    }
+
+    /// A pan's step by (`dx`, `dy`) at `now`.
+    fn stepped(&mut self, now: std::time::Instant, dx: f64, dy: f64) {
+        self.recent.push_back((now, dx, dy));
+        while self
+            .recent
+            .front()
+            .is_some_and(|(at, ..)| now.saturating_duration_since(*at) > LIFT_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+    }
+
+    /// The speed the pan has as it lifts at `now`, CSS px per ms: its
+    /// steps over the last [`LIFT_WINDOW`], none from a finger that rested
+    /// that long.
+    fn lift_speed(&self, now: std::time::Instant) -> (f64, f64) {
+        let mut steps = self
+            .recent
+            .iter()
+            .filter(|(at, ..)| now.saturating_duration_since(*at) <= LIFT_WINDOW);
+        let Some(&(first, ..)) = steps.next() else {
+            return (0.0, 0.0);
+        };
+        // The first step's own travel came before the window it opens.
+        let (dx, dy) = steps.fold((0.0, 0.0), |(x, y), (_, dx, dy)| (x + dx, y + dy));
+        // At least a frame: the steps came over it.
+        let ms = (now.saturating_duration_since(first).as_secs_f64() * 1000.0).max(8.0);
+        (dx / ms, dy / ms)
+    }
+
     /// When it ends if nothing more scrolls: never of itself while held.
     fn ends(&self) -> Option<std::time::Instant> {
         (!self.held).then(|| self.at + GESTURE)
@@ -760,6 +808,11 @@ impl Gesture {
 /// xterm-addon-hotty has it.
 const GESTURE: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// A finger's speed as it lifts is its travel over this long, and a finger
+/// that rested this long before it lifts flings nothing: the window a
+/// terminal measures a touchpad's over.
+const LIFT_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// An update that is owed for this long is stamped with what it waits for
 /// (`blitz.update.owed`): longer than a slow surface's paint, and before
 /// a terminal stops waiting.
@@ -785,7 +838,8 @@ fn view_rest(
     s: &surface::Surface,
     now: std::time::Instant,
 ) -> Option<std::time::Instant> {
-    if !(s.placed && s.view_due) || s.scroll_held() {
+    // A coast's rest draws the surface again.
+    if !(s.placed && s.view_due) || s.scroll_held() || s.gliding() {
         return None;
     }
     // While the host's feedback moves it, the release or the coast's rest
@@ -810,7 +864,8 @@ fn wheel_rest_at(
     s: &surface::Surface,
     now: std::time::Instant,
 ) -> Option<std::time::Instant> {
-    if !s.wheel_owed() {
+    // What coasts on after its gesture snaps where the coast ends.
+    if !s.wheel_owed() || s.gliding() {
         return None;
     }
     match gesture {
@@ -906,6 +961,7 @@ impl Host {
             views: Vec::new(),
             carets: Vec::new(),
             gesture: None,
+            coasts: !cfg!(target_os = "macos"),
             mouse_tracking: false,
             button_hold: None,
             middle_paste: false,
@@ -2024,7 +2080,7 @@ impl Host {
                     s.handed = false;
                     loops(name, &[]);
                 }
-                let moving = scrolling(&self.gesture, name, now);
+                let moving = scrolling(&self.gesture, name, now) || s.gliding();
                 if self.pane_layers
                     && !took_off
                     && let Some(present) = feedback.as_deref_mut()
@@ -3537,6 +3593,10 @@ impl Host {
         if matches!(kind, PointerKind::Down | PointerKind::Leave) {
             self.gesture = None;
         }
+        // A press stops what coasts where it is (SPEC §5.3).
+        if kind == PointerKind::Down {
+            self.settle_scrolls();
+        }
         if self.program_press {
             return self.program_pointer(surface, kind, mods);
         }
@@ -3801,6 +3861,8 @@ impl Host {
         let mut out = CellsTouchOutcome::default();
         match phase {
             TouchPhase::Down => {
+                // A touch stops what coasts where it is (SPEC §5.3).
+                self.settle_scrolls();
                 // A touch that never lifted: the program's button is
                 // released.
                 if let Some(f) = self.cells_finger.take()
@@ -4154,32 +4216,44 @@ impl Host {
                     s.wheel_rest();
                 }
                 enter(&mut self.working, surface);
-                Gesture {
-                    route_x: None,
-                    route_y: None,
-                    scrolled: BTreeSet::new(),
-                    at: now,
-                    held: false,
-                }
+                Gesture::new(now)
             }
         };
+        if pan {
+            gesture.stepped(now, dx, dy);
+        }
         let (axis, _) = scroll::main_axis(dx, dy);
         let slot = gesture.slot(axis);
-        // A finger goes directly with its contact point. Re-evaluate
-        // each pan move so it can chain after a box reaches its edge.
+        let stop_at_edge = self.menu.on_alt && !self.mouse_tracking;
+        // A finger's pan keeps its route as a touchpad's scroll does, as
+        // browsers latch both (SPEC §5.3): at its box's edge it goes to no
+        // box further out, and the next pan does. Past the document it
+        // goes on as it did, to the terminal on the main screen, for as
+        // long as it is past it.
+        let mut passed = false;
         let route = match slot {
-            Some((_, scroll::Route::Terminal)) if !pan => scroll::Route::Terminal,
-            Some((name, route @ scroll::Route::Doc(_))) if !pan && name == surface => *route,
+            Some((_, scroll::Route::Terminal)) => scroll::Route::Terminal,
+            Some((name, scroll::Route::Doc(to))) if pan && name == surface => {
+                let route = match self.surfaces.get_mut(surface) {
+                    Some(s) => s.pan_route(*to, dx, dy, stop_at_edge),
+                    None => scroll::Route::Doc(*to),
+                };
+                passed = route == scroll::Route::Terminal;
+                route
+            }
+            Some((name, route @ scroll::Route::Doc(_))) if name == surface => *route,
             _ => match self
                 .surfaces
                 .get_mut(surface)
                 .filter(|s| s.placed && !s.backdrop)
             {
-                Some(s) => s.wheel_route(cx, cy, dx, dy, self.menu.on_alt && !self.mouse_tracking),
+                Some(s) => s.wheel_route(cx, cy, dx, dy, stop_at_edge),
                 None => scroll::Route::Terminal,
             },
         };
-        *slot = Some((surface.to_string(), route));
+        if !passed {
+            *slot = Some((surface.to_string(), route));
+        }
         if matches!(route, scroll::Route::Doc(_)) {
             gesture.scrolled.insert(surface.to_string());
         }
@@ -4218,6 +4292,56 @@ impl Host {
     /// The wheel gesture under way ended: the next wheel begins another.
     pub fn end_gesture(&mut self) {
         self.gesture = None;
+    }
+
+    /// Whether a scroll that ends with a speed coasts on: as the platform
+    /// has it unless a test says.
+    #[doc(hidden)]
+    pub fn set_coasts(&mut self, on: bool) {
+        self.coasts = on;
+    }
+
+    /// Every scroll that moves by itself stops where it is: the user's
+    /// next scroll, press or touch (SPEC §5.3).
+    pub(crate) fn settle_scrolls(&mut self) {
+        for (name, s) in self.surfaces.iter_mut().filter(|(_, s)| s.gliding()) {
+            enter(&mut self.working, name);
+            s.settle_scroll();
+        }
+    }
+
+    /// The gesture under way ends with `w`, a touchpad's scroll or a
+    /// finger's pan: what it scrolled coasts on with the speed the fingers
+    /// lifted with (SPEC §5.3), the terminal's for a touchpad, the pan's
+    /// last steps' for a finger. It is the scroller's that the speed's
+    /// main axis was routed to, as each of the gesture's events was. No
+    /// coast where the platform sends momentum, and none for what the
+    /// gesture did not scroll here: an element's wheel, the terminal's.
+    pub(crate) fn coast_on(&mut self, w: &ScrollInput) {
+        let now = std::time::Instant::now();
+        let Some(g) = self.gesture.as_ref().filter(|_| self.coasts) else {
+            return;
+        };
+        let told = (
+            f64::from(w.velocity.0) / 1000.0,
+            f64::from(w.velocity.1) / 1000.0,
+        );
+        let (vx, vy) = match w.device {
+            Device::Touch if told == (0.0, 0.0) => g.lift_speed(now),
+            _ if w.mods.shift && told.0 == 0.0 => (told.1, 0.0),
+            _ => told,
+        };
+        let (axis, sign) = scroll::main_axis(vx, vy);
+        let route = match axis {
+            scroll::Axis::X => g.route_x.clone(),
+            scroll::Axis::Y => g.route_y.clone(),
+        };
+        if let Some((name, scroll::Route::Doc(scroller))) = route.filter(|_| sign != 0.0)
+            && let Some(s) = self.surfaces.get_mut(&name).filter(|s| s.placed)
+        {
+            enter(&mut self.working, &name);
+            s.fling(scroller, (vx, vy), now);
+        }
     }
 
     /// A key for the focused element of `surface`. `consumed` is false when
@@ -4384,6 +4508,7 @@ impl Host {
             s.placed = false;
             s.motion = None;
             s.window = None;
+            s.settle_scroll();
             s.hidden();
         }
         s.backdrop = false;

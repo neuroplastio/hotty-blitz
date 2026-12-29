@@ -166,11 +166,21 @@ moves, whatever its CSS, and nothing shows a scrollbar.
   is a row. Its pointer is always a mouse: the terminal under it reports
   no touch, pen or pinch, so a program there hears no fingers and no
   gestures, and an element's `wheel` comes in notches (`precise` false).
-- A document's scroll neither bounces at an edge nor coasts after a fling
-  in hotty-blitz, which SPEC §5.3 leaves to the host: it stops where it can
-  go no further.
+- A touchpad's scroll or a finger's pan that ends with a speed coasts on,
+  slowing, which SPEC §5.3 leaves to the host: one curve for both, its
+  constants in `src/glide.rs`, a frame at the display's rate while it
+  moves and no timer once it rests. It keeps to the box it began in and
+  stops at its edge; where that snaps, it ends on the snap position it
+  would have come to. The user's next scroll, press or touch, on any
+  surface, a scrolling key, a new document, a hide and another size end
+  it where it is; the program's `scroll` or `reveal` ends it in the
+  boxes it moves. A wheel's notches do not coast, nor
+  does an element that takes the wheel. For `view` it is a scroll like
+  any other.
   A trackpad's momentum on macOS scrolls on as AppKit sends it
-  (`HOTTY_SCROLL_MOMENTUM`).
+  (`HOTTY_SCROLL_MOMENTUM`), and nothing coasts on top of it.
+- A document's scroll does not bounce at an edge: it stops where it can
+  go no further.
 - `reveal` (SPEC §6.1) scrolls an element into view for the program: its
   top to the top of each box that holds it (`start`), its bottom to the
   bottom (`end`), or as little as it takes; across, as little as it

@@ -489,6 +489,8 @@ impl Host {
 
     fn finger_down(&mut self, surface: &str, p: &PointerInput) -> TouchOutcome {
         let mut out = TouchOutcome::default();
+        // A touch stops what coasts where it is (SPEC §5.3).
+        self.settle_scrolls();
         // The same finger again: the platform lost its lift.
         if self.finger_at(p.id).is_some() {
             out.effects = self.finger_cancel(p.id).effects;
@@ -1616,6 +1618,11 @@ impl Host {
         w: &ScrollInput,
         cells: &CellsInput,
     ) -> WheelOutcome {
+        // The user's next scroll stops what coasts where it is (SPEC
+        // §5.3): a touchpad's begins as its fingers touch.
+        if !matches!(w.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd) {
+            self.settle_scrolls();
+        }
         // A stage's scroll that begins anew, ends or stops coasting where
         // the pointer is by now, over something else: the stage hears it.
         let mut left = Vec::new();
@@ -1768,6 +1775,7 @@ impl Host {
             }
         }
         if w.phase == ScrollPhase::End {
+            self.coast_on(w);
             self.end_gesture();
         }
         out
@@ -1800,13 +1808,7 @@ impl Host {
             };
             if self.wheel_route.element.is_some() {
                 // Its first scroll begins a gesture as any other does.
-                self.gesture = Some(crate::Gesture {
-                    route_x: None,
-                    route_y: None,
-                    scrolled: Default::default(),
-                    at: std::time::Instant::now(),
-                    held: false,
-                });
+                self.gesture = Some(crate::Gesture::new(std::time::Instant::now()));
             }
         }
         self.wheel_route.element.clone()

@@ -334,6 +334,10 @@ fn a_held_fingers_pan_snaps_only_after_the_lift() {
         },
     );
     events(&mut h, end.effects);
+    // The lift carries the speed of the pan's last steps where a scroll
+    // coasts (SPEC §5.3): the rail goes on to its snap position.
+    h.animate(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    events(&mut h, Vec::new());
     assert_eq!(offset(&h), 200.0);
 }
 

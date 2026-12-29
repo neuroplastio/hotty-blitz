@@ -388,6 +388,25 @@ pub fn snap_at_rest(
     (to.x, to.y) != (x, y) && scroll_to(doc, s, to.x, to.y, None)
 }
 
+/// Where a scroll of `s` that began at offset `from` and would end at `to`
+/// comes to rest, as `intent` says: `to`, or where `s` snaps, a snap
+/// position (CSS Scroll Snap). Nothing moves. None where `s` is no more.
+pub fn snap_target(
+    doc: &BaseDocument,
+    s: Scroller,
+    from: (f64, f64),
+    to: (f64, f64),
+    intent: ScrollSnapIntent,
+) -> Option<(f64, f64)> {
+    let id = element(doc, s).filter(|&id| doc.get_node(id).is_some())?;
+    let from = Point {
+        x: from.0,
+        y: from.1,
+    };
+    let to = doc.scroll_snap_position(id, from, Point { x: to.0, y: to.1 }, intent);
+    Some((to.x, to.y))
+}
+
 /// What a key a browser scrolls with does (SPEC §5.3): along which axis,
 /// which way, and how far.
 #[derive(Clone, Copy, Debug, PartialEq)]

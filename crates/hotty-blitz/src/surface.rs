@@ -36,6 +36,7 @@ mod date;
 mod feedback;
 pub(crate) mod feedback_layers;
 mod field;
+mod glide;
 mod pan;
 
 pub use feedback::Look;
@@ -488,6 +489,8 @@ pub(crate) struct Surface {
     /// What the wheel gesture under way scrolls, and its offset when the
     /// gesture began: it snaps when the gesture comes to rest (scroll.rs).
     wheel_from: Vec<(Scroller, (f64, f64))>,
+    /// The scrolls that move by themselves: a coast (glide.rs).
+    glide: crate::glide::Glide,
     /// Elements whose scrollbars Blitz shows, with when they last showed:
     /// they are painted again as they fade.
     fading: Vec<(NodeId, Instant)>,
@@ -1237,6 +1240,7 @@ impl Surface {
             cell: cell_css(&m),
             root_bar: scroll::RootBar::default(),
             wheel_from: Vec::new(),
+            glide: Default::default(),
             fading: Vec::new(),
             faded_at: None,
             caret_at: Instant::now(),
@@ -1290,6 +1294,7 @@ impl Surface {
         }
         changed |= self.fade_scrollbars(now);
         self.coast(now);
+        changed |= self.glide(now);
         changed |= self.blink(now);
         // A CSS animation or transition whose output changes by now wants
         // a frame: the render this dirty asks for resolves the document at
@@ -1393,6 +1398,7 @@ impl Surface {
             .chain(self.caret_due())
             .chain(self.css_due())
             .chain(self.coasting().then(|| self.framed + self.frame_interval))
+            .chain(self.glide_due())
             .chain(self.wheel_rest_due())
             .chain(self.aim_due())
             .chain(self.camera_due())
@@ -1675,6 +1681,7 @@ impl Surface {
         if (cols, rows) != (self.cols, self.rows) {
             self.cols = cols;
             self.rows = rows;
+            self.settle_scroll();
             self.set_dirty();
             self.damage.full = true;
         }
@@ -3434,8 +3441,12 @@ impl Surface {
             return;
         }
         self.resolve();
+        let coasted = self.gliding();
         let (align, boxes) = (scroll::Align::Nearest, scroll::Boxes::Clipping);
         for s in scroll::into_view(&mut self.doc, id, self.scroll_axes, align, boxes) {
+            // It took a coasting scroller over, and has snapped it.
+            self.wheel_from.retain(|(w, _)| !coasted || *w != s);
+            self.end_coast(s);
             self.scrolled(s);
         }
     }
@@ -3478,7 +3489,12 @@ impl Surface {
             return Ok(());
         }
         let boxes = scroll::Boxes::Scrolling;
+        // The program's scroll takes over, at once, from the coast of
+        // each scroller it moves.
+        let coasted = self.gliding();
         for s in scroll::into_view(&mut self.doc, id, self.scroll_axes, align, boxes) {
+            self.wheel_from.retain(|(w, _)| !coasted || *w != s);
+            self.end_coast(s);
             self.scrolled(s);
         }
         Ok(())
@@ -3520,12 +3536,15 @@ impl Surface {
     }
 
     fn scroll_step(&mut self, from: Option<NodeId>, k: scroll::KeyScroll) {
+        // The program's step takes over from a coast, at once, where it
+        // scrolls.
         if let Route::Doc(s) =
             scroll::route(&self.doc, from, self.scroll_axes, k.axis, k.sign, false)
         {
             // The step takes over this scroller and snaps on its own.
             self.wheel_from.retain(|(w, _)| *w != s);
             if scroll::scroll_key(&mut self.doc, s, self.scroll_axes, k) {
+                self.end_coast(s);
                 self.scrolled(s);
             }
         }
@@ -5237,6 +5256,8 @@ impl Surface {
             && self.scroll_axes & step.axis.bit() != 0
         {
             self.resolve();
+            // A key is the user's: it ends every coast, where it is.
+            self.settle_scroll();
             self.scroll_step(focused, step);
             return (true, Vec::new());
         }
@@ -5716,6 +5737,11 @@ impl Surface {
             Route::Terminal => (false, Vec::new()),
             Route::Stop => (true, Vec::new()),
             Route::Doc(s) => {
+                // The key's step takes over from a coast, at once, and
+                // snaps on its own.
+                if self.settle_scroll() {
+                    self.wheel_from.retain(|(w, _)| *w != s);
+                }
                 if scroll::scroll_key(&mut self.doc, s, self.scroll_axes, k) {
                     self.scrolled(s);
                 }
@@ -5735,6 +5761,24 @@ impl Surface {
         let from = self.doc.hit(px, py).map(|h| h.node_id);
         let (axis, sign) = scroll::main_axis(dx, dy);
         scroll::route(&self.doc, from, self.scroll_axes, axis, sign, stop_at_edge)
+    }
+
+    /// Where a step by (`dx`, `dy`) of a finger's pan that is latched to
+    /// `s` goes: to `s`, unless `s` can take none of it and the way
+    /// outward from it ends at the terminal. Then
+    /// it is the terminal's, as a pan past a document's edge was before
+    /// pans were latched (SPEC §5.3).
+    pub fn pan_route(&mut self, s: Scroller, dx: f64, dy: f64, stop_at_edge: bool) -> Route {
+        self.resolve_for_input();
+        let (axis, sign) = scroll::main_axis(dx, dy);
+        let from = match s {
+            Scroller::Viewport => None,
+            Scroller::Node(id) => Some(id),
+        };
+        match scroll::route(&self.doc, from, self.scroll_axes, axis, sign, stop_at_edge) {
+            Route::Terminal => Route::Terminal,
+            _ => Route::Doc(s),
+        }
     }
 
     /// Scrolls `s`, which the wheel gesture at CSS pixel (`x`, `y`) is
