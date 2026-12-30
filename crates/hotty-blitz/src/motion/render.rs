@@ -118,9 +118,10 @@ impl Host {
         }
         // A move whose last pose was made ahead of its time is over when
         // that time has come: the program hears it then, and no picture is
-        // made for it.
+        // made for it. A stage with no such pose tells where it is drawn,
+        // after what its frame has to say.
         for (name, s) in self.surfaces.iter_mut().filter(|(_, s)| s.placed) {
-            if let Some(stage) = s.motion.as_mut() {
+            if let Some(stage) = s.motion.as_mut().filter(|m| m.lands_at().is_some()) {
                 self.owed.extend(stage.landing(name, now));
             }
         }

@@ -302,6 +302,17 @@ impl Stage {
         let at = self.lands.take()?;
         self.landing(name, at)
     }
+    /// What the user's input made the stage say. Where it took the stage
+    /// in hand, a move whose last pose is made is over, and its `landed`
+    /// goes before anything of the gesture.
+    pub(crate) fn effects_of_input(&mut self, name: &str, result: Option<Outcome>) -> Vec<Effect> {
+        let taken = result.is_some() || !self.said.is_empty() || self.by_hand();
+        let first = taken.then(|| self.landing_first(name)).flatten();
+        first
+            .into_iter()
+            .chain(self.effects(name, result))
+            .collect()
+    }
     fn hit(&self, p: Point) -> Option<View> {
         self.pose
             .iter()

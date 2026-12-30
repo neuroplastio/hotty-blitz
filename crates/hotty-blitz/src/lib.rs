@@ -2822,9 +2822,12 @@ impl Host {
         }
         // A stage whose last pose is made has landed: what the program
         // does to it before that pose's time has come is after its
-        // `landed`, which goes out first, once.
-        if matches!(cmd.action(), "place" | "hide" | "del" | "detach" | "scrub")
-            && let Some(name) = cmd.get("s")
+        // `landed`, which goes out first, once. A new document takes the
+        // stage with it.
+        if matches!(
+            cmd.action(),
+            "doc" | "place" | "hide" | "del" | "detach" | "scrub"
+        ) && let Some(name) = cmd.get("s")
             && let Some(stage) = self
                 .surfaces
                 .get_mut(name)

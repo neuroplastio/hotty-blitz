@@ -3001,6 +3001,126 @@ fn landed_is_told_when_the_time_of_the_last_pose_has_come() {
     assert_eq!(landed(&mut h), 0, "the new move has not landed");
 }
 
+/// The events among `fx` in their order: each by its kind, a `camera` with
+/// what has it and a `landed` with its plan's revision.
+fn heard(fx: impl IntoIterator<Item = Effect>) -> Vec<String> {
+    fx.into_iter()
+        .filter_map(|e| {
+            let Effect::Reply(bytes) = e else { return None };
+            let hotty::Fed::Complete(m) = hotty::Decoder::new().feed(&bytes) else {
+                return None;
+            };
+            let kind = m.get("e")?.to_string();
+            let v: Value = rmp_serde::from_slice(&m.payload).unwrap_or(Value::Null);
+            let of = v.get("phase").or_else(|| v.get("rev"));
+            Some(match of {
+                Some(Value::String(of)) => format!("{kind} {of}"),
+                Some(of) => format!("{kind} {of}"),
+                None => kind,
+            })
+        })
+        .collect()
+}
+
+/// A plan with no way to go lands where its stage is drawn, as a plan
+/// always did: not while the terminal holds an update open and the stage
+/// waits for its end. One in no time has no `landed`.
+#[test]
+fn a_plan_with_no_way_to_go_lands_where_it_is_drawn() {
+    let run = |ms: u32, reduced: bool| {
+        let mut h = parts_host();
+        h.set_reduced_motion(reduced);
+        cells_at((5, 3), &mut h);
+        let view = |id: &str| json!([{"id":id,"cells":"grid","part":[0,1,10,2]}]);
+        stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":view("a")}));
+        drawn(&mut h);
+        drawn(&mut h);
+        h.take_events();
+        h.set_updating(true);
+        let plan = json!({"ms":ms,"shift":[-40,0],"views":view("b")});
+        stage_at((5, 3), &mut h, 2, plan);
+        drawn(&mut h);
+        let held = heard(h.take_events());
+        h.set_updating(false);
+        h.cells_shown(h.cells_mark());
+        drawn(&mut h);
+        let shown = heard(h.take_events());
+        drawn(&mut h);
+        (held, shown, heard(h.take_events()))
+    };
+    let none = Vec::<String>::new;
+    assert_eq!(
+        run(200, true),
+        (none(), vec!["landed 2".to_string()], none())
+    );
+    assert_eq!(run(0, false), (none(), none(), none()));
+    assert_eq!(run(0, true), (none(), none(), none()));
+}
+
+/// Between a move's last pose and its time, the user takes the stage in
+/// hand, or the program sends its document anew: the move is over, and its
+/// `landed` is the first thing heard, once, with its revision.
+#[test]
+fn landed_goes_before_a_gesture_and_a_new_document() {
+    // A move of 200 ms, 170 ms on; the frame to come is shown 60 ms on.
+    let last_pose = || {
+        let mut h = parts_host();
+        h.set_zones(false, true);
+        cells_at((5, 3), &mut h);
+        let plan = |id: &str, ms: u32| {
+            json!({"ms":ms,"camera":[0,0,1],
+                "views":[{"id":id,"cells":"grid","part":[0,1,10,2]}]})
+        };
+        stage_at((5, 3), &mut h, 1, plan("a", 0));
+        drawn(&mut h);
+        drawn(&mut h);
+        let mut next = plan("b", 200);
+        next["shift"] = json!([-40, 0]);
+        stage_at((5, 3), &mut h, 2, next);
+        h.cells_shown(h.cells_mark());
+        drawn(&mut h);
+        h.take_events();
+        std::thread::sleep(Duration::from_millis(170));
+        assert!(h.frame_shown_in(Duration::from_millis(60)));
+        assert!(!drawn(&mut h).is_empty());
+        assert!(!h.stage_moves(), "the last pose is made");
+        assert_eq!(heard(h.take_events()), [""; 0], "its time has not come");
+        h
+    };
+    let rest = |h: &mut Host| {
+        std::thread::sleep(Duration::from_millis(65));
+        drawn(h);
+        let said = heard(h.take_events());
+        said.into_iter()
+            .filter(|e| e.starts_with("landed"))
+            .collect::<Vec<_>>()
+    };
+
+    // A pointer that only passes over takes nothing in hand.
+    let mut h = last_pose();
+    let out = h.input(Some("stage"), &pointer(10., Phase::Move));
+    assert_eq!(heard(out.effects), [""; 0]);
+    assert_eq!(rest(&mut h), ["landed 2"]);
+
+    let mut h = last_pose();
+    let out = h.input(Some("stage"), &pointer(10., Phase::Down));
+    assert_eq!(heard(out.effects), ["landed 2", "camera held"]);
+    let out = h.input(Some("stage"), &pointer(40., Phase::Move));
+    assert_eq!(heard(out.effects), [""; 0]);
+    assert_eq!(rest(&mut h), [""; 0], "once");
+
+    let mut h = last_pose();
+    let doc = [("a", "doc"), ("s", "stage")];
+    let said = h.handle(&Message::new(
+        doc.into_iter().collect(),
+        b"<body></body>".to_vec(),
+    ));
+    assert_eq!(heard(said.into_iter().chain(h.take_events())), ["landed 2"]);
+    std::thread::sleep(Duration::from_millis(65));
+    drawn(&mut h);
+    assert_eq!(heard(h.take_events()), [""; 0], "once");
+}
+
 /// What a terminal asks: whether a clock moves a stage, and the call that
 /// names its frame's time makes a moving stage due.
 #[test]

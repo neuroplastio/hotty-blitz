@@ -256,7 +256,7 @@ impl Host {
             return InputOutcome {
                 taken: true,
                 touch: Touch::Surface,
-                effects: stage.effects(name, action),
+                effects: stage.effects_of_input(name, action),
                 ..Default::default()
             };
         }
@@ -1385,7 +1385,7 @@ impl Host {
             let action = stage.pinch(p);
             return WheelOutcome {
                 taken: true,
-                effects: stage.effects(surface, action),
+                effects: stage.effects_of_input(surface, action),
             };
         }
         let _via = input::via(Some(hotty::POINTER_MOUSE));
@@ -1698,7 +1698,7 @@ impl Host {
         let action = stage.wheel(w, delta, cancel);
         WheelOutcome {
             taken: true,
-            effects: stage.effects(surface, action),
+            effects: stage.effects_of_input(surface, action),
         }
     }
 
