@@ -240,6 +240,31 @@ void hotty_host_set_updating(hotty_host *h, bool open);
 void hotty_host_set_tells_shown(hotty_host *h, bool on);
 /* This scene of views of the surface, or a later one, is on the screen. */
 void hotty_host_scene_shown(hotty_host *h, const char *surface, uint64_t generation, uint64_t sequence);
+/* For a terminal that draws by its display's clock. A frame of the display
+ * begins, and what the next hotty_host_render makes is shown `us`
+ * microseconds from now (GTK: the frame clock's predicted presentation time
+ * less the time now; 0: it is shown now). Call it with the host in hand,
+ * right before that hotty_host_render. A stage that a clock moves (below)
+ * is then due at once, and its pose in that render is the one of that time:
+ * one pose for each frame that is shown. Naming a frame again, within a
+ * quarter of an interval, asks for nothing, and a time before the last pose
+ * is taken as that pose's. Returns whether a stage moves: call it at every
+ * frame of the display while it does. hotty_host_next_frame stays safe to
+ * arm a timer from at all times: after a pose of a named time it asks for
+ * the stage no sooner than 4 intervals and 50 ms on, so the timer does not
+ * fire while the calls come, and when they stop (a window that is not
+ * drawn) the move goes on by the grid and lands.
+ * A terminal that never calls it gets a stage's poses on a grid of the
+ * display's frames (hotty_host_set_refresh_rate): each is due half an
+ * interval before its time, a call up to an interval late still makes that
+ * pose and moves no other, and one later than that skips to its time. Poses
+ * that no call named are of the time now and the `us` last named, so those
+ * made before the display's clock runs join those after. */
+bool hotty_host_frame_shown_in(hotty_host *h, uint64_t us);
+/* Whether a clock moves a stage that is placed and seen: a plan's move that
+ * has begun, a scrub's with a time, a release that settles, or the camera's
+ * coast. Not a move that still waits for its cells to be shown. */
+bool hotty_host_stage_moves(const hotty_host *h);
 /* Read with the cells that the terminal is about to draw, and said back
  * before each hotty_host_render, once they are on the screen. Read again
  * after each hotty_host_render: a surface that the program changed with

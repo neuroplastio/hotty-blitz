@@ -418,6 +418,9 @@ pub struct Host {
     /// The presenter says which of a stage's scenes is on the screen
     /// (`scene_shown`), and which of its cells are (`cells_shown`).
     tells_shown: bool,
+    /// How far ahead of its making the terminal last said a frame is shown
+    /// (`frame_shown_in`); nothing for one that never said.
+    lead: std::time::Duration,
     /// How often a stage was told to show live cells: a plan or `a=live`.
     cells_mark: u64,
     /// The surfaces that were still to be drawn when it became so many.
@@ -933,6 +936,7 @@ impl Host {
             scene_layers: false,
             scene_swaps: false,
             tells_shown: false,
+            lead: std::time::Duration::ZERO,
             cells_mark: 0,
             cells_behind: Vec::new(),
             updates: VecDeque::new(),

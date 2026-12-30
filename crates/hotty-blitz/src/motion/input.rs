@@ -346,13 +346,16 @@ impl Stage {
             self.wake();
         }
     }
-    pub(super) fn inertia(&mut self, now: Instant, interval: Duration) {
+    /// `at`: the time the pose is of (`frame_time`), which the coast goes
+    /// by, and `next` when its next pose is due; what waits goes by `now`.
+    pub(super) fn inertia(&mut self, now: Instant, at: Instant, next: Instant) {
         if let Some((last, [vx, vy])) = self.coast {
-            let dt = now.duration_since(last).as_secs_f32();
+            let dt = at.saturating_duration_since(last).as_secs_f32();
             let decay = (-dt / 0.275).exp();
             self.pan(vx * 0.275 * (1. - decay), vy * 0.275 * (1. - decay));
-            self.coast = (vx.hypot(vy) * decay > 25.).then_some((now, [vx * decay, vy * decay]));
-            self.due = self.coast.map(|_| now + interval);
+            self.coast =
+                (vx.hypot(vy) * decay > 25.).then_some((at.max(last), [vx * decay, vy * decay]));
+            self.due = self.coast.map(|_| next);
         }
         self.momentum_due(now);
         if let Some(w) = &self.wheel {
@@ -409,6 +412,7 @@ impl Stage {
             return false;
         };
         let end = if commit { 1. } else { 0. };
+        self.grid = None;
         self.flight = Some(Flight {
             begun: true,
             start: Instant::now(),
@@ -780,6 +784,7 @@ impl Stage {
                     }
                 } else if self.plan.camera.is_some() {
                     if !self.reduced && now.duration_since(d.time) < Duration::from_millis(95) {
+                        self.grid = None;
                         self.coast = Some((now, d.velocity));
                         self.wake();
                     }

@@ -137,6 +137,19 @@ fn tid() -> u64 {
     0
 }
 
+/// The moment `t` on the shared clock, in ns, for a stamp that names a
+/// time other than its own; 0 while stamps are off.
+pub fn time_of(t: std::time::Instant) -> u64 {
+    if !on() {
+        return 0;
+    }
+    let (now, clock) = (std::time::Instant::now(), clock());
+    match t.checked_duration_since(now) {
+        Some(ahead) => clock.saturating_add(ahead.as_nanos() as u64),
+        None => clock.saturating_sub(now.duration_since(t).as_nanos() as u64),
+    }
+}
+
 /// An argument of a stamp: a number or a string.
 pub enum Arg<'a> {
     U(u64),

@@ -46,6 +46,20 @@ wherever the program says. The stage's frames come through
 `hotty_host_render` like any surface's, and `hotty_host_next_frame` asks for
 them while something moves.
 
+What a clock moves (a plan's move, a scrub with a time, a release that
+settles, the camera's coast) is posed for a time, not for the moment the
+pose is made. A terminal that draws by its display's clock says, before each
+`hotty_host_render`, in how long that frame is shown:
+`hotty_host_frame_shown_in`. The pose is then the one of that time, one for
+each frame that is shown, whatever interval the display really has.
+`hotty_host_stage_moves` says whether to keep that clock running. A terminal
+that never calls it gets its poses on a grid of the interval it gave
+(`hotty_host_set_refresh_rate`): each is due half an interval before its
+time, so a timer armed in whole milliseconds makes it a little early or
+late and moves neither that pose nor the next. A call that comes more than
+an interval late gets the pose of its own time: a frame that was lost is
+skipped, and a move never runs slow.
+
 For native cells, `hotty_host_set_native_cells` takes a callback. During
 `hotty_host_render` it has, just before the frame of a stage with a hole in
 it, where the hole is and which cells go there. The terminal keeps a copy of

@@ -160,6 +160,7 @@ impl Host {
         let Some(mut stage) = s.motion.take() else {
             return;
         };
+        stage.lead = self.lead;
         // First placement and recovery need real flat pixels. Live cells
         // use the ordinary hole so the grid receives input and updates.
         let offer = self.scene_layers
@@ -396,6 +397,22 @@ impl Host {
             if let Some(pose) = grid {
                 cells(pose);
             }
+        }
+        // Which time the pose of this scene is of, where a clock made it:
+        // against the time the scene was shown, that is how far the
+        // picture was from the curve.
+        if crate::trace::on()
+            && let Some(at) = stage.grid
+        {
+            crate::trace::instant(
+                "blitz.pose",
+                &[
+                    ("generation", crate::trace::Arg::U(stage.retained)),
+                    ("sequence", crate::trace::Arg::U(sequence)),
+                    ("pose_t", crate::trace::Arg::U(crate::trace::time_of(at))),
+                    ("named", crate::trace::Arg::U(u64::from(stage.ticked))),
+                ],
+            );
         }
         stage.visible = visible;
         let at_rest = stage.live();

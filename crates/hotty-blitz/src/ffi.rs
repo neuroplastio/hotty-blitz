@@ -841,6 +841,29 @@ pub unsafe extern "C" fn hotty_host_scene_shown(
     })
 }
 
+/// A frame of the display begins, and what the next `hotty_host_render`
+/// makes is shown `us` microseconds from now. A stage that a clock moves
+/// (`hotty_host_stage_moves`) is due at once, and its pose in that render
+/// is the one of that time. Whether such a stage moves.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_frame_shown_in(h: *mut HottyHost, us: u64) -> bool {
+    guard_at(h, false, Home::None, |h| {
+        h.host.frame_shown_in(std::time::Duration::from_micros(us))
+    })
+}
+
+/// Whether a clock moves a stage that is placed and seen.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_stage_moves(h: *const HottyHost) -> bool {
+    unsafe { h.as_ref() }.is_some_and(|h| h.host.stage_moves())
+}
+
 /// A count that a terminal with `hotty_host_set_tells_shown` reads each
 /// time it takes the cells to draw them, after all that the program wrote
 /// up to there went to `hotty_host_osc`, and again after each render, whose

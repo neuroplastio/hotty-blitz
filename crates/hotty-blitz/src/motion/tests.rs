@@ -1408,7 +1408,8 @@ fn a_view_waits_for_the_cells_that_it_is_to_show() {
     let s = h.surfaces.get_mut("stage").unwrap();
     s.motion.as_mut().unwrap().flight.as_mut().unwrap().seconds = 0.001;
     s.set_dirty();
-    std::thread::sleep(Duration::from_millis(5));
+    // Past the display's next frame: the pose of one that is over.
+    std::thread::sleep(Duration::from_millis(20));
     let d = drawn(&mut h);
     assert_eq!(
         shots(&d).iter().map(|s| s.0).collect::<Vec<_>>(),
@@ -2709,4 +2710,236 @@ fn a_press_on_the_ground_pans_a_stage_with_a_camera() {
     s.pointer(&pointer(75., Phase::Move));
     assert!(s.pointer(&pointer(75., Phase::Up)).is_none());
     assert_eq!(s.pose[0].r[0], 0.);
+}
+
+/// The display's frame at 120 Hz.
+const FRAME: Duration = Duration::from_nanos(8_333_333);
+
+/// What a host does at one of its frames: a stage that is due makes its
+/// pose. The place of its first view, or none when it was not due.
+fn comes(s: &mut Stage, now: Instant) -> Option<f32> {
+    s.due.filter(|t| *t <= now)?;
+    s.advance(now, FRAME, false);
+    Some(s.pose[0].r[0])
+}
+
+/// A stage whose views go 210 px to the right in 175 ms from `start`, by
+/// the host's own curve.
+fn mover(start: Instant) -> Stage {
+    let mut s = stage();
+    let from = s.pose.clone();
+    let mut to = from.clone();
+    to.iter_mut().for_each(|v| v.r[0] += 210.);
+    s.fly(from, to.clone(), [0.; 2], 175, [0., 1.], None, Some(to));
+    s.flight.as_mut().unwrap().start = start;
+    s.due = Some(start);
+    s
+}
+
+/// Where `mover` is `frames` frames of the display after its start.
+fn curve(frames: u32) -> f32 {
+    let t = (FRAME * frames).as_secs_f32() / 0.175;
+    210. * (1. - (1. - t.min(1.)).powi(3))
+}
+
+/// How late a host is at its `k`th frame, up to `most` microseconds: a
+/// timer armed in whole milliseconds, a loop slow to wake.
+fn late(k: u32, most: u64) -> Duration {
+    Duration::from_micros(u64::from(k.wrapping_mul(2_654_435_761) >> 8) % most)
+}
+
+/// A host that comes at every frame of its display gets a new pose at
+/// each, and each is the pose of its frame: how late the host was at one
+/// frame moves neither that pose nor the next.
+#[test]
+fn a_stage_steps_at_every_frame_of_a_steady_clock() {
+    let start = Instant::now();
+    let mut s = mover(start);
+    let first = late(0, 400);
+    for k in 0..=20 {
+        let now = start + FRAME * k + late(k, 400);
+        let x = comes(&mut s, now).unwrap_or_else(|| panic!("no pose at frame {k}"));
+        // The grid stands where the first frame came.
+        let at = 210. * (1. - (1. - (FRAME * k + first).as_secs_f32() / 0.175).powi(3));
+        assert!((x - at).abs() < 0.05, "frame {k}: {x}, the curve has {at}");
+    }
+    assert!(s.flight.is_some());
+    assert_eq!(comes(&mut s, start + FRAME * 22), Some(210.));
+    assert!(s.flight.is_none());
+}
+
+/// A host with a timer comes when the stage says, and late by what its
+/// timer adds: the poses stay an interval apart, and so do the times they
+/// are made at.
+#[test]
+fn a_stage_keeps_the_displays_rate_on_a_late_timer() {
+    let start = Instant::now();
+    let mut s = mover(start);
+    let (mut now, mut made) = (start, Vec::new());
+    for k in 0..=20 {
+        let x = comes(&mut s, now).expect("it comes when the stage is due");
+        assert!(
+            (x - curve(k)).abs() < 0.05,
+            "frame {k}: {x}, the curve has {}",
+            curve(k)
+        );
+        made.push(now);
+        now = s.due.expect("it moves") + late(k, 1300);
+    }
+    // Twenty intervals, and no more than the last timer's lateness on top.
+    let took = made[20].duration_since(made[0]);
+    assert!(took < FRAME * 20 + Duration::from_micros(1300), "{took:?}");
+}
+
+/// A frame that the host lost is not made up for: the next pose is the
+/// one of its time, and the one after it comes an interval later.
+#[test]
+fn a_stage_skips_to_the_time_of_a_frame_that_comes_late() {
+    let start = Instant::now();
+    let mut s = mover(start);
+    assert_eq!(comes(&mut s, start), Some(0.));
+    let stall = FRAME * 5 + Duration::from_millis(3);
+    let x = comes(&mut s, start + stall).expect("due long ago");
+    let at = 210. * (1. - (1. - stall.as_secs_f32() / 0.175).powi(3));
+    assert!((x - at).abs() < 0.05, "{x}, the curve has {at}");
+    let next = comes(&mut s, start + stall + FRAME + late(1, 400)).expect("an interval later");
+    let at = 210. * (1. - (1. - (stall + FRAME).as_secs_f32() / 0.175).powi(3));
+    assert!((next - at).abs() < 0.05, "{next}, the curve has {at}");
+}
+
+/// The camera's coast goes by the same clock: a pose at every frame, each
+/// where the coast is at its frame.
+#[test]
+fn a_coast_steps_at_every_frame_of_a_steady_clock() {
+    let start = Instant::now();
+    let mut s = camera_stage();
+    s.coast = Some((start, [600., 0.]));
+    s.due = Some(start);
+    let x0 = s.plan.camera.unwrap()[0];
+    for k in 0..=20 {
+        let now = start + FRAME * k + late(k, 400);
+        assert!(s.due.is_some_and(|t| t <= now), "no pose at frame {k}");
+        s.advance(now, FRAME, false);
+        // The grid stands where the first frame came.
+        let t = (FRAME * k + late(0, 400)).as_secs_f32();
+        let at = x0 + 600. * 0.275 * (1. - (-t / 0.275).exp());
+        let x = s.plan.camera.unwrap()[0];
+        assert!((x - at).abs() < 0.05, "frame {k}: {x}, the coast has {at}");
+    }
+}
+
+/// Where `mover` is `after` its start.
+fn curve_at(after: Duration) -> f32 {
+    210. * (1. - (1. - (after.as_secs_f32() / 0.175).min(1.)).powi(3))
+}
+
+/// A host that draws by its display's clock names the time each frame is
+/// shown at, and gets the pose of that time at every frame, whatever the
+/// interval it was told: here a display at 8.1 ms. Naming a frame again
+/// makes nothing, and the timer is not asked for while the frames come.
+#[test]
+fn a_stage_makes_the_pose_of_the_time_its_host_names() {
+    let start = Instant::now();
+    let mut s = mover(start);
+    let (tick, lead, slack) = (
+        Duration::from_micros(8100),
+        Duration::from_millis(12),
+        FRAME / 4,
+    );
+    for k in 0..=15 {
+        let now = start + tick * k + late(k, 400);
+        assert!(s.frame_at(now, start + tick * k + lead, slack));
+        let x = comes(&mut s, now).unwrap_or_else(|| panic!("no pose at frame {k}"));
+        let at = curve_at(tick * k + lead);
+        assert!((x - at).abs() < 0.05, "frame {k}: {x}, the curve has {at}");
+        let again = now + Duration::from_millis(1);
+        assert!(s.frame_at(
+            again,
+            start + tick * k + lead + Duration::from_micros(30),
+            slack
+        ));
+        assert_eq!(comes(&mut s, again), None, "frame {k} named again");
+        assert!(s.due.is_some_and(|t| t >= now + Duration::from_millis(50)));
+    }
+    // A time before the last pose is that pose's.
+    let now = start + tick * 16;
+    assert!(s.frame_at(
+        now,
+        start + tick * 15 + lead - Duration::from_millis(1),
+        slack
+    ));
+    assert_eq!(comes(&mut s, now), None);
+}
+
+/// The host's clock stops while a stage moves (a window that is not
+/// drawn): the timer finds the move, which skips to its time, goes on by
+/// the grid and lands.
+#[test]
+fn a_stage_whose_host_stops_naming_frames_lands_by_the_grid() {
+    let start = Instant::now();
+    let mut s = mover(start);
+    let lead = Duration::from_millis(12);
+    assert!(s.frame_at(start, start + lead, FRAME / 4));
+    assert!(comes(&mut s, start).is_some());
+    let due = s.due.expect("the timer has a time");
+    assert!(due >= start + Duration::from_millis(50) && due <= start + Duration::from_millis(70));
+    let x = comes(&mut s, due).expect("due");
+    let at = curve_at(due.duration_since(start) + lead);
+    assert!((x - at).abs() < 0.05, "{x}, the curve has {at}");
+    let mut now = s.due.expect("it moves");
+    assert_eq!(now, due + (FRAME - FRAME / 2));
+    for _ in 0..30 {
+        comes(&mut s, now).expect("due");
+        let Some(next) = s.due.filter(|_| s.flight.is_some()) else {
+            break;
+        };
+        assert_eq!(next, now + FRAME);
+        now = next;
+    }
+    assert!(s.flight.is_none());
+    assert_eq!(s.pose[0].r[0], 210.);
+}
+
+/// A pose that no call named is of the time now and the lead that the host
+/// last named: the first poses of a move, made before the display's clock
+/// runs, join those that follow without a jump.
+#[test]
+fn a_pose_that_no_call_named_is_of_the_lead_last_named() {
+    let start = Instant::now();
+    let mut s = mover(start);
+    let (tick, lead) = (Duration::from_micros(8100), Duration::from_millis(12));
+    s.lead = lead;
+    let x = comes(&mut s, start).expect("due");
+    assert!((x - curve_at(lead)).abs() < 0.05, "{x}");
+    assert!(s.frame_at(start + tick, start + tick + lead, FRAME / 4));
+    let x = comes(&mut s, start + tick).expect("due");
+    assert!((x - curve_at(tick + lead)).abs() < 0.05, "{x}");
+}
+
+/// What a terminal asks: whether a clock moves a stage, and the call that
+/// names its frame's time makes a moving stage due.
+#[test]
+fn a_host_says_whether_a_stage_moves_and_takes_its_frames_time() {
+    let mut rest = parts_host();
+    assert!(!rest.stage_moves());
+    assert!(!rest.frame_shown_in(Duration::ZERO));
+
+    let mut h = first_frame(false);
+    assert!(h.stage_moves());
+    let before = progress(&h);
+    assert!(h.frame_shown_in(Duration::from_millis(40)));
+    assert!(h.has_dirty());
+    drawn(&mut h);
+    // The pose is 40 ms on, not where the move is now.
+    let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+    let at = stage.grid.expect("it moves");
+    assert!(
+        at >= Instant::now() + Duration::from_millis(20),
+        "the pose is of the time named"
+    );
+    assert!(stage.flight.as_ref().unwrap().progress(at).0 > before);
+    std::thread::sleep(Duration::from_millis(260));
+    drawn(&mut h);
+    assert!(!h.stage_moves());
+    assert!(!h.frame_shown_in(Duration::ZERO));
 }

@@ -210,6 +210,18 @@ pub(crate) struct Stage {
     offsets: BTreeMap<String, f32>,
     hover: String,
     due: Option<Instant>,
+    /// The time of the last pose that a clock made (a move, the camera's
+    /// coast), and so where the display's grid of frames stands for the
+    /// next one (`frame_time`). None at rest.
+    grid: Option<Instant>,
+    /// The time the host named for the frame to come (`frame_at`).
+    named: Option<Instant>,
+    /// How far ahead of its making the host last said a frame is shown: a
+    /// pose that no call named is of `now` and this, so that those made
+    /// before the host's clock runs are in the same time as those after.
+    pub(crate) lead: Duration,
+    /// The last pose was of a time the host named.
+    ticked: bool,
     /// The frame being made is the first of a move (`parts`).
     first: bool,
     pending: String,
@@ -306,6 +318,82 @@ impl Stage {
     fn wake(&mut self) {
         self.due = Some(Instant::now());
     }
+    /// Whether a clock moves it: a plan's move that has begun, a scrub's, a
+    /// release that settles, or the camera's coast.
+    pub(crate) fn moves(&self) -> bool {
+        self.flight.as_ref().is_some_and(|f| f.begun) || self.coast.is_some()
+    }
+    /// The host's frame to come is shown at `at`: a stage that a clock
+    /// moves is due now, and its pose will be the one of that time. A time
+    /// within `slack` of the pose it has asks for nothing (a second render
+    /// in one frame of the display), and neither does a first scene that
+    /// stands still until it is shown. Whether a clock moves it.
+    pub(crate) fn frame_at(&mut self, now: Instant, at: Instant, slack: Duration) -> bool {
+        self.lead = at.saturating_duration_since(now);
+        if !self.moves() {
+            return false;
+        }
+        let stands = self
+            .flight
+            .as_ref()
+            .and_then(|f| f.hold.as_ref())
+            .is_some_and(|h| self.grid.is_some_and(|g| g >= h.at));
+        if !stands && self.grid.is_none_or(|g| at > g + slack) {
+            self.named = Some(at);
+            self.due = Some(self.due.map_or(now, |t| t.min(now)));
+        }
+        true
+    }
+    /// The time that the pose made at `now` is of. A host that named when
+    /// its frame is shown gets the pose of that time. Otherwise the poses
+    /// stand on a grid of the display's frames, as a surface's animations
+    /// do (`on_grid`), `lead` ahead: the next grid time for a host that
+    /// comes within half an interval of it, so that neither a timer armed
+    /// in whole milliseconds nor a clock that comes a little early or late
+    /// moves a pose or the one after it; the pose it has for one that
+    /// comes sooner (a frame for something else); and its own time, with
+    /// the grid anchored there, for one that lost a frame or more: it
+    /// skips to its time and never runs slow. A stage at rest has no grid.
+    fn frame_time(&mut self, now: Instant, interval: Duration) -> Instant {
+        let named = self.named.take();
+        if self.flight.is_none() && self.coast.is_none() {
+            (self.grid, self.ticked) = (None, false);
+            return now;
+        }
+        let ahead = now + self.lead;
+        let (at, ticked) = match (named, self.grid) {
+            (Some(t), Some(g)) => (t.max(g), true),
+            (Some(t), None) => (t, true),
+            (None, None) => (ahead, false),
+            (None, Some(g)) => {
+                let next = g + interval;
+                if ahead + interval / 2 < next {
+                    (g, self.ticked)
+                } else if ahead < next + interval / 2 {
+                    (next, false)
+                } else {
+                    (ahead, false)
+                }
+            }
+        };
+        (self.grid, self.ticked) = (Some(at), ticked);
+        at
+    }
+    /// When the pose after the one of `at` is due. On the grid that is half
+    /// an interval before its time: a host that comes then, or up to an
+    /// interval late, makes that pose. A host that names its frames comes
+    /// by its own clock (`frame_at`); should that stop, as in a window
+    /// nobody draws, the move goes on by the grid a little later, and
+    /// still lands.
+    fn frame_due(&self, now: Instant, at: Instant, interval: Duration) -> Instant {
+        if self.ticked {
+            at.max(now) + (interval * 4).max(Duration::from_millis(50))
+        } else {
+            // The half that `frame_time` counts back from the next point.
+            let due = at + (interval - interval / 2);
+            due.checked_sub(self.lead).unwrap_or(due)
+        }
+    }
     /// Goes to `to` from where the views are. With `land` that is where it
     /// ends, and otherwise it stays for the program's answer.
     fn animate(&mut self, to: Vec<View>, shift: Point, ms: u32, land: Option<Vec<View>>) {
@@ -331,6 +419,9 @@ impl Stage {
                 self.pose = blend(&from, &to, 1., shift);
             }
         } else {
+            // Its first pose is of its own first frame, and the grid of
+            // the frames after it stands from there.
+            self.grid = None;
             self.flight = Some(Flight {
                 start: Instant::now(),
                 begun: true,
@@ -541,6 +632,8 @@ impl Stage {
     /// `swaps`: the presenter shows a scene no sooner than its cells.
     fn advance(&mut self, now: Instant, interval: Duration, swaps: bool) -> Vec<Layer> {
         self.due = None;
+        // What waits for something goes by `now`, and what moves by `at`.
+        let at = self.frame_time(now, interval);
         if self.wants_until.is_some_and(|t| now >= t) {
             self.painted = self.wants;
         }
@@ -560,16 +653,16 @@ impl Stage {
         }
         if let Some(f) = self.flight.as_mut().filter(|f| !f.begun && !waits) {
             f.begun = true;
-            f.start = f.start.max(now.checked_sub(interval).unwrap_or(now));
+            f.start = f.start.max(at.checked_sub(interval).unwrap_or(at));
             self.first = true;
         }
         if let Some(f) = &mut self.flight
             && f.hold.as_ref().is_some_and(|h| now >= h.end)
         {
-            f.go(now);
+            f.go(at);
         }
         if let Some(f) = &self.flight {
-            let (pose, done) = f.at(now);
+            let (pose, done) = f.at(at);
             self.pose = pose;
             // It lands on cells that the terminal shows.
             if done && self.wants_until.is_none() {
@@ -581,10 +674,11 @@ impl Stage {
                     }
                 }
             } else {
-                self.due = Some(now + interval);
+                self.due = Some(self.frame_due(now, at, interval));
             }
         }
-        self.inertia(now, interval);
+        let next = self.frame_due(now, at, interval);
+        self.inertia(now, at, next);
         self.tell(false);
         if self.camera_sent != self.plan.camera
             && self.plan.camera.is_some()
@@ -643,6 +737,40 @@ impl Host {
                 stage.painted = stage.wants;
             }
         }
+    }
+
+    /// A frame of the display begins, and what the next render makes is
+    /// shown `ahead` from now. A stage that a clock moves (`stage_moves`)
+    /// is due at once, and its pose in that render is the one of that
+    /// time: one pose for each frame that is shown, whatever the host's
+    /// own timer does. Naming the same frame again asks for nothing. A
+    /// host that never calls it gets its poses on a grid of the display's
+    /// frames (`set_refresh_rate`), and [`Host::next_frame`] says when.
+    /// Whether a stage moves: call it at every frame of the display while
+    /// it does.
+    pub fn frame_shown_in(&mut self, ahead: Duration) -> bool {
+        // No display shows a frame a second after it is made.
+        let ahead = ahead.min(Duration::from_secs(1));
+        let now = Instant::now();
+        let slack = self.frame_interval() / 4;
+        let mut moves = false;
+        for s in self.surfaces.values_mut().filter(|s| s.placed && !s.unseen) {
+            if let Some(stage) = s.motion.as_deref_mut() {
+                moves |= stage.frame_at(now, now + ahead, slack);
+            }
+        }
+        self.lead = ahead;
+        moves
+    }
+
+    /// Whether a clock moves a stage that is placed and seen: a plan's
+    /// move that has begun, a scrub's, a release that settles, or the
+    /// camera's coast.
+    pub fn stage_moves(&self) -> bool {
+        self.surfaces
+            .values()
+            .filter(|s| s.placed && !s.unseen)
+            .any(|s| s.motion.as_deref().is_some_and(Stage::moves))
     }
 
     /// The scene `sequence` of the stage `name`, or a later one, is on the
