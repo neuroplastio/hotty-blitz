@@ -324,6 +324,12 @@ fn a_press_a_touch_and_the_next_scroll_end_a_coast_where_it_is() {
     stays(&mut h, t0, "the fingers on the touchpad");
     h.scroll("x", &pad(ScrollPhase::End, 0.0, 0.0));
 
+    // The same from a terminal that hears of the fingers alone, as a
+    // touchpad's hold (GTK): a scroll that moves nothing, in no phase.
+    let t0 = coasting(&mut h);
+    h.scroll("x", &pad(ScrollPhase::None, 0.0, 0.0));
+    stays(&mut h, t0, "a hold on the touchpad");
+
     // A wheel's notch stops it, and scrolls from there.
     let t0 = coasting(&mut h);
     let before = offset(&h);
