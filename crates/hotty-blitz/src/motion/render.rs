@@ -730,15 +730,31 @@ fn part_of(s: &Surface, grid: [u16; 4], area: [u16; 4], m: &crate::Metrics) -> O
     if left + w > f.width || top + h > f.height {
         return None;
     }
-    let row = |j: u32| {
-        let from = ((top + j) * f.width + left) as usize * 4;
-        &f.rgba[from..from + w as usize * 4]
-    };
     Some(Frame {
         width: w,
         height: h,
-        rgba: (0..h).flat_map(row).copied().collect(),
+        rgba: copy_part(&f.rgba, f.width, [left, top, w, h]),
         generation: 1,
         timings: Default::default(),
     })
+}
+
+/// The pixels of the part `[left, top, w, h]` of an RGBA8 image `width`
+/// pixels wide, which holds it: in a buffer allocated once, at its size,
+/// and copied in one piece where the part has the image's whole width, a
+/// row at a time otherwise. Never a byte at a time: a stage takes this
+/// picture of a surface it holds before the program's `doc`, `del`, `hide`
+/// or `place` of it is carried out, and a conversation that fills a pane
+/// has some 15 MB of pixels.
+pub(super) fn copy_part(rgba: &[u8], width: u32, [left, top, w, h]: [u32; 4]) -> Vec<u8> {
+    let (stride, left, w) = (width as usize * 4, left as usize * 4, w as usize * 4);
+    let rows = &rgba[top as usize * stride..(top + h) as usize * stride];
+    if w == stride {
+        return rows.to_vec();
+    }
+    let mut out = Vec::with_capacity(w * h as usize);
+    for row in rows.chunks_exact(stride) {
+        out.extend_from_slice(&row[left..left + w]);
+    }
+    out
 }

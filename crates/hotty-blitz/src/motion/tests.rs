@@ -3028,3 +3028,29 @@ fn a_host_says_whether_a_stage_moves_and_takes_its_frames_time() {
     assert!(!h.stage_moves());
     assert!(!h.frame_shown_in(Duration::ZERO));
 }
+
+/// A stage's picture of a part of a surface is that part, pixel for pixel:
+/// the whole of it, rows of its whole width, and a part with an offset
+/// that is narrower than the surface.
+#[test]
+fn a_picture_is_the_part_it_was_taken_of() {
+    let (w, h) = (7u32, 5u32);
+    let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 31 % 251) as u8).collect();
+    for part in [
+        [0, 0, 7, 5],
+        [0, 2, 7, 3],
+        [2, 1, 4, 3],
+        [6, 4, 1, 1],
+        [0, 0, 1, 5],
+    ] {
+        let [left, top, pw, ph] = part;
+        let mut want = Vec::new();
+        for y in top..top + ph {
+            for x in left..left + pw {
+                let i = ((y * w + x) * 4) as usize;
+                want.extend_from_slice(&rgba[i..i + 4]);
+            }
+        }
+        assert_eq!(super::render::copy_part(&rgba, w, part), want, "{part:?}");
+    }
+}
