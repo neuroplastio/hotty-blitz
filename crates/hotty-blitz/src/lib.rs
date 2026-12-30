@@ -2820,6 +2820,18 @@ impl Host {
         if let Err(e) = hotty::host::answer_of(cmd) {
             return Err(("EINVAL", e.detail));
         }
+        // A stage whose last pose is made has landed: what the program
+        // does to it before that pose's time has come is after its
+        // `landed`, which goes out first, once.
+        if matches!(cmd.action(), "place" | "hide" | "del" | "detach" | "scrub")
+            && let Some(name) = cmd.get("s")
+            && let Some(stage) = self
+                .surfaces
+                .get_mut(name)
+                .and_then(|s| s.motion.as_deref_mut())
+        {
+            effects.extend(stage.landing_first(name));
+        }
         // Cells are no document: they are placed, hidden and deleted.
         if let Some(name) = cmd.get("s")
             && self.cells.contains_key(name)

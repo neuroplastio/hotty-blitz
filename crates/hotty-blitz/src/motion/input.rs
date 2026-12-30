@@ -275,11 +275,15 @@ impl Stage {
         };
         Some(Effect::Reply(e.encode(name)))
     }
-    /// The `landed` event, once a plan's move or a steered one is over.
-    pub(super) fn landing(&mut self, name: &str) -> Option<Effect> {
-        if !self.tells || self.flight.is_some() {
+    /// The `landed` event, once a plan's move or a steered one is over
+    /// (SPEC §9.14): when the time of its last pose has come, which was
+    /// made ahead of it for the frame that shows it. The host is woken for
+    /// it (`lands_at`) and makes no picture.
+    pub(super) fn landing(&mut self, name: &str, now: Instant) -> Option<Effect> {
+        if !self.tells || self.flight.is_some() || self.lands.is_some_and(|t| t > now) {
             return None;
         }
+        self.lands = None;
         self.tells = false;
         let e = Event {
             kind: "landed",
@@ -287,6 +291,16 @@ impl Stage {
             detail: Some(Detail::Landed { rev: self.plan.rev }),
         };
         Some(Effect::Reply(e.encode(name)))
+    }
+    /// When `landed` is still to be told for a last pose that is made.
+    pub(super) fn lands_at(&self) -> Option<Instant> {
+        self.lands.filter(|_| self.tells && self.flight.is_none())
+    }
+    /// The program does something to the stage whose last pose is made:
+    /// that move is over, and its `landed` goes first.
+    pub(crate) fn landing_first(&mut self, name: &str) -> Option<Effect> {
+        let at = self.lands.take()?;
+        self.landing(name, at)
     }
     fn hit(&self, p: Point) -> Option<View> {
         self.pose
@@ -412,7 +426,7 @@ impl Stage {
             return false;
         };
         let end = if commit { 1. } else { 0. };
-        self.grid = None;
+        (self.grid, self.named) = (None, None);
         self.flight = Some(Flight {
             begun: true,
             start: Instant::now(),
@@ -784,7 +798,7 @@ impl Stage {
                     }
                 } else if self.plan.camera.is_some() {
                     if !self.reduced && now.duration_since(d.time) < Duration::from_millis(95) {
-                        self.grid = None;
+                        (self.grid, self.named) = (None, None);
                         self.coast = Some((now, d.velocity));
                         self.wake();
                     }

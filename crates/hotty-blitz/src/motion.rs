@@ -233,6 +233,9 @@ pub(crate) struct Stage {
     camera_due: Option<Instant>,
     /// The program is to hear that the move is over.
     tells: bool,
+    /// The time that a move's last pose is of, where it was made ahead of
+    /// it: the move is over then, and `landed` waits for it.
+    lands: Option<Instant>,
     camera_sent: Option<[f32; 3]>,
     coast: Option<(Instant, Point)>,
     visible: BTreeMap<String, u64>,
@@ -355,7 +358,9 @@ impl Stage {
     /// the grid anchored there, for one that lost a frame or more: it
     /// skips to its time and never runs slow. A stage at rest has no grid.
     fn frame_time(&mut self, now: Instant, interval: Duration) -> Instant {
-        let named = self.named.take();
+        // A name that no render used (the host was busy, the stage went
+        // unseen) is of a frame long shown: it counts for nothing.
+        let named = self.named.take().filter(|t| *t + interval >= now);
         if self.flight.is_none() && self.coast.is_none() {
             (self.grid, self.ticked) = (None, false);
             return now;
@@ -421,7 +426,7 @@ impl Stage {
         } else {
             // Its first pose is of its own first frame, and the grid of
             // the frames after it stands from there.
-            self.grid = None;
+            (self.grid, self.named) = (None, None);
             self.flight = Some(Flight {
                 start: Instant::now(),
                 begun: true,
@@ -666,6 +671,7 @@ impl Stage {
             self.pose = pose;
             // It lands on cells that the terminal shows.
             if done && self.wants_until.is_none() {
+                self.lands = (at > now).then_some(at);
                 if let Some(land) = self.flight.take().and_then(|f| f.land) {
                     self.steer = None;
                     self.pose = land;
@@ -752,7 +758,10 @@ impl Host {
         // No display shows a frame a second after it is made.
         let ahead = ahead.min(Duration::from_secs(1));
         let now = Instant::now();
-        let slack = self.frame_interval() / 4;
+        // Two calls in one frame of the display name the same time, give
+        // or take what passed between them; a millisecond tells them from
+        // the next frame's whatever rate the terminal told.
+        let slack = (self.frame_interval() / 4).min(Duration::from_millis(1));
         let mut moves = false;
         for s in self.surfaces.values_mut().filter(|s| s.placed && !s.unseen) {
             if let Some(stage) = s.motion.as_deref_mut() {

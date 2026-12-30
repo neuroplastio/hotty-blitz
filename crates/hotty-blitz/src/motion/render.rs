@@ -31,13 +31,17 @@ impl Host {
                 let stage = s.motion.as_ref()?;
                 if s.unseen {
                     // Nobody draws it, and the program still hears when
-                    // its camera comes to rest.
-                    return stage.phase_due(now);
+                    // its camera comes to rest, and when a move is over.
+                    return stage
+                        .phase_due(now)
+                        .into_iter()
+                        .chain(stage.lands_at())
+                        .min();
                 }
                 if self.sources_changed(s.doc_id(), &stage.visible) {
                     return Some(now);
                 }
-                stage.due
+                stage.due.into_iter().chain(stage.lands_at()).min()
             })
             .min()
     }
@@ -112,6 +116,14 @@ impl Host {
                 self.owed.extend(stage.effects(name, None));
             }
         }
+        // A move whose last pose was made ahead of its time is over when
+        // that time has come: the program hears it then, and no picture is
+        // made for it.
+        for (name, s) in self.surfaces.iter_mut().filter(|(_, s)| s.placed) {
+            if let Some(stage) = s.motion.as_mut() {
+                self.owed.extend(stage.landing(name, now));
+            }
+        }
         let names: Vec<_> = self
             .surfaces
             .iter()
@@ -175,7 +187,7 @@ impl Host {
         let layers = stage.advance(now, interval, swaps);
         self.owed.extend(stage.effects(name, None));
         self.owed.extend(stage.camera_moved(name, now));
-        self.owed.extend(stage.landing(name));
+        self.owed.extend(stage.landing(name, now));
 
         let mut visible = BTreeMap::new();
         for v in layers.iter().map(|l| &l.view) {

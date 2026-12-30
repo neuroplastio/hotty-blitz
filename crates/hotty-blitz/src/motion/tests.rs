@@ -2916,6 +2916,91 @@ fn a_pose_that_no_call_named_is_of_the_lead_last_named() {
     assert!((x - curve_at(tick + lead)).abs() < 0.05, "{x}");
 }
 
+/// A time that was named and that no render used is of a frame long shown.
+/// The next pose is of its own time, on the grid again, and a move that
+/// begins takes no name from before it.
+#[test]
+fn a_frames_time_that_no_render_used_counts_for_nothing() {
+    let start = Instant::now();
+    let mut s = mover(start);
+    let lead = Duration::from_millis(12);
+    assert!(s.frame_at(start, start + lead, FRAME / 4));
+    // No render came for it: 100 ms on, one comes by the timer.
+    let late = Duration::from_millis(100);
+    let x = comes(&mut s, start + late).expect("due");
+    assert!((x - curve_at(late + lead)).abs() < 0.05, "{x}");
+    let due = s.due.expect("it moves");
+    assert!(due <= start + late + FRAME, "by the grid, not after a rest");
+
+    let mut s = mover(start);
+    assert!(s.frame_at(start, start + lead, FRAME / 4));
+    let from = s.pose.clone();
+    let mut to = from.clone();
+    to.iter_mut().for_each(|v| v.r[0] += 210.);
+    s.fly(from, to, [0.; 2], 175, [0., 1.], None, None);
+    assert!(s.named.is_none());
+}
+
+/// `landed` says that a move is over (SPEC §9.14). Its last pose is made
+/// ahead of its time, for the frame that shows it: the program hears
+/// `landed` when that time has come. The host is woken for it and makes no
+/// picture, and what the program does to the stage before then comes after
+/// the `landed` of the move it ends.
+#[test]
+fn landed_is_told_when_the_time_of_the_last_pose_has_come() {
+    // A move of 200 ms, 170 ms on; the frame to come is shown 60 ms on.
+    let last_pose = || {
+        let mut h = first_frame(false);
+        landed(&mut h);
+        std::thread::sleep(Duration::from_millis(170));
+        assert!(h.frame_shown_in(Duration::from_millis(60)));
+        assert!(!drawn(&mut h).is_empty());
+        assert!(!h.stage_moves(), "the last pose is made");
+        assert_eq!(landed(&mut h), 0, "its time has not come");
+        h
+    };
+    let mut h = last_pose();
+    let wake = h.next_frame().expect("the host is woken for it");
+    assert!(wake <= Instant::now() + Duration::from_millis(60));
+    std::thread::sleep(Duration::from_millis(65));
+    assert!(drawn(&mut h).is_empty(), "no picture for it");
+    assert_eq!(landed(&mut h), 1);
+    drawn(&mut h);
+    assert_eq!(landed(&mut h), 0, "once");
+
+    // A plan in between: the move it takes the place of is over, and its
+    // `landed`, with its revision, is the first thing the program hears.
+    let mut h = last_pose();
+    let view = json!([{"id":"c","cells":"grid","part":[0,1,10,2]}]);
+    let plan = json!({"ms":200,"shift":[-40,0],"views":view,"rev":3});
+    h.set_cursor(5, 3);
+    let place = [
+        ("a", "place"),
+        ("s", "stage"),
+        ("c", "10"),
+        ("r", "4"),
+        ("C", "1"),
+        ("motion", "1"),
+        ("z", "1"),
+    ];
+    let said = h.handle(&Message::new(place.into_iter().collect(), body(&plan)));
+    let revs: Vec<_> = said
+        .into_iter()
+        .chain(h.take_events())
+        .filter_map(|e| {
+            let Effect::Reply(bytes) = e else { return None };
+            let hotty::Fed::Complete(m) = hotty::Decoder::new().feed(&bytes) else {
+                return None;
+            };
+            (m.get("e") == Some("landed")).then(|| m.payload.clone())
+        })
+        .collect();
+    assert_eq!(revs, [body(&json!({"rev":2}))]);
+    std::thread::sleep(Duration::from_millis(65));
+    drawn(&mut h);
+    assert_eq!(landed(&mut h), 0, "the new move has not landed");
+}
+
 /// What a terminal asks: whether a clock moves a stage, and the call that
 /// names its frame's time makes a moving stage due.
 #[test]

@@ -247,13 +247,17 @@ void hotty_host_scene_shown(hotty_host *h, const char *surface, uint64_t generat
  * right before that hotty_host_render. A stage that a clock moves (below)
  * is then due at once, and its pose in that render is the one of that time:
  * one pose for each frame that is shown. Naming a frame again, within a
- * quarter of an interval, asks for nothing, and a time before the last pose
- * is taken as that pose's. Returns whether a stage moves: call it at every
+ * millisecond, asks for nothing; a time before the last pose is taken as
+ * that pose's; and a time that no hotty_host_render used counts for
+ * nothing once it is an interval past. Returns whether a stage moves: call it at every
  * frame of the display while it does. hotty_host_next_frame stays safe to
  * arm a timer from at all times: after a pose of a named time it asks for
  * the stage no sooner than 4 intervals and 50 ms on, so the timer does not
  * fire while the calls come, and when they stop (a window that is not
- * drawn) the move goes on by the grid and lands.
+ * drawn) the move goes on by the grid and lands. The last pose of a move
+ * is made ahead of its time like any other, and the program hears that the
+ * move is over (`landed`) when that time has come: hotty_host_next_frame
+ * asks for that moment, and the render then makes no picture.
  * A terminal that never calls it gets a stage's poses on a grid of the
  * display's frames (hotty_host_set_refresh_rate): each is due half an
  * interval before its time, a call up to an interval late still makes that
