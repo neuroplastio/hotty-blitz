@@ -4273,7 +4273,10 @@ impl Host {
         if !passed {
             *slot = Some((surface.to_string(), route));
         }
-        if matches!(route, scroll::Route::Doc(_)) {
+        // What it scrolls there, and what shows its band there because its
+        // way outward ended: the gesture's rest lets that band go, as it
+        // snaps what scrolled, and no frame before it.
+        if matches!(route, scroll::Route::Doc(_)) || (band && route == scroll::Route::Stop) {
             gesture.scrolled.insert(surface.to_string());
         }
         gesture.at = now;

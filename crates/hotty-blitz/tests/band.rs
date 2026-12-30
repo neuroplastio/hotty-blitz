@@ -465,6 +465,43 @@ fn a_scroll_that_begins_at_a_boxs_edge_bounces_where_its_way_outward_ends() {
     }
 }
 
+/// A touchpad's pull that begins at the edge holds its band as one that
+/// scrolled there first does: between its steps, for as long as the
+/// gesture lasts.
+#[test]
+fn a_band_pulled_from_the_edge_is_held_between_the_steps() {
+    // (the root or a box, begun at the edge)
+    for (root, at_edge) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut h = if root { alt() } else { host() };
+        if root {
+            page(&mut h, "");
+        } else {
+            boxed(&mut h, "overscroll-behavior:contain");
+        }
+        let what = format!("root {root}, at the edge {at_edge}");
+        if at_edge {
+            begin(&mut h, -30.0);
+            on(&mut h, -20.0);
+        } else {
+            past_the_start(&mut h, 50.0);
+        }
+        assert_eq!(gap_top(&h), shown(50.0, 200.0), "{what}");
+        // Frames while the fingers lie still, short of the gesture's rest.
+        let t0 = now();
+        for k in 1..=12 {
+            frame(&mut h, t0 + ms(8 * k));
+            assert_eq!(gap_top(&h), shown(50.0, 200.0), "{what}, {} ms", 8 * k);
+        }
+        // A step after the pause adds to all of it.
+        on(&mut h, -10.0);
+        assert_eq!(gap_top(&h), shown(60.0, 200.0), "{what}");
+        let t0 = lift(&mut h);
+        frame(&mut h, t0 + ms(2000));
+        assert_eq!(gap_top(&h), 0, "{what}");
+        assert_eq!(offset(&h), 0.0, "{what}");
+    }
+}
+
 /// A finger's pan keeps to the box it began in. Past the document it goes
 /// on as it did before pans were kept: to the terminal on the main screen,
 /// with nothing shown past the edge, and it is the document's again once
