@@ -788,8 +788,6 @@ impl Host {
         self.motion && self.v013()
     }
 
-    /// Whether the presenter tells of the scenes it shows (`scene_shown`),
-    /// and of the cells (`cells_shown`).
     /// Whether the terminal says when a stage's scene is on the screen
     /// (`scene_shown_in`), and not only that it is. A move then stands in
     /// its first pose until that is said, so that no pose runs ahead of a
@@ -798,6 +796,8 @@ impl Host {
         self.tells_time = on;
     }
 
+    /// Whether the presenter tells of the scenes it shows (`scene_shown`),
+    /// and of the cells (`cells_shown`).
     pub fn set_tells_shown(&mut self, on: bool) {
         self.tells_shown = on;
         if !on {
