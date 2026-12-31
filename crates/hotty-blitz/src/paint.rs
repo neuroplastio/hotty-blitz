@@ -672,16 +672,44 @@ pub fn intact(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId) -> bool {
 /// Text nodes paint inside their parent element's box. None if it has no
 /// box, or its position cannot be computed now (`intact`).
 pub fn extent(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) -> Option<DevRect> {
-    extent_inked(doc, id, scale, kurbo::Insets::ZERO)
+    extent_inked(doc, id, scale, Past::default())
+}
+
+/// How far an element painted past its box with a style it had.
+#[derive(Clone, Copy, Default)]
+struct Past {
+    /// Past its border box: its shadows and its outline ([`ink_outset`]).
+    ink: kurbo::Insets,
+    /// Past its extent: its filter ([`filter_reach`]).
+    reach: kurbo::Insets,
+}
+
+impl Past {
+    fn of(style: &style::properties::ComputedValues, scale: f64) -> Past {
+        Past {
+            ink: ink_outset(style, scale),
+            reach: filter_reach(style, scale),
+        }
+    }
+}
+
+fn widest(a: kurbo::Insets, b: kurbo::Insets) -> kurbo::Insets {
+    kurbo::Insets {
+        x0: a.x0.max(b.x0),
+        y0: a.y0.max(b.y0),
+        x1: a.x1.max(b.x1),
+        y1: a.y1.max(b.y1),
+    }
 }
 
 /// [`extent`], with the box painting at least `was` past its border box
-/// as well: the shadows and the outline of the style it had.
+/// and its extent as well: the shadows, the outline and the filter of the
+/// style it had.
 fn extent_inked(
     doc: &blitz_dom::BaseDocument,
     id: blitz_dom::NodeId,
     scale: f64,
-    was: kurbo::Insets,
+    was: Past,
 ) -> Option<DevRect> {
     let node = doc.get_node(id)?;
     if !node.is_element() {
@@ -691,6 +719,17 @@ fn extent_inked(
     // What it paints past its box: shadows and an outline. Overflow
     // leaves them out, and a box that moves leaves them behind.
     if let Some(style) = node.primary_styles() {
+        // A filter paints past the whole extent: Blitz paints the element
+        // and what is in it as one layer, as large as the extent and the
+        // filter's reach around it.
+        let reach = widest(filter_reach(&style, scale), was.reach);
+        d = DevRect {
+            x0: d.x0 - reach.x0,
+            y0: d.y0 - reach.y0,
+            x1: d.x1 + reach.x1,
+            y1: d.y1 + reach.y1,
+        };
+        let was = was.ink;
         let ink = ink_outset(&style, scale);
         let ink = kurbo::Insets {
             x0: ink.x0.max(was.x0),
@@ -755,6 +794,79 @@ pub(crate) fn ink_outset(style: &style::properties::ComputedValues, scale: f64) 
         x1: out.x1.max(ring).max(0.0) * scale,
         y1: out.y1.max(ring).max(0.0) * scale,
     }
+}
+
+/// How far past its extent an element paints with its `filter`, in device
+/// pixels, as AnyRender measures it: three standard deviations of a blur,
+/// and a drop shadow's blur and offset. The filters of a list add up.
+pub(crate) fn filter_reach(style: &style::properties::ComputedValues, scale: f64) -> kurbo::Insets {
+    use style::computed_values::filter::single_value::T as Filter;
+    let mut out = kurbo::Insets::ZERO;
+    for filter in style.get_effects().filter.0.iter() {
+        let (blur, dx, dy) = match filter {
+            Filter::Blur(radius) => (radius.px() as f64, 0.0, 0.0),
+            Filter::DropShadow(shadow) => (
+                shadow.blur.px() as f64,
+                shadow.horizontal.px() as f64,
+                shadow.vertical.px() as f64,
+            ),
+            _ => continue,
+        };
+        let blur = 3.0 * blur;
+        out.x0 += blur + (-dx).max(0.0);
+        out.y0 += blur + (-dy).max(0.0);
+        out.x1 += blur + dx.max(0.0);
+        out.y1 += blur + dy.max(0.0);
+    }
+    kurbo::Insets {
+        x0: out.x0 * scale,
+        y0: out.y0 * scale,
+        x1: out.x1 * scale,
+        y1: out.y1 * scale,
+    }
+}
+
+/// Whether the two styles make another picture of what is IN their
+/// element: its opacity, its filter, how it blends and where it is
+/// clipped apply to the whole subtree, which Blitz then paints as one
+/// layer no larger than the element's extent (and a filter's reach).
+fn groups_otherwise(
+    a: &style::properties::ComputedValues,
+    b: &style::properties::ComputedValues,
+) -> bool {
+    let (ea, eb) = (a.get_effects(), b.get_effects());
+    ea.opacity != eb.opacity
+        || ea.filter != eb.filter
+        || ea.mix_blend_mode != eb.mix_blend_mode
+        || a.get_svg().clip_path != b.get_svg().clip_path
+}
+
+/// Where the elements in `id` paint, their shadows and outlines included:
+/// what a change of `id`'s opacity, filter or stacking changes besides its
+/// own extent. Overflow leaves a descendant's shadow out, so the extent of
+/// `id` does not hold it.
+fn ink_within(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) -> Option<DevRect> {
+    let mut all: Option<DevRect> = None;
+    let mut next: Vec<blitz_dom::NodeId> = Vec::new();
+    let mut push = |next: &mut Vec<blitz_dom::NodeId>, n: &blitz_dom::Node| {
+        next.extend(n.children.iter().copied());
+        next.extend(n.before());
+        next.extend(n.after());
+    };
+    push(&mut next, doc.get_node(id)?);
+    while let Some(n) = next.pop() {
+        let Some(node) = doc.get_node(n) else {
+            continue;
+        };
+        if !node.is_element() && !node.is_anonymous() {
+            continue;
+        }
+        if let Some(r) = extent(doc, n, scale) {
+            all = Some(all.map_or(r, |a| a.union(r)));
+        }
+        push(&mut next, node);
+    }
+    all
 }
 
 /// What `extent` measures before any CSS transform maps it: where layout
@@ -890,12 +1002,37 @@ pub struct Tracker {
     /// The nodes touched for anything else.
     hard: std::collections::HashSet<blitz_dom::NodeId>,
     /// The elements the resolves since the last `take` restyled with
-    /// damage (`restyled`): Stylo's damage, and how far past its box each
-    /// painted with the style it had.
-    restyles: std::collections::HashMap<blitz_dom::NodeId, (u16, kurbo::Insets)>,
+    /// damage (`restyled`): Stylo's damage, and the style each had.
+    restyles: std::collections::HashMap<blitz_dom::NodeId, Restyle>,
     /// Whether a resolve said what it restyled since the last `take`.
     heard: bool,
 }
+
+/// What a resolve said of an element it restyled.
+#[derive(Clone)]
+struct Restyle {
+    /// Stylo's damage, of every resolve that restyled it.
+    bits: u16,
+    /// The style it had before the first of them.
+    before: style::servo_arc::Arc<style::properties::ComputedValues>,
+}
+
+impl Restyle {
+    /// Whether the picture of what is in `n` changed with its style, and
+    /// not only its own: the style groups its subtree otherwise
+    /// ([`groups_otherwise`]), or its stacking context was built again
+    /// (it may paint over its neighbours in another order).
+    fn regroups(&self, doc: &blitz_dom::BaseDocument, n: blitz_dom::NodeId) -> bool {
+        self.bits & REBUILDS_STACKING != 0
+            || doc
+                .get_node(n)
+                .and_then(|x| x.primary_styles())
+                .is_none_or(|now| groups_otherwise(&self.before, &now))
+    }
+}
+
+/// Stylo's damage bit for a stacking context that is built again.
+const REBUILDS_STACKING: u16 = 0b0010;
 
 /// Stylo's damage for a style that paints otherwise in the box it had:
 /// `REPAINT` and the stacking context's bit. Any other bit says its
@@ -948,17 +1085,17 @@ impl Tracker {
     /// (`BaseDocument::take_restyled_nodes`): after `take`, these are
     /// damaged, touched or not, and a node touched for its style alone
     /// that is not among them is not.
-    pub fn restyled(&mut self, list: &[blitz_dom::Restyled], scale: f64) {
+    pub fn restyled(&mut self, list: &[blitz_dom::Restyled]) {
         self.heard = true;
         if self.full {
             return;
         }
         for r in list {
-            let entry = self
-                .restyles
-                .entry(r.node)
-                .or_insert_with(|| (0, ink_outset(&r.before, scale)));
-            entry.0 |= r.damage.bits();
+            let entry = self.restyles.entry(r.node).or_insert_with(|| Restyle {
+                bits: 0,
+                before: r.before.clone(),
+            });
+            entry.bits |= r.damage.bits();
         }
     }
 
@@ -1161,13 +1298,14 @@ impl Tracker {
         // descendant, an ancestor), one that inherits it.
         let mut whole = false;
         let asked: std::collections::HashSet<blitz_dom::NodeId> = touched.iter().copied().collect();
-        let mut others: Vec<(blitz_dom::NodeId, (u16, kurbo::Insets))> = restyles
+        let mut others: Vec<(blitz_dom::NodeId, &Restyle)> = restyles
             .iter()
             .filter(|(n, _)| !asked.contains(n))
-            .map(|(n, r)| (*n, *r))
+            .map(|(n, r)| (*n, r))
             .collect();
         others.sort_unstable_by_key(|(n, _)| *n);
-        for (n, (bits, was)) in others {
+        for (n, restyle) in others {
+            let bits = restyle.bits;
             if self.old.contains_key(&n) {
                 // Over a touched node: where it painted is recorded.
                 self.hard.insert(n);
@@ -1176,9 +1314,17 @@ impl Tracker {
             } else if bits & !PAINTS_IN_PLACE == 0 {
                 // It paints otherwise in the box it has: that box, with
                 // what it painted past it and paints past it now.
+                let was = Past::of(&restyle.before, scale);
                 let r = extent_inked(doc, n, scale, was).and_then(|r| r.to_rect(margin, w, h));
                 out.extend(r);
                 changed.extend(r);
+                // And what is in it, where its style groups that otherwise:
+                // a child's shadow past the element, which an opacity cuts.
+                if restyle.regroups(doc, n) {
+                    let r = ink_within(doc, n, scale).and_then(|r| r.to_rect(margin, w, h));
+                    out.extend(r);
+                    changed.extend(r);
+                }
             } else {
                 // Where it painted is not known. Under a touched node,
                 // that node stands for it, as it did before a resolve
@@ -1216,6 +1362,11 @@ impl Tracker {
                 continue;
             }
             let from = out.len();
+            // Restyled so that what is in it is grouped otherwise: their
+            // ink too, which its extent leaves out.
+            if restyles.get(&t).is_some_and(|r| r.regroups(doc, t)) {
+                out.extend(ink_within(doc, t, scale).and_then(|r| r.to_rect(margin, w, h)));
+            }
             let mut n = t;
             let mut first = true;
             loop {

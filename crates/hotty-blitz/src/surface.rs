@@ -1841,7 +1841,7 @@ impl Surface {
         if self.by_touch {
             return;
         }
-        self.damage.restyled(&restyled, scale);
+        self.damage.restyled(&restyled);
     }
 
     /// Whether the surface takes the pointer at CSS pixel (`x`, `y`): some

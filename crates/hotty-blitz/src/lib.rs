@@ -7138,6 +7138,94 @@ mod transition_damage_tests {
         }
     }
 
+    /// An element whose opacity or filter changes paints what is in it
+    /// otherwise, past its own box too: Blitz paints the element and its
+    /// subtree as one layer then, no larger than its extent and the
+    /// filter's reach, which cuts a child's shadow and outline where they
+    /// go further, and a blur or a drop shadow paints past the box. The
+    /// change reaches the element by a sibling's rule, by `:has()` and by
+    /// its own class, coming and going: the frame handed out is the one of
+    /// a document sent anew in that state, and not the whole surface for
+    /// an opacity. The control is the damage of the touched nodes, as it
+    /// was before a resolve said what it restyled: it paints everything
+    /// for `:has()`, nothing of the element for a sibling's rule, and for
+    /// the element's own class its extent, without the child's shadow.
+    #[test]
+    fn an_opacity_or_a_filter_paints_the_ink_of_what_is_in_it() {
+        // n at (100,100), 200x60. Its child's shadow reaches 40 px past
+        // the child and its outline 56 px: past n on the left, top and
+        // bottom.
+        let effects = [
+            "opacity:.5",
+            "filter:blur(6px)",
+            "filter:drop-shadow(30px 30px 0 #00f)",
+            "filter:opacity(.5)",
+        ];
+        let reaches = [
+            ("t", "#t.on + #n"),
+            ("in", "#n:has(#in.on)"),
+            ("n", "#n.on"),
+        ];
+        let doc = |rule: &str, on: Option<&str>| {
+            let class = |id: &str| if on == Some(id) { " class=on" } else { "" };
+            format!(
+                "<style>body{{margin:0;background:#101418}} #t{{height:100px}} \
+                 #n{{margin-left:100px;width:200px;height:60px;background:#345}} \
+                 #kid{{width:100px;height:30px;background:#a33;box-shadow:0 0 0 40px #f00;\
+                 outline:6px solid #0f0;outline-offset:50px}} #in{{width:10px;height:10px}} \
+                 {rule}</style>\
+                 <div id=t{}></div><div id=n{}><div id=kid><div id=in{}></div></div></div>",
+                class("t"),
+                class("n"),
+                class("in")
+            )
+        };
+        let keep = |h: &Host| {
+            let f = h.frame("x").unwrap();
+            Frame {
+                width: f.width,
+                height: f.height,
+                rgba: f.rgba.clone(),
+                generation: 0,
+                timings: f.timings,
+            }
+        };
+        let mut wrong = Vec::new();
+        for e in effects {
+            for (id, selector) in reaches {
+                let rule = format!("{selector}{{{e}}}");
+                let with = keep(&shown(&doc(&rule, Some(id)), "0"));
+                let without = keep(&shown(&doc(&rule, None), "0"));
+                assert!(off(&with, &without) > 0, "{rule} paints otherwise");
+                for by_touch in [false, true] {
+                    let mut h = shown(&doc(&rule, None), "0");
+                    h.surfaces.get_mut("x").unwrap().by_touch = by_touch;
+                    let on = serde_json::json!([{"op": "attr", "t": id, "k": "class", "v": "on"}]);
+                    let off_again = serde_json::json!([{"op": "unattr", "t": id, "k": "class"}]);
+                    for (step, op, want) in [("on", on, &with), ("off", off_again, &without)] {
+                        h.handle(&ops(op));
+                        let px: u64 = handed(&mut h).iter().sum();
+                        let case = format!("{rule}, {step}, by touch {by_touch}");
+                        let differ = off(&keep(&h), want);
+                        h.repaint();
+                        render(&mut h);
+                        let full = off(&keep(&h), want);
+                        assert_eq!(full, 0, "a full repaint, {case}");
+                        if by_touch {
+                            // The damage of the touched nodes alone: right
+                            // only where `:has()` made it everything.
+                            assert_eq!(differ == 0, id == "in", "the control, {case}");
+                            assert!(id != "in" || px == 900 * 520, "{case}: {px}");
+                        } else if differ > 0 || (e == "opacity:.5" && px >= 100_000) {
+                            wrong.push((case, px, differ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A surface hidden and placed again as it was keeps its frame, as the
     /// host keeps the picture it took (SPEC §5.4): the first frame of the
     /// new placement says what changed meanwhile and no more, there is no
