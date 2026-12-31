@@ -6923,6 +6923,197 @@ mod transition_damage_tests {
         }
     }
 
+    enum Step {
+        /// A delta that sets an attribute: target, name, value.
+        Attr(&'static str, &'static str, &'static str),
+        /// The stylesheet resource, sent again with this text.
+        Sheet(&'static str),
+        /// Frames with nothing sent.
+        Frames(u32),
+    }
+
+    /// A box that a paused animation holds, in a parent it is larger than
+    /// and moves out of, stepped as `steps` say, a frame after each. For each number of steps from the first, in a run
+    /// of its own: how many channels of the last frame differ from a full
+    /// repaint, and where the box's left edge is.
+    fn stepped(css: &str, own: &str, steps: &[Step]) -> Vec<(usize, i64)> {
+        (1..=steps.len())
+            .map(|n| {
+                let mut h = host();
+                h.set_refresh_rate(120_000);
+                let sheet =
+                    |text: &str| cmd(&[("a", "res"), ("id", "own"), ("type", "text/css")], text);
+                h.handle(&sheet(own));
+                let html = format!(
+                    "<link rel=\"stylesheet\" href=\"cid:own\"/>\
+                     <style>body{{margin:0}} \
+                     @keyframes stay{{to{{transform:translateX(300px)}}}} \
+                     #list{{height:520px;background:#234}} #wrap{{width:10px;height:10px}} \
+                     #box{{width:100px;height:100px;background:#fc0}} {css}</style>\
+                     <div id=list><div id=wrap><div id=box>a box</div></div></div>"
+                );
+                h.handle(&cmd(&[("a", "doc"), ("s", "x")], &html));
+                h.handle(&cmd(
+                    &[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")],
+                    "",
+                ));
+                let mut t = Instant::now() + Duration::from_secs(1000);
+                let mut step = |h: &mut Host| {
+                    h.animate(t);
+                    render(h);
+                    t += Duration::from_micros(8333);
+                };
+                for _ in 0..5 {
+                    step(&mut h);
+                }
+                for s in &steps[..n] {
+                    match s {
+                        Step::Attr(id, k, v) => {
+                            h.handle(&delta(id, k, v));
+                            step(&mut h);
+                        }
+                        Step::Sheet(text) => {
+                            h.handle(&sheet(text));
+                            step(&mut h);
+                        }
+                        Step::Frames(n) => (0..*n).for_each(|_| step(&mut h)),
+                    }
+                }
+                let f = h.frame("x").unwrap();
+                let partial = Frame {
+                    width: f.width,
+                    height: f.height,
+                    rgba: f.rgba.clone(),
+                    generation: 0,
+                    timings: f.timings,
+                };
+                h.repaint();
+                render(&mut h);
+                let f = h.frame("x").unwrap();
+                let row = 50 * f.width as usize * 4;
+                let edge = (0..f.width as usize)
+                    .find(|x| f.rgba[row + x * 4..row + x * 4 + 3] == [0xff, 0xcc, 0x00])
+                    .map_or(-1, |x| x as i64);
+                (off(&partial, f), edge)
+            })
+            .collect()
+    }
+
+    /// A paused animation that the program steps itself moves its box in
+    /// the resolve like one that plays: by its delay in the box's own
+    /// style, by a custom property of a parent's, by its stylesheet sent
+    /// again, and when it was paused in the middle of playing, stepped,
+    /// and set running again. Each frame is the one a full repaint paints.
+    #[test]
+    fn a_paused_animation_that_is_stepped_is_painted_where_it_was_and_is() {
+        use Step::{Attr, Frames, Sheet};
+        let paused = "animation:stay 1s linear paused both";
+        let none = "#none{color:red}";
+        let cases: [(&str, String, &str, Vec<Step>); 4] = [
+            (
+                "its own delay",
+                format!("#box{{{paused}}}"),
+                none,
+                vec![
+                    Attr("box", "style", "animation-delay:-0.1s"),
+                    Attr("box", "style", "animation-delay:-0.2s"),
+                    Attr("box", "style", "animation-delay:-0.3s"),
+                    Attr("box", "style", "animation-delay:-0.4s"),
+                    Attr("box", "style", "animation-delay:-0.5s"),
+                    Attr("box", "style", "animation-delay:-0.4s"),
+                    Attr("box", "style", "animation-delay:-0.3s"),
+                    Attr("box", "style", "animation-delay:-0.2s"),
+                    Attr("box", "style", "animation-delay:-0.1s"),
+                    Attr("box", "style", "animation-delay:0s"),
+                ],
+            ),
+            (
+                "a parent's custom property",
+                format!("#wrap{{--p:0}} #box{{{paused};animation-delay:calc(var(--p) * -1s)}}"),
+                none,
+                vec![
+                    Attr("wrap", "style", "--p:0.1"),
+                    Attr("wrap", "style", "--p:0.2"),
+                    Attr("wrap", "style", "--p:0.3"),
+                    Attr("wrap", "style", "--p:0.4"),
+                    Attr("wrap", "style", "--p:0.5"),
+                    Attr("wrap", "style", "--p:0.4"),
+                    Attr("wrap", "style", "--p:0.3"),
+                    Attr("wrap", "style", "--p:0.2"),
+                    Attr("wrap", "style", "--p:0.1"),
+                    Attr("wrap", "style", "--p:0"),
+                ],
+            ),
+            (
+                "its stylesheet sent again",
+                String::new(),
+                "#box{animation:stay 1s linear paused both}",
+                vec![
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.1s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.2s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.3s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.4s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.5s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.4s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.3s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.2s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:-0.1s}"),
+                    Sheet("#box{animation:stay 1s linear paused both;animation-delay:0s}"),
+                ],
+            ),
+            (
+                "paused in the middle of playing",
+                "#box{animation:stay 1s linear both}".to_string(),
+                none,
+                vec![
+                    Frames(10),
+                    Attr("box", "style", "animation-play-state:paused"),
+                    Frames(2),
+                    Attr(
+                        "box",
+                        "style",
+                        "animation-play-state:paused;animation-delay:-0.3s",
+                    ),
+                    Attr(
+                        "box",
+                        "style",
+                        "animation-play-state:paused;animation-delay:-0.5s",
+                    ),
+                    Attr(
+                        "box",
+                        "style",
+                        "animation-play-state:paused;animation-delay:-0.2s",
+                    ),
+                    Attr(
+                        "box",
+                        "style",
+                        "animation-play-state:paused;animation-delay:-0.4s",
+                    ),
+                    Attr(
+                        "box",
+                        "style",
+                        "animation-play-state:paused;animation-delay:-0.1s",
+                    ),
+                    Attr("box", "style", "animation-play-state:running"),
+                    Frames(3),
+                    Frames(3),
+                ],
+            ),
+        ];
+        let all: Vec<_> = cases
+            .iter()
+            .map(|(name, css, own, steps)| (*name, stepped(css, own, steps)))
+            .collect();
+        for (name, got) in &all {
+            let mut places: Vec<_> = got.iter().map(|g| g.1).collect();
+            places.sort_unstable();
+            places.dedup();
+            assert!(places.len() >= 4, "{name}: the box is moved: {got:?}");
+            let differ: Vec<_> = got.iter().map(|g| g.0).collect();
+            assert!(differ.iter().all(|n| *n == 0), "{name}: {got:?}");
+        }
+    }
+
     /// The control of the count above: while an animation plays, a change
     /// in what it moves is painted where the element was and where it is.
     #[test]
