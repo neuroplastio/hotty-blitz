@@ -3121,6 +3121,67 @@ fn a_better_time_for_a_moves_first_scene_moves_what_was_made_since() {
     }
 }
 
+/// `first_frame` of a terminal that says when a scene is shown.
+fn first_frame_timed() -> Host {
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    h.set_tells_shown_time(true);
+    cells_at((5, 3), &mut h);
+    let view = |id: &str| json!([{"id":id,"cells":"grid","part":[0,1,10,2]}]);
+    stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":view("a")}));
+    drawn(&mut h);
+    drawn(&mut h);
+    let plan = json!({"ms":200,"shift":[-40,0],"views":view("b")});
+    stage_at((5, 3), &mut h, 2, plan);
+    h.cells_shown(h.cells_mark());
+    drawn(&mut h);
+    h
+}
+
+/// The word never comes (a window that is not drawn, a scene that was
+/// dropped): the move stands in its first pose for a second at most, goes
+/// on from there by the host's own clock, whole, and lands; `landed` is
+/// told once.
+#[test]
+fn a_move_whose_first_scene_is_never_said_to_be_shown_lands() {
+    let mut h = first_frame_timed();
+    landed(&mut h);
+    let stood = progress(&h);
+    let stage = h
+        .surfaces
+        .get_mut("stage")
+        .unwrap()
+        .motion
+        .as_mut()
+        .unwrap();
+    let hold = stage.flight.as_mut().unwrap().hold.as_mut().unwrap();
+    assert!(hold.end > Instant::now() + Duration::from_millis(900));
+    assert!(hold.end <= Instant::now() + HOLD_MAX);
+    // The second is over.
+    hold.end = Instant::now();
+    assert!(h.next_frame().is_some(), "the host is asked for it");
+    std::thread::sleep(Duration::from_millis(30));
+    drawn(&mut h);
+    let on = progress(&h);
+    assert!(on > stood && on < 1., "it goes on from {stood}: {on}");
+    assert_eq!(landed(&mut h), 0);
+    std::thread::sleep(Duration::from_millis(250));
+    drawn(&mut h);
+    std::thread::sleep(Duration::from_millis(30));
+    drawn(&mut h);
+    assert!(
+        h.surfaces["stage"]
+            .motion
+            .as_ref()
+            .unwrap()
+            .flight
+            .is_none()
+    );
+    assert_eq!(landed(&mut h), 1);
+    drawn(&mut h);
+    assert_eq!(landed(&mut h), 0, "once");
+}
+
 /// A terminal that says when a scene is shown says it for every first
 /// scene: a move then stands in its first pose until it does, and goes on
 /// from the time it names. One that never says it gets a move that goes
@@ -3136,18 +3197,7 @@ fn a_move_stands_in_its_first_pose_for_a_terminal_that_says_when_it_is_shown() {
     let (_, pose, at, _) = hold(&h).expect("it waits for its first scene");
     assert!(at > pose, "two frames on");
 
-    let mut h = parts_host();
-    h.set_tells_shown(true);
-    h.set_tells_shown_time(true);
-    cells_at((5, 3), &mut h);
-    let view = |id: &str| json!([{"id":id,"cells":"grid","part":[0,1,10,2]}]);
-    stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":view("a")}));
-    drawn(&mut h);
-    drawn(&mut h);
-    let plan = json!({"ms":200,"shift":[-40,0],"views":view("b")});
-    stage_at((5, 3), &mut h, 2, plan);
-    h.cells_shown(h.cells_mark());
-    drawn(&mut h);
+    let mut h = first_frame_timed();
     let (first, pose, at, begun) = hold(&h).expect("it waits for its first scene");
     assert_eq!(at, pose, "it stands in its first pose");
     let generation = h.surfaces["stage"].motion.as_ref().unwrap().retained;
