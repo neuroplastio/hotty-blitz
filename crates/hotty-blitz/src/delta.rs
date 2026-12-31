@@ -263,6 +263,18 @@ pub fn apply(
     }
 }
 
+/// Attributes that Blitz acts on whenever one is set, to the value it has
+/// too: it loads what the attribute names again (an image by `src`,
+/// `srcset` or `sizes`, from its cache or, after a load that failed, by a
+/// new request; a `source`'s `media` and `type` choose its picture's image
+/// again; an SVG image's or a link's `href`, a link's `rel`, a frame's
+/// `src` or `srcdoc`), and `min` and `max` put a range input back to its
+/// value. A program may set one again for just that, so an op that does
+/// is carried out, as before there was an op that changes nothing.
+const ACTS_WHEN_SET: [&str; 10] = [
+    "src", "srcset", "sizes", "media", "type", "href", "rel", "srcdoc", "min", "max",
+];
+
 /// Whether `op` on the element `t` would make the document it finds: an
 /// attribute set to the value it has, one removed that is not there, a
 /// text that is all the element holds already. Such an op changes nothing
@@ -272,7 +284,8 @@ pub fn apply(
 /// Not the attributes that are a control's state (SPEC §6.2): in Blitz
 /// setting one puts the control back to it, whatever the user made of the
 /// control since, so a program that sets the value it set before still
-/// changes something. Nor a `textarea`'s text, which is its value.
+/// changes something. Nor a `textarea`'s text, which is its value. Nor an
+/// attribute that Blitz loads for when it is set ([`ACTS_WHEN_SET`]).
 fn is_there(doc: &BaseDocument, op: &str, t: NodeId, key: Option<&str>, payload: &str) -> bool {
     let Some(node) = doc.get_node(t) else {
         return false;
@@ -282,7 +295,9 @@ fn is_there(doc: &BaseDocument, op: &str, t: NodeId, key: Option<&str>, payload:
             let Some(name) = key.map(qual) else {
                 return false;
             };
-            if matches!(&*name.local, "value" | "checked" | "selected") {
+            if matches!(&*name.local, "value" | "checked" | "selected")
+                || ACTS_WHEN_SET.contains(&&*name.local)
+            {
                 return false;
             }
             let has = node

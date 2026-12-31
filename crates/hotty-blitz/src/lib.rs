@@ -6793,6 +6793,39 @@ mod transition_damage_tests {
         assert!(costs(&mut h, &failing).1);
     }
 
+    /// An attribute that Blitz acts on whenever it is set is carried out
+    /// though it sets the value that is there, and its surface is resolved
+    /// for it: Blitz then loads an image again, or puts a range input back
+    /// to its value.
+    #[test]
+    fn an_attribute_that_loads_is_set_again_by_the_value_it_has() {
+        let html = "<style>body{margin:0}</style><img id=m src=a.png srcset='a.png 1x' sizes=10px>\
+            <picture><source id=so srcset=b.png media='(min-width:1px)' type=image/png><img></picture>\
+            <a id=a href=x rel=next>a</a><input id=r type=range min=0 max=10 value=5>";
+        let mut h = shown(html, "0");
+        let attr =
+            |t: &str, k: &str, v: &str| serde_json::json!({"op": "attr", "t": t, "k": k, "v": v});
+        let again = [
+            attr("m", "src", "a.png"),
+            attr("m", "srcset", "a.png 1x"),
+            attr("m", "sizes", "10px"),
+            attr("so", "srcset", "b.png"),
+            attr("so", "media", "(min-width:1px)"),
+            attr("so", "type", "image/png"),
+            attr("a", "href", "x"),
+            attr("a", "rel", "next"),
+            attr("r", "min", "0"),
+            attr("r", "max", "10"),
+        ];
+        for op in again {
+            let (resolves, dirty, _) = costs(&mut h, &ops(serde_json::json!([op.clone()])));
+            assert!(dirty && resolves > 0, "{op}: {resolves} {dirty}");
+        }
+        // The control: an attribute that only a selector reads.
+        let same = ops(serde_json::json!([attr("m", "id", "m")]));
+        assert_eq!(costs(&mut h, &same), (0, false, vec![]));
+    }
+
     /// In a delta that changes something, an op that sets what is there
     /// touches nothing: the frame is the one the other ops alone make.
     #[test]
