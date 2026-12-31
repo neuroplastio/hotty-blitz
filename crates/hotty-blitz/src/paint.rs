@@ -672,15 +672,32 @@ pub fn intact(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId) -> bool {
 /// Text nodes paint inside their parent element's box. None if it has no
 /// box, or its position cannot be computed now (`intact`).
 pub fn extent(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) -> Option<DevRect> {
+    extent_inked(doc, id, scale, kurbo::Insets::ZERO)
+}
+
+/// [`extent`], with the box painting at least `was` past its border box
+/// as well: the shadows and the outline of the style it had.
+fn extent_inked(
+    doc: &blitz_dom::BaseDocument,
+    id: blitz_dom::NodeId,
+    scale: f64,
+    was: kurbo::Insets,
+) -> Option<DevRect> {
     let node = doc.get_node(id)?;
     if !node.is_element() {
-        return extent(doc, node.parent?, scale);
+        return extent_inked(doc, node.parent?, scale, was);
     }
     let mut d = layout_extent(doc, id, scale)?;
     // What it paints past its box: shadows and an outline. Overflow
     // leaves them out, and a box that moves leaves them behind.
     if let Some(style) = node.primary_styles() {
         let ink = ink_outset(&style, scale);
+        let ink = kurbo::Insets {
+            x0: ink.x0.max(was.x0),
+            y0: ink.y0.max(was.y0),
+            x1: ink.x1.max(was.x1),
+            y1: ink.y1.max(was.y1),
+        };
         let r = doc.get_client_bounding_rect(id)?;
         let (x, y) = (r.x * scale, r.y * scale);
         d = d.union(DevRect {
@@ -867,7 +884,23 @@ pub struct Tracker {
     epoch: u64,
     /// The nodes `touch_hover` recorded since the last `take`.
     hovered: Vec<blitz_dom::NodeId>,
+    /// The nodes touched for what may change their style and nothing else
+    /// of them (`touch_style`).
+    styled: std::collections::HashSet<blitz_dom::NodeId>,
+    /// The nodes touched for anything else.
+    hard: std::collections::HashSet<blitz_dom::NodeId>,
+    /// The elements the resolves since the last `take` restyled with
+    /// damage (`restyled`): Stylo's damage, and how far past its box each
+    /// painted with the style it had.
+    restyles: std::collections::HashMap<blitz_dom::NodeId, (u16, kurbo::Insets)>,
+    /// Whether a resolve said what it restyled since the last `take`.
+    heard: bool,
 }
+
+/// Stylo's damage for a style that paints otherwise in the box it had:
+/// `REPAINT` and the stacking context's bit. Any other bit says its
+/// overflow or its layout may have changed.
+const PAINTS_IN_PLACE: u16 = 0b0011;
 
 /// What the touches since the last `take` were, as `Tracker::pan` asks.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -891,7 +924,42 @@ impl Tracker {
 
     pub fn touch(&mut self, doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) {
         self.pan = Pan::Mixed;
+        self.hard.insert(id);
         self.touch_changed(doc, id, scale);
+    }
+
+    /// As `touch`, for a node of which only the style may change: an
+    /// attribute that reaches paint through the cascade alone, a custom
+    /// property. Whether it did, the resolve says (`restyled`): a node
+    /// whose style came out as it was, where layout had it, is not
+    /// damaged.
+    pub fn touch_style(
+        &mut self,
+        doc: &blitz_dom::BaseDocument,
+        id: blitz_dom::NodeId,
+        scale: f64,
+    ) {
+        self.pan = Pan::Mixed;
+        self.styled.insert(id);
+        self.touch_changed(doc, id, scale);
+    }
+
+    /// What a resolve restyled with damage
+    /// (`BaseDocument::take_restyled_nodes`): after `take`, these are
+    /// damaged, touched or not, and a node touched for its style alone
+    /// that is not among them is not.
+    pub fn restyled(&mut self, list: &[blitz_dom::Restyled], scale: f64) {
+        self.heard = true;
+        if self.full {
+            return;
+        }
+        for r in list {
+            let entry = self
+                .restyles
+                .entry(r.node)
+                .or_insert_with(|| (0, ink_outset(&r.before, scale)));
+            entry.0 |= r.damage.bits();
+        }
     }
 
     /// As `touch`, for a node whose host translation alone changed (SPEC
@@ -902,6 +970,7 @@ impl Tracker {
             Pan::One(n) if n == id => Pan::One(n),
             _ => Pan::Mixed,
         };
+        self.hard.insert(id);
         self.touch_changed(doc, id, scale);
     }
 
@@ -914,6 +983,7 @@ impl Tracker {
         scale: f64,
     ) {
         self.hovered.push(id);
+        self.hard.insert(id);
         self.touch_changed(doc, id, scale);
     }
 
@@ -1001,6 +1071,7 @@ impl Tracker {
         scale: f64,
     ) {
         self.pan = Pan::Mixed;
+        self.hard.insert(id);
         self.record(doc, id, scale);
     }
 
@@ -1083,10 +1154,67 @@ impl Tracker {
         let mut changed = out.clone();
         let mut done = std::collections::HashSet::new();
         let mut touched = std::mem::take(&mut self.touched);
+        let restyles = std::mem::take(&mut self.restyles);
+        let heard = std::mem::take(&mut self.heard);
+        // What a restyle changed besides the touched nodes: another
+        // element a selector reads the change through (a sibling, a
+        // descendant, an ancestor), one that inherits it.
+        let mut whole = false;
+        let asked: std::collections::HashSet<blitz_dom::NodeId> = touched.iter().copied().collect();
+        let mut others: Vec<(blitz_dom::NodeId, (u16, kurbo::Insets))> = restyles
+            .iter()
+            .filter(|(n, _)| !asked.contains(n))
+            .map(|(n, r)| (*n, *r))
+            .collect();
+        others.sort_unstable_by_key(|(n, _)| *n);
+        for (n, (bits, was)) in others {
+            if self.old.contains_key(&n) {
+                // Over a touched node: where it painted is recorded.
+                self.hard.insert(n);
+                self.changed.insert(n);
+                touched.push(n);
+            } else if bits & !PAINTS_IN_PLACE == 0 {
+                // It paints otherwise in the box it has: that box, with
+                // what it painted past it and paints past it now.
+                let r = extent_inked(doc, n, scale, was).and_then(|r| r.to_rect(margin, w, h));
+                out.extend(r);
+                changed.extend(r);
+            } else {
+                // Where it painted is not known. Under a touched node,
+                // that node stands for it, as it did before a resolve
+                // said what it restyled; under none, everything does.
+                let mut up = doc.get_node(n).and_then(|x| x.parent);
+                while let Some(p) = up.filter(|p| !asked.contains(p)) {
+                    up = doc.get_node(p).and_then(|x| x.parent);
+                }
+                match up {
+                    Some(p) => {
+                        self.hard.insert(p);
+                    }
+                    None => whole = true,
+                }
+            }
+        }
+        if whole && w > 0 && h > 0 {
+            out.push(Rect { x: 0, y: 0, w, h });
+            changed.clone_from(&out);
+        }
         // Changed nodes first: a walk stops at what another walked, and the
         // part it would have added must count as theirs.
         touched.sort_by_key(|t| !self.changed.contains(t));
         for t in touched {
+            // Touched for its style alone, which came out as it was: not
+            // damaged, unless something else moved its box.
+            if heard
+                && !whole
+                && self.styled.contains(&t)
+                && !self.hard.contains(&t)
+                && !restyles.contains_key(&t)
+                && self.own_damage(doc, t, scale).is_some()
+            {
+                self.changed.remove(&t);
+                continue;
+            }
             let from = out.len();
             let mut n = t;
             let mut first = true;
@@ -1139,6 +1267,8 @@ impl Tracker {
         }
         self.old.clear();
         self.lines.clear();
+        self.styled.clear();
+        self.hard.clear();
         self.taken_nodes = self.changed.drain().collect();
         self.full = false;
         self.pan = Pan::Nothing;
@@ -1167,6 +1297,10 @@ impl Tracker {
         self.old.clear();
         self.lines.clear();
         self.changed.clear();
+        self.styled.clear();
+        self.hard.clear();
+        self.restyles.clear();
+        self.heard = false;
         self.taken_changed.clear();
         self.taken_nodes.clear();
         self.full = false;

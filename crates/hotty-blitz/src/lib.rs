@@ -6885,6 +6885,376 @@ mod transition_damage_tests {
         assert!(!dirty && px.is_empty(), "no target: {dirty} {px:?}");
     }
 
+    /// How many channels of the frame `x` shows differ from a full
+    /// repaint's.
+    fn off_a_full_repaint(h: &mut Host) -> usize {
+        let f = h.frame("x").unwrap();
+        let partial = Frame {
+            width: f.width,
+            height: f.height,
+            rgba: f.rgba.clone(),
+            generation: 0,
+            timings: f.timings,
+        };
+        h.repaint();
+        render(h);
+        off(&partial, h.frame("x").unwrap())
+    }
+
+    fn heard(effects: &[Effect], e: &str) -> usize {
+        let mut s = hotty::host::Splitter::with_max(MAX_COMMAND_BYTES);
+        let mut n = 0;
+        for f in effects {
+            if let Effect::Reply(b) = f {
+                s.feed(b, &mut |out| {
+                    if let hotty::host::Output::Command(c) = out
+                        && c.get("e") == Some(e)
+                    {
+                        n += 1;
+                    }
+                });
+            }
+        }
+        n
+    }
+
+    /// An attribute the host itself reads acts when a delta changes it,
+    /// though no rule reads it and nothing is painted for it: a `view`
+    /// asked for is told (SPEC §9.5), and told again when its margin
+    /// changes what it has to say. The control hears the same. (Each such
+    /// attribute is read from the document when it is needed; the list of
+    /// the elements that ask for `view` is the one thing kept, and every
+    /// delta but a `var` forgets it.)
+    #[test]
+    fn an_attribute_the_host_reads_acts_though_nothing_is_painted() {
+        let html = "<style>body{margin:0} div{height:100px}</style>\
+            <div id=a>a</div><div id=w>w</div>";
+        let attr = |t: &str, k: &str, v: &str| {
+            ops(serde_json::json!([{"op": "attr", "t": t, "k": k, "v": v}]))
+        };
+        let mut outcomes = Vec::new();
+        for by_touch in [false, true] {
+            let mut h = shown(html, "0");
+            h.surfaces.get_mut("x").unwrap().by_touch = by_touch;
+            h.take_events();
+            let mut px = Vec::new();
+            let mut said = Vec::new();
+            px.push(costs(&mut h, &attr("a", "data-on", "view")).2);
+            said.push(heard(&h.take_events(), "view"));
+            px.push(costs(&mut h, &attr("a", "data-view-margin", "0px 50px")).2);
+            said.push(heard(&h.take_events(), "view"));
+            px.push(costs(&mut h, &attr("w", "data-on", "view")).2);
+            said.push(heard(&h.take_events(), "view"));
+            let gone = serde_json::json!([{"op": "unattr", "t": "a", "k": "data-on"}]);
+            px.push(costs(&mut h, &ops(gone)).2);
+            said.push(heard(&h.take_events(), "view"));
+            if !by_touch {
+                assert!(px.iter().all(|p| p.is_empty()), "{px:?}");
+            }
+            outcomes.push(said);
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+        let said = &outcomes[0];
+        // Asked for by one element, then by a second, then by one less.
+        assert_eq!((said[0], said[2], said[3]), (1, 1, 1), "{said:?}");
+    }
+
+    /// An attribute paints what its rules change: nothing where no rule
+    /// reads it, however large its element, and the element a rule
+    /// reaches through it where one does. The control is the damage taken
+    /// from the element the attribute is set on: all of its box.
+    #[test]
+    fn an_attribute_paints_what_its_rules_change() {
+        let html = "<style>body{margin:0} #big{height:480px;background:#234} \
+            #dot{width:20px;height:20px;margin:50px;background:#f00} \
+            #big[data-on='1'] #dot{background:#0f0}</style>\
+            <div id=big data-k=1 data-on=0><div id=dot></div></div>";
+        let attr =
+            |k: &str, v: &str| ops(serde_json::json!([{"op": "attr", "t": "big", "k": k, "v": v}]));
+        for by_touch in [false, true] {
+            let mut h = shown(html, "0");
+            h.surfaces.get_mut("x").unwrap().by_touch = by_touch;
+            // No rule reads these.
+            for (k, v) in [("data-k", "2"), ("class", "any"), ("title", "a title")] {
+                let (_, dirty, px) = costs(&mut h, &attr(k, v));
+                assert!(dirty, "{k}");
+                if by_touch {
+                    assert!(px.iter().sum::<u64>() >= 900 * 480, "{k}: {px:?}");
+                } else {
+                    assert!(px.is_empty(), "{k}: {px:?}");
+                }
+            }
+            // A rule reads this one, for the dot.
+            for v in ["1", "0"] {
+                let px: u64 = costs(&mut h, &attr("data-on", v)).2.iter().sum();
+                if by_touch {
+                    assert!(px >= 900 * 480, "data-on {v}: {px}");
+                } else {
+                    assert!(px > 0 && px < 4000, "data-on {v}: {px}");
+                }
+                assert_eq!(off_a_full_repaint(&mut h), 0, "data-on {v}");
+            }
+        }
+    }
+
+    /// A focus paints the field it comes to and the one it leaves, and
+    /// what `:focus-within` changes over them: not every box up to the
+    /// root, nor the root where nothing had the focus. The control is
+    /// the damage of both chains, which is the surface.
+    #[test]
+    fn a_focus_paints_its_field_not_the_surface() {
+        let html = "<style>body{margin:0} #page{height:500px;background:#234} \
+            #box{margin:40px;padding:10px;width:300px} #box:focus-within{background:#456} \
+            input{width:100px}</style>\
+            <div id=page><div id=box><input id=i value=one><input id=j value=two></div></div>";
+        let focus = |t: &str| cmd(&[("a", "focus"), ("s", "x"), ("t", t)], "");
+        for by_touch in [false, true] {
+            let mut h = shown(html, "0");
+            h.surfaces.get_mut("x").unwrap().by_touch = by_touch;
+            let t = Instant::now() + Duration::from_secs(1000);
+            // From nothing focused, from one field to the other, and off.
+            let commands = [
+                focus("i"),
+                focus("j"),
+                cmd(&[("a", "blur"), ("s", "x")], ""),
+            ];
+            for (i, command) in commands.iter().enumerate() {
+                h.handle(command);
+                h.animate(t);
+                let px: u64 = handed(&mut h).iter().sum();
+                if by_touch && i != 1 {
+                    // From nothing and to nothing: every box to the root.
+                    assert!(px >= 900 * 500, "{px}");
+                } else {
+                    // The box with its fields, 320 px by about 40.
+                    assert!(px > 0 && px < 30_000, "{px}");
+                }
+                h.animate(t);
+                let differ = off_a_full_repaint(&mut h);
+                assert_eq!(differ, 0, "by touch {by_touch}, step {i}");
+            }
+        }
+    }
+
+    /// Rules that read a change far from the element it is made on: the
+    /// next sibling and the later ones, an ancestor through `:has()` and
+    /// `:focus-within`, the descendants of an attribute's element, a
+    /// custom property read further down, generated text of an attribute
+    /// and of a counter, a transform and a size that move boxes.
+    const WALK: &str = "<style>
+    body { margin: 0; background: #101418; color: #ccc; font: 13px sans-serif; }
+    #list { counter-reset: n; }
+    .row { display: flex; gap: 6px; padding: 4px; margin: 3px; border: 1px solid #333;
+      counter-increment: n; }
+    .row::after { content: counter(n); }
+    .cell { width: 60px; height: 22px; background: #345; border-bottom: 3px solid var(--c, #000); }
+    .on { background: #a33; }
+    .on + .cell { background: #3a3; box-shadow: 0 0 0 4px #0f0; }
+    .on ~ .far { outline: 2px solid #ff0; outline-offset: 2px; }
+    .on + .mv { transform: translateY(5px); }
+    .big { transform: translateX(12px) scale(1.1); }
+    .row[data-k='1'] .cell { opacity: .5; }
+    .row[data-k='2'] { --c: #06f; }
+    .row.wide .cell { width: 80px; }
+    .row.tall { padding: 9px; }
+    .cell[data-t]::before { content: attr(data-t); }
+    .cell:last-child { background: #909; }
+    .lab + .row { border-style: dashed; }
+    .row > :nth-child(3) { opacity: .8; }
+    .lab { width: 80px; margin: 2px; }
+    .hid { display: none; }
+    input { width: 80px; }
+    input:focus { outline: 2px solid #0ff; }
+    .row:focus-within { background: #223; }
+    #list:focus-within { border-left: 4px solid #0ff; }
+    </style>";
+
+    const ROWS: usize = 6;
+    const CELLS: usize = 5;
+
+    /// With `has`, rules that read a change through `:has()`: a row's
+    /// paint and a row's layout from its cells, a label's colour from the
+    /// row after it. The control paints everything for a change that such
+    /// a rule may read, as the host did.
+    fn walk_doc(has: bool) -> String {
+        let mut html = String::from(WALK);
+        if has {
+            // An ancestor's paint, an ancestor's layout, and an earlier
+            // sibling, each through `:has()`.
+            html.push_str(
+                "<style>.row:has(.on) { border-color: #fff; } \
+                 .row:has(.far) { padding-left: 6px; } \
+                 .lab:has(+ .row .mv) { color: #f33; }</style>",
+            );
+        }
+        html.push_str("<div id=list>");
+        for r in 0..ROWS {
+            // Its label stands before the row, not in it: a text set
+            // inside a row takes the row's counter from its `::after`.
+            html.push_str(&format!(
+                "<p class=lab id=l{r}>row</p><div class=row id=r{r}>"
+            ));
+            for c in 0..CELLS {
+                html.push_str(&format!(
+                    "<div class='{}' id=c{r}{c}></div>",
+                    walk_class(c, 0)
+                ));
+            }
+            if r % 2 == 1 {
+                html.push_str(&format!("<input id=i{r} value=v{r}>"));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</div>");
+        html
+    }
+
+    /// A cell's class: what its place gives it, and `on`, `big`, `hid`
+    /// as the bits of `pick` say.
+    fn walk_class(c: usize, pick: u32) -> String {
+        let mut class = String::from("cell");
+        for (bit, name) in [(1, " on"), (2, " big"), (4, " hid")] {
+            if pick & bit != 0 {
+                class.push_str(name);
+            }
+        }
+        if c >= 3 {
+            class.push_str(" far");
+        }
+        if c % 2 == 1 {
+            class.push_str(" mv");
+        }
+        class
+    }
+
+    /// One step of the walk: a delta of one to three ops, or a focus.
+    fn walk_step(r: &mut Rng) -> (Message, String) {
+        let pick = |r: &mut Rng, n: usize| (r.next() * n as f64) as usize % n;
+        if r.next() < 0.12 {
+            let row = 1 + 2 * pick(r, ROWS / 2);
+            let t = format!("i{row}");
+            return (
+                cmd(&[("a", "focus"), ("s", "x"), ("t", &t)], ""),
+                format!("focus {t}"),
+            );
+        }
+        let mut list = Vec::new();
+        for _ in 0..1 + pick(r, 3) {
+            let (row, cell) = (pick(r, ROWS), pick(r, CELLS));
+            let (row_id, cell_id) = (format!("r{row}"), format!("c{row}{cell}"));
+            let attr = |t: &str, k: &str, v: &str| serde_json::json!({"op": "attr", "t": t, "k": k, "v": v});
+            list.push(match pick(r, 12) {
+                // `hid` is rare: most of the walk has every box.
+                0 | 1 | 2 => {
+                    let bits = [0, 1, 1, 2, 3, 0, 1, 4][pick(r, 8)];
+                    attr(&cell_id, "class", &walk_class(cell, bits))
+                }
+                3 => attr(&row_id, "data-k", ["0", "1", "2"][pick(r, 3)]),
+                4 => serde_json::json!({"op": "unattr", "t": row_id, "k": "data-k"}),
+                5 => attr(&cell_id, "data-t", ["a", "bb", "ccc"][pick(r, 3)]),
+                6 => attr(
+                    &row_id,
+                    "class",
+                    ["row", "row wide", "row tall"][pick(r, 3)],
+                ),
+                7 => {
+                    let colour = ["#f0f", "#0ff", "#000"][pick(r, 3)];
+                    serde_json::json!({"op": "var", "t": row_id, "k": "c", "v": colour})
+                }
+                8 => attr(
+                    &cell_id,
+                    "style",
+                    ["", "background:#963", "margin-left:9px"][pick(r, 3)],
+                ),
+                // A row's text, a cell more at its end, and that cell gone
+                // (an op whose target is not there changes nothing).
+                9 => {
+                    let text = ["row", "a row", "a longer row, of two lines"][pick(r, 3)];
+                    serde_json::json!({"op": "text", "t": format!("l{row}"), "v": text})
+                }
+                10 => {
+                    let cell = format!("<div class=cell id=x{row}></div>");
+                    serde_json::json!({"op": "append", "t": row_id, "v": cell})
+                }
+                _ => serde_json::json!({"op": "remove", "t": format!("x{row}")}),
+            });
+        }
+        let list = serde_json::Value::Array(list);
+        let said = list.to_string();
+        (ops(list), said)
+    }
+
+    /// Whatever a delta or a focus changes, on its element or elsewhere,
+    /// the frame handed out for it is the one a full repaint paints.
+    /// The walk: the pixels handed out, how many frames were the whole
+    /// surface, and the steps whose frame was not a full repaint's.
+    fn walk(by_touch: bool, has: bool) -> (u64, u32, Vec<(usize, usize, String)>) {
+        let mut h = shown(&walk_doc(has), "0");
+        h.surfaces.get_mut("x").unwrap().by_touch = by_touch;
+        let mut r = Rng(0x2545_f491_4f6c_dd1d);
+        let (mut wrong, mut px, mut whole) = (Vec::new(), 0u64, 0u32);
+        let all = 900 * 520;
+        // Ahead of the real clock: a caret has blinked its last and stays
+        // on, in the frame handed out and in the full repaint alike.
+        let t = Instant::now() + Duration::from_secs(1000);
+        for step in 0..300 {
+            let (command, said) = walk_step(&mut r);
+            h.handle(&command);
+            h.animate(t);
+            let handed: u64 = handed(&mut h).iter().sum();
+            px += handed;
+            whole += u32::from(handed >= all);
+            let f = h.frame("x").unwrap();
+            let partial = Frame {
+                width: f.width,
+                height: f.height,
+                rgba: f.rgba.clone(),
+                generation: 0,
+                timings: f.timings,
+            };
+            h.repaint();
+            h.animate(t);
+            render(&mut h);
+            let differ = off(&partial, h.frame("x").unwrap());
+            if differ > 0 {
+                wrong.push((step, differ, said));
+            }
+        }
+        (px, whole, wrong)
+    }
+
+    /// Whatever a delta or a focus changes, on its element or elsewhere,
+    /// the frame handed out for it is the one a full repaint paints. The
+    /// control is the damage taken from the nodes the change was made on:
+    /// it leaves what a sibling's rule changed unpainted, where no
+    /// `:has()` makes it repaint everything.
+    #[test]
+    fn a_walk_of_changes_paints_what_a_full_repaint_paints() {
+        for has in [false, true] {
+            let control = walk(true, has);
+            let (px, whole, wrong) = walk(false, has);
+            eprintln!(
+                "WALK has {has} control: px {} whole {} wrong {} {:?}",
+                control.0,
+                control.1,
+                control.2.len(),
+                control
+                    .2
+                    .iter()
+                    .map(|w| (w.0, w.1))
+                    .take(12)
+                    .collect::<Vec<_>>()
+            );
+            eprintln!(
+                "WALK has {has}: px {px} whole {whole} wrong {} {:?}",
+                wrong.len(),
+                wrong.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>()
+            );
+            assert!(wrong.is_empty(), "{:?}", &wrong[..wrong.len().min(6)]);
+            assert_eq!(control.2.is_empty(), has, "the control, with :has() {has}");
+        }
+    }
+
     /// A list as large as the surface with `animation` on it, shown for
     /// three quarters of a second in steps of a frame. Then a square of 20 px in it
     /// changes colour, twice: the pixels handed out for each change, and

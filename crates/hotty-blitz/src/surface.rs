@@ -337,6 +337,10 @@ pub(crate) struct Surface {
     /// How many times the document was resolved: a pan's styles taken
     /// before a resolve outside a render are not the painted ones.
     resolves: u64,
+    /// The tests' control: damage as it was before a resolve said what it
+    /// restyled, from the nodes a change was made on.
+    #[cfg(test)]
+    pub(crate) by_touch: bool,
     /// The root's scroll that `frame` shows, in whole device pixels: a
     /// render that finds it scrolled since moves those pixels rather than
     /// painting them again (`blit`). None: nothing painted to move.
@@ -1109,6 +1113,9 @@ impl Surface {
             doc = build(b.as_str());
         }
         store.set_document_policy(doc.id(), requested_network(&doc));
+        // The damage of a change of style is what the restyle changed
+        // (`Tracker::restyled`).
+        doc.report_restyled_nodes(true);
         // Along an axis it did not ask for, nothing in it scrolls (SPEC §5.3).
         doc.set_scroll_axes(scroll_axes & 2 != 0, scroll_axes & 1 != 0);
         // The shared font context: without one, a document scans the
@@ -1176,6 +1183,8 @@ impl Surface {
             damage: paint::Tracker::full(),
             pan_start: None,
             resolves: 0,
+            #[cfg(test)]
+            by_touch: false,
             shown_scroll: None,
             tracked_scroll: (0.0, 0.0),
             #[cfg(test)]
@@ -1727,14 +1736,22 @@ impl Surface {
         self.resolve_with(!playing);
     }
 
+    /// A relative selector (`:has()`) restyles an ancestor or a sibling
+    /// outside the touched node's damage. The restyle says which, and the
+    /// damage is taken from that (`Tracker::restyled`); taken from the
+    /// touched nodes alone, as the tests' control takes it, such a resolve
+    /// has to paint everything.
+    fn relative_by_touch(&mut self) {
+        #[cfg(test)]
+        if self.by_touch && self.doc.relative_selector_invalidation_pending() {
+            self.damage.full = true;
+        }
+    }
+
     fn resolve_with(&mut self, advance: bool) {
         self.materialize_layer();
         self.resolves += 1;
-        // Relative selectors can restyle an ancestor or sibling outside the
-        // touched node's damage. Keep the old and new appearance correct.
-        if self.doc.relative_selector_invalidation_pending() {
-            self.damage.full = true;
-        }
+        self.relative_by_touch();
         self.doc.handle_messages();
         // The document's time is `tick`, which `advance` moves; a test
         // moves it to any moment it names. A resolve outside a render (a
@@ -1768,9 +1785,7 @@ impl Surface {
         let hover = self.doc.get_hover_node_id();
         self.doc.resolve(time);
         if self.fix_focus(true) {
-            if self.doc.relative_selector_invalidation_pending() {
-                self.damage.full = true;
-            }
+            self.relative_by_touch();
             self.doc.resolve(time);
         }
         // Blitz moves the hover to what is now under a resting pointer at
@@ -1784,9 +1799,7 @@ impl Surface {
             let before = hover.filter(|&n| self.doc.get_node(n).is_some());
             self.note_hover();
             self.touch_hover_chains(before, after);
-            if self.doc.relative_selector_invalidation_pending() {
-                self.damage.full = true;
-            }
+            self.relative_by_touch();
             self.doc.resolve(time);
         }
         // What layout left with less to scroll (the viewport or a box grew,
@@ -1820,6 +1833,15 @@ impl Surface {
         if !self.doc.has_active_animations() {
             self.animated.clear();
         }
+        // What the restyle changed, whatever asked for it: a delta's
+        // attribute or custom property, on its element or on another a
+        // selector reads it through, the focus or the hover moving.
+        let restyled = self.doc.take_restyled_nodes();
+        #[cfg(test)]
+        if self.by_touch {
+            return;
+        }
+        self.damage.restyled(&restyled, scale);
     }
 
     /// Whether the surface takes the pointer at CSS pixel (`x`, `y`): some
@@ -3086,6 +3108,22 @@ impl Surface {
         for &id in &sprite_consumers {
             damage.touch(doc, id, scale);
         }
+        // An op that reaches what its target paints through the cascade
+        // alone: a custom property, or an attribute nothing but a selector
+        // reads. Not in an inline SVG, which is drawn from its source.
+        let target = t.and_then(|id| doc.get_element_by_id(id));
+        let style_alone = match op {
+            "var" => true,
+            "attr" | "unattr" => k.is_some_and(|k| {
+                matches!(k, "class" | "id" | "style" | "role" | "title")
+                    || k.starts_with("data-")
+                    || k.starts_with("aria-")
+            }),
+            _ => false,
+        } && target
+            .and_then(|id| doc.get_node(id))
+            .and_then(|n| n.element_data())
+            .is_some_and(|e| e.name.ns != blitz_dom::ns!(svg));
         let res = delta::apply(
             doc,
             parse_doc,
@@ -3105,7 +3143,11 @@ impl Surface {
                 if let Some(start) = pan_start.as_mut() {
                     start.before_change(d, id, scale);
                 }
-                damage.touch(d, id, scale);
+                if style_alone && Some(id) == target {
+                    damage.touch_style(d, id, scale);
+                } else {
+                    damage.touch(d, id, scale);
+                }
             },
             &mut gone,
         );
@@ -6150,18 +6192,42 @@ impl Surface {
         events
     }
 
-    /// Records the nodes whose paint may change when hover or focus moves
-    /// from `a` to `b`: both chains, up to (not including) their common
-    /// ancestor, which is where `:hover` and `:focus-within` stop changing.
+    /// Records the nodes whose paint changes when the focus moves from `a`
+    /// to `b` whatever their style. (The tests' control records both
+    /// chains, up to their common ancestor, which is where `:focus-within`
+    /// stops changing: the damage as it was.)
     fn touch_chains(&mut self, a: Option<NodeId>, b: Option<NodeId>) {
-        for n in self.chains(a, b) {
+        if a == b {
+            return;
+        }
+        #[cfg(test)]
+        if self.by_touch {
+            for n in self.chains(a, b) {
+                let scale = self.viewport.2 as f64;
+                self.damage.touch(&self.doc, n, scale);
+            }
+            return;
+        }
+        // The two ends paint otherwise whatever their style (a caret, a
+        // selection). Of those over them, the resolve says which a
+        // selector restyled (`:focus-within`), and the tracker has where
+        // each painted. With no element focused, Blitz names the root:
+        // that end has nothing of its own to paint.
+        let root = self.doc.try_root_element().map(|r| r.id);
+        for n in [a, b].into_iter().flatten() {
             let scale = self.viewport.2 as f64;
-            self.damage.touch(&self.doc, n, scale);
+            if Some(n) == root {
+                self.damage.touch_style(&self.doc, n, scale);
+            } else {
+                self.damage.touch(&self.doc, n, scale);
+            }
         }
     }
 
-    /// As `touch_chains`, for the hover's: a pan may still move pixels if
-    /// none of them changes its style (`pan.rs`).
+    /// Records the nodes whose paint may change when the hover moves from
+    /// `a` to `b`: both chains, up to (not including) their common
+    /// ancestor, which is where `:hover` stops changing. A pan may still
+    /// move pixels if none of them changes its style (`pan.rs`).
     fn touch_hover_chains(&mut self, a: Option<NodeId>, b: Option<NodeId>) {
         for n in self.chains(a, b) {
             let scale = self.viewport.2 as f64;
