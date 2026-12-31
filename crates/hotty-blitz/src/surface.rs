@@ -2992,30 +2992,60 @@ impl Surface {
         (size.width, size.height)
     }
 
+    /// How often the document was resolved, and whether the surface waits
+    /// for a frame.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> (u64, bool) {
+        (self.resolves, self.dirty)
+    }
+
     /// Whether the document has an element with id `id`.
     pub(crate) fn has_id(&self, id: &str) -> bool {
         self.doc.get_element_by_id(id).is_some()
     }
 
     pub fn apply(&mut self, ops: &[Op], m: &Metrics) -> Result<(), (usize, delta::DeltaError)> {
+        let nothing = |doc: &BaseDocument, op: &Op| {
+            let t = (!op.target.is_empty()).then_some(op.target.as_str());
+            let k = (!op.key.is_empty()).then_some(op.key.as_str());
+            delta::changes_nothing(doc, &op.op, t, k, op.value.as_deref().unwrap_or_default())
+        };
+        // A delta whose every op sets what is there already leaves the
+        // document, and what the host shows of it, as they are: no frame.
+        if ops.iter().all(|op| nothing(&self.doc, op)) {
+            return Ok(());
+        }
         let scene = self.begin_layer_delta(ops);
         // Keep the CPU renderer's catch-up basis for a flat frame.
         self.note_delta();
         let mut first = None;
+        // Whether an op changed a node. A scroll says itself what it moved
+        // (`scrolled`), and one that moved nothing has nothing to say.
+        let mut changed = false;
         for (i, op) in ops.iter().enumerate() {
             let t = (!op.target.is_empty()).then_some(op.target.as_str());
             let v = op.value.as_deref().unwrap_or_default();
             let res = match op.op.as_str() {
                 // `reveal` changes no node: it scrolls (SPEC §6.1).
                 "reveal" => self.reveal(t, v, m),
-                "scroll" => self.scroll_op(t, v, m),
-                name => self.delta(name, t, (!op.key.is_empty()).then_some(op.key.as_str()), v),
+                "scroll" => {
+                    changed = true;
+                    self.scroll_op(t, v, m)
+                }
+                name => {
+                    changed |= !nothing(&self.doc, op);
+                    self.delta(name, t, (!op.key.is_empty()).then_some(op.key.as_str()), v)
+                }
             };
             if let Err(e) = res {
                 first.get_or_insert((i, e));
             }
         }
         self.fix_focus(false);
+        // Only scrolls, to where the document is already: nothing changed.
+        if !changed && scene.is_none() && first.is_none() {
+            return Ok(());
+        }
         // A morph may have put another node under an id the host shows on.
         self.end_layer_delta(scene);
         if first.is_none() {
@@ -3427,6 +3457,7 @@ impl Surface {
         self.resolve();
         let before = self.doc.get_focussed_node_id();
         let was = self.focused();
+        let had = (self.keyboard, self.prefix);
         let want = if target.is_some() {
             want.filter(|&id| self.can_focus(id, true, false))
         } else if was.is_none() {
@@ -3451,6 +3482,12 @@ impl Surface {
         }
         let after = self.doc.get_focussed_node_id();
         self.touch_chains(before, after);
+        // Focus that is where it was, with the keyboard it had, shows as it
+        // did: no frame. A caret woken while it was off and a scroll into
+        // view ask for theirs themselves.
+        if before != after || had != (true, false) {
+            self.set_dirty();
+        }
         // No echo (SPEC §10.1): the program knows where it put focus.
         self.told = self.focused();
         if let Some(f) = self.focused() {

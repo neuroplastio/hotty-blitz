@@ -210,7 +210,7 @@ pub fn apply(
         "attr" => {
             let t = find(doc, target)?;
             let name = attr_name()?;
-            if keeps_state(doc, t, &name) {
+            if keeps_state(doc, t, &name) || is_there(doc, op, t, key, payload) {
                 return Ok(());
             }
             touch(doc, t);
@@ -220,7 +220,7 @@ pub fn apply(
         "unattr" => {
             let t = find(doc, target)?;
             let name = attr_name()?;
-            if keeps_state(doc, t, &name) {
+            if keeps_state(doc, t, &name) || is_there(doc, op, t, key, payload) {
                 return Ok(());
             }
             touch(doc, t);
@@ -229,6 +229,9 @@ pub fn apply(
         }
         "text" => {
             let t = find(doc, target)?;
+            if is_there(doc, op, t, key, payload) {
+                return Ok(());
+            }
             touch(doc, t);
             let mut m = doc.mutate();
             let kids = m.child_ids(t);
@@ -257,6 +260,78 @@ pub fn apply(
             Ok(())
         }
         other => Err(DeltaError::new("EINVAL", format!("unknown op={other}"))),
+    }
+}
+
+/// Whether `op` on the element `t` would make the document it finds: an
+/// attribute set to the value it has, one removed that is not there, a
+/// text that is all the element holds already. Such an op changes nothing
+/// and touches nothing, and a delta of them asks for no frame
+/// ([`changes_nothing`]).
+///
+/// Not the attributes that are a control's state (SPEC §6.2): in Blitz
+/// setting one puts the control back to it, whatever the user made of the
+/// control since, so a program that sets the value it set before still
+/// changes something. Nor a `textarea`'s text, which is its value.
+fn is_there(doc: &BaseDocument, op: &str, t: NodeId, key: Option<&str>, payload: &str) -> bool {
+    let Some(node) = doc.get_node(t) else {
+        return false;
+    };
+    match op {
+        "attr" | "unattr" => {
+            let Some(name) = key.map(qual) else {
+                return false;
+            };
+            if matches!(&*name.local, "value" | "checked" | "selected") {
+                return false;
+            }
+            let has = node
+                .attrs()
+                .and_then(|attrs| attrs.iter().find(|a| a.name == name))
+                .map(|a| a.value.as_str());
+            if op == "attr" {
+                has == Some(payload)
+            } else {
+                has.is_none()
+            }
+        }
+        "text" => {
+            let textarea = node
+                .element_data()
+                .is_some_and(|e| &*e.name.local == "textarea");
+            let [only] = node.children.as_slice() else {
+                return false;
+            };
+            !textarea
+                && doc
+                    .get_node(*only)
+                    .and_then(|k| k.text_data())
+                    .is_some_and(|text| text.content == payload)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the op changes nothing in `doc`: its target is there, and what
+/// it sets is there already ([`is_there`]), or the control it is for keeps
+/// its state (SPEC §6.2). An op that fails is not one of them: its error
+/// is the delta's to tell.
+pub fn changes_nothing(
+    doc: &BaseDocument,
+    op: &str,
+    target: Option<&str>,
+    key: Option<&str>,
+    payload: &str,
+) -> bool {
+    let Some(t) = target.and_then(|id| doc.get_element_by_id(id)) else {
+        return false;
+    };
+    match op {
+        "attr" | "unattr" => {
+            key.is_some_and(|k| keeps_state(doc, t, &qual(k)) || is_there(doc, op, t, key, payload))
+        }
+        "text" => is_there(doc, op, t, key, payload),
+        _ => false,
     }
 }
 

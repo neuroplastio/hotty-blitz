@@ -3368,10 +3368,11 @@ impl Host {
                 }
                 if cmd.action() == "focus" {
                     s.input_viewport(&self.config);
+                    // The surface asks for a frame itself, where the focus
+                    // or the keyboard changed.
                     for e in s.focus(cmd.get("t")).map_err(|e| ("ENOTARGET", e))? {
                         effects.push(Effect::Reply(e.encode(&name)));
                     }
-                    s.set_dirty();
                     // There is one keyboard: a surface that had it gives it
                     // back, as for a click on another surface (SPEC §10.1).
                     for (other_name, other) in self.surfaces.iter_mut() {
@@ -6707,6 +6708,181 @@ mod transition_damage_tests {
             })
         });
         px
+    }
+
+    fn ops(ops: serde_json::Value) -> Message {
+        let body = rmp_serde::to_vec_named(&serde_json::json!({"ops": ops})).unwrap();
+        Message::new([("a", "delta"), ("s", "x")].into_iter().collect(), body)
+    }
+
+    /// `x` with `html`, placed and drawn.
+    fn shown(html: &str, scroll: &str) -> Host {
+        let mut h = host();
+        h.handle(&cmd(&[("a", "doc"), ("s", "x"), ("scroll", scroll)], html));
+        h.handle(&cmd(
+            &[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")],
+            "",
+        ));
+        render(&mut h);
+        render(&mut h);
+        h
+    }
+
+    /// What `command` makes of `x`: how often it is resolved, whether it
+    /// then waits for a frame, and the pixels of the frames handed out.
+    fn costs(h: &mut Host, command: &Message) -> (u64, bool, Vec<u64>) {
+        let before = h.surfaces["x"].asked().0;
+        h.handle(command);
+        let dirty = h.surfaces["x"].asked().1;
+        let px = handed(h);
+        (h.surfaces["x"].asked().0 - before, dirty, px)
+    }
+
+    const STILL: &str = "<style>body{margin:0} #big{height:400px;background:#234} \
+        #dot{width:20px;height:20px;background:#f00} .on{outline:1px solid #fff}</style>\
+        <div id=big class=on data-k=1 title=t><div id=dot></div><p id=p>a text</p>\
+        <input id=i value=v><textarea id=ta>v</textarea></div>";
+
+    /// An op that sets what is there already changes nothing: its surface
+    /// is not resolved for it, waits for no frame and hands none out.
+    #[test]
+    fn a_delta_that_sets_what_is_there_asks_for_no_frame() {
+        let mut h = shown(STILL, "0");
+        let attr =
+            |t: &str, k: &str, v: &str| serde_json::json!({"op": "attr", "t": t, "k": k, "v": v});
+        let same = [
+            ops(serde_json::json!([attr("big", "class", "on")])),
+            ops(serde_json::json!([attr("big", "data-k", "1")])),
+            ops(serde_json::json!([{"op": "unattr", "t": "big", "k": "data-none"}])),
+            ops(serde_json::json!([{"op": "text", "t": "p", "v": "a text"}])),
+            ops(serde_json::json!([
+                attr("big", "class", "on"),
+                attr("dot", "id", "dot"),
+                {"op": "text", "t": "p", "v": "a text"},
+                {"op": "unattr", "t": "dot", "k": "class"},
+            ])),
+            ops(serde_json::json!([])),
+        ];
+        for (i, command) in same.iter().enumerate() {
+            assert_eq!(costs(&mut h, command), (0, false, vec![]), "delta {i}");
+        }
+        // The control: each of them with another value is a change.
+        let other = [
+            ops(serde_json::json!([attr("big", "class", "off")])),
+            ops(serde_json::json!([attr("big", "data-k", "2")])),
+            ops(serde_json::json!([{"op": "unattr", "t": "big", "k": "title"}])),
+            ops(serde_json::json!([{"op": "text", "t": "p", "v": "another text"}])),
+        ];
+        for (i, command) in other.iter().enumerate() {
+            let (resolves, dirty, _) = costs(&mut h, command);
+            assert!(dirty && resolves > 0, "control {i}: {resolves} {dirty}");
+        }
+        // A control's state is set again by the value it was set to (SPEC
+        // §6.2): the user may have made another of it since.
+        for command in [
+            ops(serde_json::json!([attr("i", "value", "v")])),
+            ops(serde_json::json!([{"op": "text", "t": "ta", "v": "v"}])),
+        ] {
+            assert!(costs(&mut h, &command).1);
+        }
+        // An op that fails is told, among ops that change nothing too.
+        let failing = ops(serde_json::json!([
+            attr("big", "class", "off"),
+            attr("gone", "class", "x")
+        ]));
+        assert!(costs(&mut h, &failing).1);
+    }
+
+    /// In a delta that changes something, an op that sets what is there
+    /// touches nothing: the frame is the one the other ops alone make.
+    #[test]
+    fn an_op_that_sets_what_is_there_adds_nothing_to_its_deltas_frame() {
+        let attr =
+            |t: &str, k: &str, v: &str| serde_json::json!({"op": "attr", "t": t, "k": k, "v": v});
+        let dot = attr("dot", "style", "background:#0f0");
+        let mut h = shown(STILL, "0");
+        let alone = costs(&mut h, &ops(serde_json::json!([dot.clone()]))).2;
+        let mut h = shown(STILL, "0");
+        let with = costs(
+            &mut h,
+            &ops(serde_json::json!([
+                attr("big", "class", "on"),
+                dot,
+                attr("big", "data-k", "1")
+            ])),
+        )
+        .2;
+        assert_eq!(with, alone);
+        assert!(alone.iter().sum::<u64>() < 4000, "{alone:?}");
+        let partial = h.frame("x").unwrap().rgba.clone();
+        h.repaint();
+        render(&mut h);
+        assert!(
+            partial == h.frame("x").unwrap().rgba,
+            "the frame is a full repaint's"
+        );
+    }
+
+    /// A `reveal` of what is in view scrolls nothing: no frame. One that
+    /// scrolls is the control.
+    #[test]
+    fn a_reveal_that_scrolls_nowhere_asks_for_no_frame() {
+        let rows: String = (0..60)
+            .map(|i| format!("<p id=r{i} style='height:30px;margin:0'>row {i}</p>"))
+            .collect();
+        for (html, scroll) in [
+            // The root scrolls.
+            (format!("<style>body{{margin:0}}</style>{rows}"), "1"),
+            // A box in it scrolls.
+            (
+                format!(
+                    "<style>body{{margin:0}} #list{{height:400px;overflow-y:auto}}</style>\
+                     <div id=list>{rows}</div>"
+                ),
+                "1",
+            ),
+        ] {
+            let mut h = shown(&html, scroll);
+            // As a client sends it: with no value for the nearest edge.
+            let reveal = |t: &str, v: &str| {
+                ops(match v {
+                    "" => serde_json::json!([{"op": "reveal", "t": t}]),
+                    _ => serde_json::json!([{"op": "reveal", "t": t, "v": v}]),
+                })
+            };
+            for (t, v) in [("r2", ""), ("r0", "start"), ("r5", "")] {
+                let (_, dirty, px) = costs(&mut h, &reveal(t, v));
+                assert!(!dirty && px.is_empty(), "{t} {v:?}: {dirty} {px:?}");
+            }
+            let (_, dirty, px) = costs(&mut h, &reveal("r40", ""));
+            assert!(dirty && !px.is_empty(), "the control: {dirty} {px:?}");
+            // And where that put it, the same again is nothing.
+            let (_, dirty, px) = costs(&mut h, &reveal("r40", ""));
+            assert!(!dirty && px.is_empty(), "again: {dirty} {px:?}");
+        }
+    }
+
+    /// The focus set where it is, on the surface that has the keyboard,
+    /// shows as it did: no frame. The focus set elsewhere is the control.
+    #[test]
+    fn a_focus_that_is_there_asks_for_no_frame() {
+        let mut h = shown(
+            "<style>body{margin:0} input:focus{outline:2px solid #0f0}</style>\
+             <input id=i value=one><input id=j value=two>",
+            "0",
+        );
+        let focus = |t: &str| cmd(&[("a", "focus"), ("s", "x"), ("t", t)], "");
+        let (_, dirty, px) = costs(&mut h, &focus("i"));
+        assert!(dirty && !px.is_empty(), "the first: {dirty} {px:?}");
+        for _ in 0..3 {
+            let (_, dirty, px) = costs(&mut h, &focus("i"));
+            assert!(!dirty && px.is_empty(), "again: {dirty} {px:?}");
+        }
+        let (_, dirty, px) = costs(&mut h, &focus("j"));
+        assert!(dirty && !px.is_empty(), "the control: {dirty} {px:?}");
+        // With no target the focus stays where it is.
+        let (_, dirty, px) = costs(&mut h, &cmd(&[("a", "focus"), ("s", "x")], ""));
+        assert!(!dirty && px.is_empty(), "no target: {dirty} {px:?}");
     }
 
     /// A list as large as the surface with `animation` on it, shown for
