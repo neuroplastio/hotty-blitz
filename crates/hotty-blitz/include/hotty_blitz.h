@@ -261,9 +261,12 @@ void hotty_host_scene_shown(hotty_host *h, const char *surface, uint64_t generat
  * A terminal that never calls it gets a stage's poses on a grid of the
  * display's frames (hotty_host_set_refresh_rate): each is due half an
  * interval before its time, a call up to an interval late still makes that
- * pose and moves no other, and one later than that skips to its time. Poses
- * that no call named are of the time now and the `us` last named, so those
- * made before the display's clock runs join those after. */
+ * pose and moves no other, and one later than that skips to its time.
+ * While no stage moves the call names no frame, and `us` is then how long a
+ * pose that no call names waits for its frame (0 before any such call):
+ * poses that no call named, a move's first and a new plan's in the middle
+ * of a move, are of the time now and that `us`. A call while a stage moves
+ * leaves it alone. */
 bool hotty_host_frame_shown_in(hotty_host *h, uint64_t us);
 /* Whether a clock moves a stage that is placed and seen: a plan's move that
  * has begun, a scrub's with a time, a release that settles, or the camera's

@@ -2879,6 +2879,7 @@ fn a_stage_whose_host_stops_naming_frames_lands_by_the_grid() {
     let start = Instant::now();
     let mut s = mover(start);
     let lead = Duration::from_millis(12);
+    s.lead = lead;
     assert!(s.frame_at(start, start + lead, FRAME / 4));
     assert!(comes(&mut s, start).is_some());
     let due = s.due.expect("the timer has a time");
@@ -2901,19 +2902,43 @@ fn a_stage_whose_host_stops_naming_frames_lands_by_the_grid() {
 }
 
 /// A pose that no call named is of the time now and the lead that the host
-/// last named: the first poses of a move, made before the display's clock
-/// runs, join those that follow without a jump.
+/// gave while no stage moved: how long such a pose waits for its frame. A
+/// name during a move, which is of a later frame, leaves that lead alone,
+/// so a new plan's first pose in the middle of a move is not a frame ahead
+/// and the name that follows it is not behind it.
 #[test]
-fn a_pose_that_no_call_named_is_of_the_lead_last_named() {
+fn a_pose_that_no_call_named_is_of_the_lead_given_at_rest() {
     let start = Instant::now();
+    let (tick, lead) = (Duration::from_micros(8100), Duration::from_millis(8));
+    let named = Duration::from_millis(16);
+    let mut rest = stage();
+    assert!(!rest.frame_at(start, start + lead, FRAME / 4));
+    assert_eq!(rest.lead, lead);
+
     let mut s = mover(start);
-    let (tick, lead) = (Duration::from_micros(8100), Duration::from_millis(12));
     s.lead = lead;
     let x = comes(&mut s, start).expect("due");
     assert!((x - curve_at(lead)).abs() < 0.05, "{x}");
-    assert!(s.frame_at(start + tick, start + tick + lead, FRAME / 4));
+    assert!(s.frame_at(start + tick, start + tick + named, FRAME / 4));
+    assert_eq!(s.lead, lead, "a name is no lead");
     let x = comes(&mut s, start + tick).expect("due");
-    assert!((x - curve_at(tick + lead)).abs() < 0.05, "{x}");
+    assert!((x - curve_at(tick + named)).abs() < 0.05, "{x}");
+
+    // A new plan two frames on: its first pose is of now and the lead,
+    // and the next name, a frame after the last, is ahead of it and makes
+    // the pose of its time.
+    let now = start + tick * 2;
+    let from = s.pose.clone();
+    let mut to = from.clone();
+    to.iter_mut().for_each(|v| v.r[0] += 210.);
+    s.fly(from, to, [0.; 2], 175, [0., 1.], None, None);
+    s.flight.as_mut().unwrap().begun = true;
+    s.advance(now, FRAME, false);
+    assert_eq!(s.grid, Some(now + lead));
+    assert!(s.frame_at(now, now + named, FRAME / 4));
+    assert_eq!(s.named, Some(now + named));
+    s.advance(now, FRAME, false);
+    assert_eq!(s.grid, Some(now + named));
 }
 
 /// A time that was named and that no render used is of a frame long shown.
@@ -2924,6 +2949,7 @@ fn a_frames_time_that_no_render_used_counts_for_nothing() {
     let start = Instant::now();
     let mut s = mover(start);
     let lead = Duration::from_millis(12);
+    s.lead = lead;
     assert!(s.frame_at(start, start + lead, FRAME / 4));
     // No render came for it: 100 ms on, one comes by the timer.
     let late = Duration::from_millis(100);

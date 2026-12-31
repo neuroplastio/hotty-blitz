@@ -330,10 +330,12 @@ impl Stage {
     /// moves is due now, and its pose will be the one of that time. A time
     /// within `slack` of the pose it has asks for nothing (a second render
     /// in one frame of the display), and neither does a first scene that
-    /// stands still until it is shown. Whether a clock moves it.
+    /// stands still until it is shown. Whether a clock moves it. One that
+    /// no clock moves takes the time as its `lead`: how long a pose that
+    /// no call names waits for its frame.
     pub(crate) fn frame_at(&mut self, now: Instant, at: Instant, slack: Duration) -> bool {
-        self.lead = at.saturating_duration_since(now);
         if !self.moves() {
+            self.lead = at.saturating_duration_since(now);
             return false;
         }
         let stands = self
@@ -754,6 +756,15 @@ impl Host {
     /// frames (`set_refresh_rate`), and [`Host::next_frame`] says when.
     /// Whether a stage moves: call it at every frame of the display while
     /// it does.
+    ///
+    /// While no stage moves the call names no frame. `ahead` is then how
+    /// long a pose that no call names waits for its frame: a move's first
+    /// poses, made before the display's clock runs, and a new plan's in
+    /// the middle of a move. A name says when the frame after the one in
+    /// the making is shown, which is later than that, so a name during a
+    /// move leaves it alone: with the name's own lead such poses were a
+    /// frame ahead, the names that followed fell behind them and asked
+    /// for nothing, and the grid made every pose to the move's end.
     pub fn frame_shown_in(&mut self, ahead: Duration) -> bool {
         // No display shows a frame a second after it is made.
         let ahead = ahead.min(Duration::from_secs(1));
@@ -768,7 +779,9 @@ impl Host {
                 moves |= stage.frame_at(now, now + ahead, slack);
             }
         }
-        self.lead = ahead;
+        if !moves {
+            self.lead = ahead;
+        }
         moves
     }
 
