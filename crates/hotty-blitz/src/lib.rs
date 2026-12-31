@@ -7543,6 +7543,61 @@ mod transition_damage_tests {
         }
     }
 
+    /// A scrollbar that fades under a box with a `backdrop-filter`, and
+    /// beside one whose blur reaches it, paints its strip, and every frame
+    /// of the fade is the one a full repaint paints at that time. The
+    /// control is the element's whole extent.
+    ///
+    /// Nothing paints a `backdrop-filter` yet: the renderer is handed one
+    /// and drops it, so such a box is its own background and no more, and
+    /// a strip under it is right for that reason. The last check says so.
+    /// The day it fails, a change under such a box shows as far as its
+    /// filter reaches, and the damage of a strip, and of anything else
+    /// that changes under one, has to grow by that.
+    #[test]
+    fn a_scrollbar_that_fades_under_a_frosted_box_paints_its_strip() {
+        let end = || serde_json::json!([{"op": "scroll", "t": "sc", "v": "scroll-end"}]);
+        let frost = |at: &str, filter: &str| {
+            scroller(
+                &format!("#frost{{position:absolute;{at};{filter}background:#fff3}}"),
+                "<div id=frost></div>",
+            )
+        };
+        // The scroller is 300 by 200 px, 20 px from the corner: its bar
+        // ends near (318, 218).
+        let over = "left:290px;top:180px;width:90px;height:90px";
+        let beside = "left:324px;top:150px;width:60px;height:90px";
+        for (name, at, filter) in [
+            ("over the bar's end", over, "backdrop-filter:blur(6px);"),
+            (
+                "its blur reaching the bar",
+                beside,
+                "backdrop-filter:blur(8px);",
+            ),
+        ] {
+            let html = frost(at, filter);
+            let strips = fade_of(&html, 1.0, end(), false, None);
+            let whole = fade_of(&html, 1.0, end(), true, None);
+            for (k, (s, w)) in strips.iter().zip(&whole).enumerate() {
+                assert_eq!((s.1, w.1), (0, 0), "{name}, step {k}: not a full repaint");
+                assert_eq!(s.0 == 0, w.0 == 0, "{name}, step {k}: {s:?} {w:?}");
+                assert!(s.0 == 0 || s.0 * 4 < w.0, "{name}, step {k}: {s:?} {w:?}");
+            }
+            assert!(
+                strips.iter().filter(|s| s.0 > 0).count() >= 5,
+                "{name}: {strips:?}"
+            );
+            // With the filter and without it, the same picture.
+            let with = shown(&html, "3");
+            let without = shown(&frost(at, ""), "3");
+            assert_eq!(
+                off(with.frame("x").unwrap(), without.frame("x").unwrap()),
+                0,
+                "{name}: a backdrop-filter is painted now, see this test's comment"
+            );
+        }
+    }
+
     /// A surface hidden and placed again as it was keeps its frame, as the
     /// host keeps the picture it took (SPEC §5.4): the first frame of the
     /// new placement says what changed meanwhile and no more, there is no
