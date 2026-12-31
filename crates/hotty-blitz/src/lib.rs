@@ -6693,6 +6693,241 @@ mod transition_damage_tests {
         })
     }
 
+    /// The pixels that each frame handed out says changed.
+    fn handed(h: &mut Host) -> Vec<u64> {
+        let mut px = Vec::new();
+        h.render_dirty(&mut |_, f, d| {
+            px.push(match d {
+                Damage::Full => f.width as u64 * f.height as u64,
+                Damage::Rects(rs) => rs.iter().map(|r| r.w as u64 * r.h as u64).sum(),
+            })
+        });
+        px
+    }
+
+    /// A list as large as the surface with `animation` on it, shown for
+    /// three quarters of a second in steps of a frame. Then a square of 20 px in it
+    /// changes colour, twice: the pixels handed out for each change, and
+    /// how many channels of the last frame differ from a full repaint.
+    fn changes_after(animation: &str) -> ([Vec<u64>; 2], usize) {
+        let mut h = host();
+        h.set_refresh_rate(120_000);
+        let html = format!(
+            "<style>body{{margin:0}} @keyframes fade{{from{{opacity:0}}}} \
+             @keyframes slide{{from{{transform:translateX(300px)}}}} \
+             @keyframes stay{{to{{transform:translateX(300px)}}}} \
+             #list{{height:520px;background:#234;animation:{animation}}} \
+             #dot{{width:20px;height:20px;background:#f00}}</style>\
+             <div id=list>a list<div id=dot></div></div>"
+        );
+        h.handle(&cmd(&[("a", "doc"), ("s", "x")], &html));
+        h.handle(&cmd(
+            &[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")],
+            "",
+        ));
+        // Ahead of the real clock, so that only this test moves time.
+        let mut t = Instant::now() + Duration::from_secs(1000);
+        for _ in 0..90 {
+            h.animate(t);
+            render(&mut h);
+            t += Duration::from_micros(8333);
+        }
+        let mut px = [Vec::new(), Vec::new()];
+        for (px, colour) in px.iter_mut().zip(["#0f0", "#00f"]) {
+            h.handle(&delta("dot", "style", &format!("background:{colour}")));
+            h.animate(t);
+            *px = handed(&mut h);
+            t += Duration::from_micros(8333);
+        }
+        let f = h.frame("x").unwrap();
+        let partial = Frame {
+            width: f.width,
+            height: f.height,
+            rgba: f.rgba.clone(),
+            generation: 0,
+            timings: f.timings,
+        };
+        h.repaint();
+        render(&mut h);
+        (px, off(&partial, h.frame("x").unwrap()))
+    }
+
+    /// An animation that is over moves nothing: the first change after it
+    /// paints what changed, as every later one does and about what it
+    /// would with no animation, not the animated element again.
+    #[test]
+    fn a_change_after_an_animation_is_over_paints_what_changed() {
+        let (control, differ) = changes_after("none");
+        assert_eq!(differ, 0, "no animation");
+        assert_eq!(control[0], control[1], "no animation");
+        assert!(control[0].iter().sum::<u64>() < 4000, "{control:?}");
+        for animation in [
+            "fade 250ms step-end",
+            "fade 250ms linear",
+            "fade 250ms step-end both",
+            "slide 250ms ease-out",
+            "slide 250ms ease-out 2 alternate",
+            // Its end is not where the element rests without it.
+            "stay 250ms ease-out forwards",
+            "stay 250ms ease-out both",
+            "stay 250ms ease-out",
+        ] {
+            let (px, differ) = changes_after(animation);
+            assert_eq!(differ, 0, "{animation}: channels off a full repaint");
+            // Where the list rests moved, the square's rectangle is cut
+            // elsewhere: small as the control's, and the same both times.
+            assert_eq!(px[0], px[1], "{animation}");
+            assert!(px[0].iter().sum::<u64>() < 4000, "{animation}: {px:?}");
+        }
+    }
+
+    /// An animation taken off its element mid-way moves it once more, to
+    /// where it rests without it: each frame from there on is the one a
+    /// full repaint paints, and so is the one after an animation has
+    /// played to an end that is not the element's rest.
+    #[test]
+    fn an_animation_that_ends_or_is_taken_off_gets_its_last_repaint() {
+        for (animation, frames, off_by) in [
+            ("slide 30s linear", 20, Some("animation:none")),
+            ("stay 30s linear forwards", 20, Some("animation:none")),
+            (
+                "stay 30s linear",
+                20,
+                Some("animation:stay 1s linear reverse"),
+            ),
+            ("stay 250ms ease-out forwards", 27, None),
+            ("stay 250ms ease-out", 27, None),
+            ("fade 250ms linear", 27, None),
+        ] {
+            // The frames around its end (the 30th, where it plays out), each in a run
+            // of its own: only partial paints lead up to the one compared.
+            for after in 1..=6 {
+                let mut h = host();
+                h.set_refresh_rate(120_000);
+                let html = format!(
+                    "<style>body{{margin:0}} @keyframes fade{{from{{opacity:0}}}} \
+                     @keyframes slide{{from{{transform:translateX(300px)}}}} \
+                     @keyframes stay{{to{{transform:translateX(300px)}}}} \
+                     #list{{width:400px;height:300px;background:#234;animation:{animation}}}</style>\
+                     <div id=list>a list</div>"
+                );
+                h.handle(&cmd(&[("a", "doc"), ("s", "x")], &html));
+                h.handle(&cmd(
+                    &[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")],
+                    "",
+                ));
+                let mut t = Instant::now() + Duration::from_secs(1000);
+                let mut step = |h: &mut Host| {
+                    h.animate(t);
+                    render(h);
+                    t += Duration::from_micros(8333);
+                };
+                for _ in 0..frames {
+                    step(&mut h);
+                }
+                if let Some(style) = off_by {
+                    h.handle(&delta("list", "style", style));
+                }
+                for _ in 0..after {
+                    step(&mut h);
+                }
+                let f = h.frame("x").unwrap();
+                let partial = Frame {
+                    width: f.width,
+                    height: f.height,
+                    rgba: f.rgba.clone(),
+                    generation: 0,
+                    timings: f.timings,
+                };
+                h.repaint();
+                render(&mut h);
+                let n = off(&partial, h.frame("x").unwrap());
+                assert_eq!(n, 0, "{animation}, {off_by:?}, frame {after} after");
+            }
+        }
+    }
+
+    /// A delta starts an animation that moves a resting box on a large
+    /// surface. How many channels differ from a full repaint: a frame and
+    /// three frames after the delta, when the animation is over, and after
+    /// a small change elsewhere then. (An animation's second frame keeps
+    /// its first pose, a document's own as well, and a repaint then shows
+    /// the next: that is the time of the two pictures, and not compared.)
+    fn left_behind(animation: &str) -> [usize; 4] {
+        let run = |frames: usize, change: bool| {
+            let mut h = host();
+            h.set_refresh_rate(120_000);
+            let html = "<style>body{margin:0} \
+                 @keyframes slide{from{transform:translateX(300px)}} \
+                 @keyframes stay{to{transform:translateX(300px)}} \
+                 #list{height:520px;background:#234} \
+                 #box{width:100px;height:100px;background:#fc0} \
+                 #dot{margin-top:200px;width:20px;height:20px;background:#f00}</style>\
+                 <div id=list><div id=box>a box</div><div id=dot></div></div>";
+            h.handle(&cmd(&[("a", "doc"), ("s", "x")], html));
+            h.handle(&cmd(
+                &[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")],
+                "",
+            ));
+            let mut t = Instant::now() + Duration::from_secs(1000);
+            let mut step = |h: &mut Host| {
+                h.animate(t);
+                render(h);
+                t += Duration::from_micros(8333);
+            };
+            for _ in 0..5 {
+                step(&mut h);
+            }
+            h.handle(&delta("box", "style", &format!("animation:{animation}")));
+            for _ in 0..frames {
+                step(&mut h);
+            }
+            if change {
+                h.handle(&delta("dot", "style", "background:#0f0"));
+                step(&mut h);
+            }
+            let f = h.frame("x").unwrap();
+            let partial = Frame {
+                width: f.width,
+                height: f.height,
+                rgba: f.rgba.clone(),
+                generation: 0,
+                timings: f.timings,
+            };
+            h.repaint();
+            render(&mut h);
+            off(&partial, h.frame("x").unwrap())
+        };
+        [run(1, false), run(3, false), run(45, false), run(45, true)]
+    }
+
+    /// An animation that a delta starts leaves nothing behind: not while
+    /// it plays, not when it is over, and not after the next change,
+    /// which paints only what changed and has nothing of it to wipe.
+    #[test]
+    fn an_animation_that_a_delta_starts_leaves_nothing_behind() {
+        let all: Vec<_> = [
+            "slide 250ms linear",
+            "stay 250ms linear",
+            "stay 250ms linear forwards",
+        ]
+        .into_iter()
+        .map(|a| (a, left_behind(a)))
+        .collect();
+        for (animation, left) in &all {
+            assert_eq!(*left, [0; 4], "{animation}; all: {all:?}");
+        }
+    }
+
+    /// The control of the count above: while an animation plays, a change
+    /// in what it moves is painted where the element was and where it is.
+    #[test]
+    fn a_change_while_an_animation_plays_is_painted_with_it() {
+        let (px, differ) = changes_after("slide 30s linear");
+        assert_eq!(differ, 0);
+        assert!(px[0].iter().sum::<u64>() > 100_000, "{px:?}");
+    }
+
     #[test]
     fn transitioning_cards_repaint_where_they_were() {
         let mut h = host();

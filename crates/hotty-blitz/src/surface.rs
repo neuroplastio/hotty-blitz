@@ -1751,10 +1751,15 @@ impl Surface {
         // What an animation moves, it moves in the resolve, before the
         // damage below can see where it was: a box a `transform` carries
         // would leave its old place unpainted. So the nodes the last
-        // resolve animated say where they paint now, first.
+        // resolve animated say where they paint now, first. While one
+        // plays, that is: an animation that is over moved its nodes for
+        // the last time in the resolve that ended it, and they are painted
+        // where they rest.
         let scale = self.viewport.2 as f64;
-        for &id in &self.animated {
-            self.damage.touch_animated(&self.doc, id, scale);
+        if self.doc.has_active_animations() {
+            for &id in &self.animated {
+                self.damage.touch_animated(&self.doc, id, scale);
+            }
         }
         let time = self
             .tick
@@ -1809,6 +1814,11 @@ impl Surface {
             self.animated.extend(animated);
             self.animated.sort_unstable();
             self.animated.dedup();
+        }
+        // Nothing plays on: what this resolve moved rests where it is
+        // painted, and no later animation moves it from elsewhere.
+        if !self.doc.has_active_animations() {
+            self.animated.clear();
         }
     }
 
