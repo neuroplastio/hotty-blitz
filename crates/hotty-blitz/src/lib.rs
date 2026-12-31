@@ -7353,41 +7353,119 @@ mod transition_damage_tests {
     const ROWS: usize = 6;
     const CELLS: usize = 5;
 
-    /// With `has`, rules that read a change through `:has()`: a row's
-    /// paint and a row's layout from its cells, a label's colour from the
-    /// row after it. The control paints everything for a change that such
-    /// a rule may read, as the host did.
-    fn walk_doc(has: bool) -> String {
-        let mut html = String::from(WALK);
-        if has {
-            // An ancestor's paint, an ancestor's layout, and an earlier
-            // sibling, each through `:has()`.
-            html.push_str(
-                "<style>.row:has(.on) { border-color: #fff; } \
-                 .row:has(.far) { padding-left: 6px; } \
-                 .lab:has(+ .row .mv) { color: #f33; }</style>",
-            );
-        }
-        html.push_str("<div id=list>");
-        for r in 0..ROWS {
-            // Its label stands before the row, not in it: a text set
-            // inside a row takes the row's counter from its `::after`.
-            html.push_str(&format!(
-                "<p class=lab id=l{r}>row</p><div class=row id=r{r}>"
-            ));
-            for c in 0..CELLS {
-                html.push_str(&format!(
-                    "<div class='{}' id=c{r}{c}></div>",
-                    walk_class(c, 0)
-                ));
+    /// What the walk has made of its document: the attributes and texts
+    /// its ops set, as they stand. `html` writes the document that a
+    /// program would send to show this state from nothing.
+    struct WalkState {
+        rows: Vec<WalkRow>,
+        focus: Option<String>,
+    }
+
+    struct WalkRow {
+        class: String,
+        k: Option<String>,
+        c: Option<String>,
+        label: String,
+        /// Whether it has the cell that is appended at its end: one
+        /// appended again is the one that is there (an `append` morphs a
+        /// child with the same id in place).
+        more: bool,
+        /// Each cell's class, `data-t` and `style`.
+        cells: Vec<(String, Option<String>, Option<String>)>,
+    }
+
+    impl WalkState {
+        fn new() -> WalkState {
+            let row = || WalkRow {
+                class: "row".into(),
+                k: None,
+                c: None,
+                label: "row".into(),
+                more: false,
+                cells: (0..CELLS).map(|c| (walk_class(c, 0), None, None)).collect(),
+            };
+            WalkState {
+                rows: (0..ROWS).map(|_| row()).collect(),
+                focus: None,
             }
-            if r % 2 == 1 {
-                html.push_str(&format!("<input id=i{r} value=v{r}>"));
+        }
+
+        /// With `has`, rules that read a change through `:has()`: a row's
+        /// paint and a row's layout from its cells, a label's colour from
+        /// the row after it. The control paints everything for a change
+        /// that such a rule may read, as the host did.
+        fn html(&self, has: bool) -> String {
+            let mut html = String::from(WALK);
+            if has {
+                // An ancestor's paint, an ancestor's layout, and an earlier
+                // sibling, each through `:has()`.
+                html.push_str(
+                    "<style>.row:has(.on) { border-color: #fff; } \
+                     .row:has(.far) { padding-left: 6px; } \
+                     .lab:has(+ .row .mv) { color: #f33; }</style>",
+                );
+            }
+            let attr = |k: &str, v: &Option<String>| {
+                v.as_ref().map_or(String::new(), |v| format!(" {k}='{v}'"))
+            };
+            html.push_str("<div id=list>");
+            for (r, row) in self.rows.iter().enumerate() {
+                // Its label stands before the row, not in it.
+                html.push_str(&format!(
+                    "<p class=lab id=l{r}>{}</p><div class='{}' id=r{r}{}{}>",
+                    row.label,
+                    row.class,
+                    attr("data-k", &row.k),
+                    attr("style", &row.c.as_ref().map(|c| format!("--c:{c}"))),
+                ));
+                for (c, (class, t, style)) in row.cells.iter().enumerate() {
+                    html.push_str(&format!(
+                        "<div class='{class}' id=c{r}{c}{}{}></div>",
+                        attr("data-t", t),
+                        attr("style", style),
+                    ));
+                }
+                if r % 2 == 1 {
+                    html.push_str(&format!("<input id=i{r} value=v{r}>"));
+                }
+                if row.more {
+                    html.push_str(&format!("<div class=cell id=x{r}></div>"));
+                }
+                html.push_str("</div>");
             }
             html.push_str("</div>");
+            html
         }
-        html.push_str("</div>");
-        html
+
+        /// Takes a step of the walk as `walk_step` said it: a focus, or a
+        /// delta's ops, each carried out alone (one whose target is not
+        /// there changes nothing).
+        fn take(&mut self, said: &str) {
+            if let Some(t) = said.strip_prefix("focus ") {
+                self.focus = Some(t.to_string());
+                return;
+            }
+            let ops: Vec<serde_json::Value> = serde_json::from_str(said).unwrap();
+            for op in ops {
+                let text = |k: &str| op[k].as_str().map(str::to_string);
+                let (name, t) = (text("op").unwrap(), text("t").unwrap());
+                let digit = |i: usize| (t.as_bytes()[i] - b'0') as usize;
+                let row = &mut self.rows[digit(1)];
+                match (name.as_str(), &t[..1], text("k").as_deref()) {
+                    ("attr", "c", Some("class")) => row.cells[digit(2)].0 = text("v").unwrap(),
+                    ("attr", "c", Some("data-t")) => row.cells[digit(2)].1 = text("v"),
+                    ("attr", "c", Some("style")) => row.cells[digit(2)].2 = text("v"),
+                    ("attr", "r", Some("class")) => row.class = text("v").unwrap(),
+                    ("attr", "r", Some("data-k")) => row.k = text("v"),
+                    ("unattr", "r", Some("data-k")) => row.k = None,
+                    ("var", "r", Some("c")) => row.c = text("v"),
+                    ("text", "l", _) => row.label = text("v").unwrap(),
+                    ("append", "r", _) => row.more = true,
+                    ("remove", "x", _) => row.more = false,
+                    other => panic!("the walk has no {other:?}"),
+                }
+            }
+        }
     }
 
     /// A cell's class: what its place gives it, and `on`, `big`, `hid`
@@ -7467,13 +7545,14 @@ mod transition_damage_tests {
 
     /// Whatever a delta or a focus changes, on its element or elsewhere,
     /// the frame handed out for it is the one a full repaint paints.
-    /// The walk: the pixels handed out, how many frames were the whole
-    /// surface, and the steps whose frame was not a full repaint's.
-    fn walk(by_touch: bool, has: bool) -> (u64, u32, Vec<(usize, usize, String)>) {
-        let mut h = shown(&walk_doc(has), "0");
+    /// The walk, and what it came to.
+    fn walk(by_touch: bool, has: bool) -> Walked {
+        let mut state = WalkState::new();
+        let mut h = shown(&state.html(has), "0");
         h.surfaces.get_mut("x").unwrap().by_touch = by_touch;
         let mut r = Rng(0x2545_f491_4f6c_dd1d);
         let (mut wrong, mut px, mut whole) = (Vec::new(), 0u64, 0u32);
+        let mut stale = Vec::new();
         let all = 900 * 520;
         // Ahead of the real clock: a caret has blinked its last and stays
         // on, in the frame handed out and in the full repaint alike.
@@ -7497,42 +7576,85 @@ mod transition_damage_tests {
             h.animate(t);
             render(&mut h);
             let differ = off(&partial, h.frame("x").unwrap());
+            state.take(&said);
             if differ > 0 {
                 wrong.push((step, differ, said));
             }
+            // Now and then against the same state built from nothing: a
+            // full repaint of the walked document may be stale with it.
+            if step % 10 == 9 {
+                let mut scratch = shown(&state.html(has), "0");
+                if let Some(t) = &state.focus {
+                    scratch.handle(&cmd(&[("a", "focus"), ("s", "x"), ("t", t)], ""));
+                }
+                scratch.animate(t);
+                render(&mut scratch);
+                let differ = off(scratch.frame("x").unwrap(), h.frame("x").unwrap());
+                if differ > 0 {
+                    stale.push((step, differ));
+                }
+            }
         }
-        (px, whole, wrong)
+        Walked {
+            px,
+            whole,
+            wrong,
+            stale,
+        }
+    }
+
+    /// What a walk came to: the pixels handed out, how many frames were
+    /// the whole surface, the steps whose frame was not a full repaint's
+    /// (with what differed and the step), and the steps after which a full
+    /// repaint was not the frame of the same state built from nothing.
+    struct Walked {
+        px: u64,
+        whole: u32,
+        wrong: Vec<(usize, usize, String)>,
+        stale: Vec<(usize, usize)>,
     }
 
     /// Whatever a delta or a focus changes, on its element or elsewhere,
-    /// the frame handed out for it is the one a full repaint paints. The
-    /// control is the damage taken from the nodes the change was made on:
-    /// it leaves what a sibling's rule changed unpainted, where no
-    /// `:has()` makes it repaint everything.
+    /// the frame handed out for it is the one a full repaint paints, and
+    /// every tenth step that is the frame of a document sent anew in the
+    /// state the walk has reached. The control is the damage taken from
+    /// the nodes the change was made on: it leaves what a sibling's rule
+    /// changed unpainted, where no `:has()` makes it repaint everything.
     #[test]
     fn a_walk_of_changes_paints_what_a_full_repaint_paints() {
         for has in [false, true] {
             let control = walk(true, has);
-            let (px, whole, wrong) = walk(false, has);
+            let walked = walk(false, has);
             eprintln!(
-                "WALK has {has} control: px {} whole {} wrong {} {:?}",
-                control.0,
-                control.1,
-                control.2.len(),
+                "WALK has {has} control: px {} whole {} wrong {} {:?} stale {:?}",
+                control.px,
+                control.whole,
+                control.wrong.len(),
                 control
-                    .2
+                    .wrong
                     .iter()
                     .map(|w| (w.0, w.1))
                     .take(12)
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>(),
+                control.stale
             );
             eprintln!(
-                "WALK has {has}: px {px} whole {whole} wrong {} {:?}",
-                wrong.len(),
-                wrong.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>()
+                "WALK has {has}: px {} whole {} wrong {} {:?} stale {:?}",
+                walked.px,
+                walked.whole,
+                walked.wrong.len(),
+                walked.wrong.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>(),
+                walked.stale
             );
+            let wrong = &walked.wrong;
             assert!(wrong.is_empty(), "{:?}", &wrong[..wrong.len().min(6)]);
-            assert_eq!(control.2.is_empty(), has, "the control, with :has() {has}");
+            assert_eq!(
+                control.wrong.is_empty(),
+                has,
+                "the control, with :has() {has}"
+            );
+            assert!(walked.stale.is_empty(), "{:?}", walked.stale);
+            assert!(control.stale.is_empty(), "{:?}", control.stale);
         }
     }
 
