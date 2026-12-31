@@ -394,9 +394,15 @@ impl Host {
             && self.tells_shown
             && let Some(f) = &mut stage.flight
         {
+            let pose = stage.grid.unwrap_or(now);
             f.hold = Some(Hold {
                 sequence,
-                at: now + interval * AHEAD,
+                pose,
+                at: if self.tells_time {
+                    pose
+                } else {
+                    now + interval * AHEAD
+                },
                 end: now + HOLD_MAX,
             });
         }

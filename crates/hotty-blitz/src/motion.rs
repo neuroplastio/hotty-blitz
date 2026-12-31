@@ -121,6 +121,15 @@ fn blend(a: &[View], b: &[View], p: f32, [dx, dy]: Point) -> Vec<View> {
     out
 }
 
+/// `t`, moved as far as `to` is from `from`, either way.
+fn moved(t: Instant, from: Instant, to: Instant) -> Instant {
+    if to >= from {
+        t + (to - from)
+    } else {
+        t.checked_sub(from - to).unwrap_or(t)
+    }
+}
+
 struct Flight {
     start: Instant,
     /// False until the first frame of a plan's or a scrub's move
@@ -146,7 +155,12 @@ struct Flight {
 struct Hold {
     /// The scene that has the first frame.
     sequence: u64,
-    /// Where the move's clock stands meanwhile.
+    /// The time that scene's pose was made for.
+    pose: Instant,
+    /// Where the move's clock stands meanwhile: at that pose for a
+    /// terminal that says when the scene is shown, so that nothing runs
+    /// ahead of a first frame that is not out, and `AHEAD` frames on for
+    /// one that says only that it is.
     at: Instant,
     /// A window that is not drawn shows no frame at all.
     end: Instant,
@@ -178,6 +192,18 @@ impl Flight {
         if let Some(h) = self.hold.take() {
             self.start += now.saturating_duration_since(h.at);
         }
+    }
+
+    /// The first frame is on the screen at `shown`, or was: its pose is
+    /// the pose of that time, so the move's start moves by what lies
+    /// between that and the time the pose was made for, either way (SPEC
+    /// §9.14: the move begins when that frame is on the screen, and a late
+    /// one takes nothing off it). The time of the last pose made, moved
+    /// the same way: where the frames to come count on from.
+    fn shown(&mut self, shown: Instant, last: Instant) -> Option<Instant> {
+        let h = self.hold.take()?;
+        self.start = moved(self.start, h.pose, shown);
+        Some(moved(last.min(h.at), h.pose, shown))
     }
 
     /// The pose on its way, and whether that is over.
@@ -222,6 +248,9 @@ pub(crate) struct Stage {
     pub(crate) lead: Duration,
     /// The last pose was of a time the host named.
     ticked: bool,
+    /// The first scene of the move under way and the time it counts as
+    /// shown at, once the terminal said one (`first_shown`).
+    shown: Option<(u64, Instant)>,
     /// The frame being made is the first of a move (`parts`).
     first: bool,
     pending: String,
@@ -326,6 +355,33 @@ impl Stage {
     pub(crate) fn moves(&self) -> bool {
         self.flight.as_ref().is_some_and(|f| f.begun) || self.coast.is_some()
     }
+    /// Its first scene `sequence`, or a later one, is on the screen at
+    /// `shown`: the pose it has is of that time, and the next frame's is
+    /// made when it is named, or due by the grid from there.
+    ///
+    /// The terminal may say it again for the same scene with a better
+    /// time (what it predicted at the swap, and then what the display
+    /// did): the last word counts. The move's start and the time of the
+    /// last pose made move by the difference, so that a guess that was a
+    /// frame off costs neither a pose that stands nor one that jumps.
+    pub(crate) fn first_shown(&mut self, sequence: u64, shown: Instant) {
+        let Some(f) = self.flight.as_mut() else {
+            return;
+        };
+        if f.hold.as_ref().is_some_and(|h| sequence >= h.sequence) {
+            let last = self.grid.unwrap_or(shown);
+            if let Some(last) = f.shown(shown, last) {
+                (self.grid, self.ticked) = (Some(last), false);
+                self.shown = Some((sequence, shown));
+            }
+        } else if f.hold.is_none()
+            && let Some((first, was)) = self.shown.filter(|s| s.0 == sequence)
+        {
+            f.start = moved(f.start, was, shown);
+            self.grid = self.grid.map(|g| moved(g, was, shown));
+            self.shown = Some((first, shown));
+        }
+    }
     /// The host's frame to come is shown at `at`: a stage that a clock
     /// moves is due now, and its pose will be the one of that time. A time
     /// within `slack` of the pose it has asks for nothing (a second render
@@ -428,7 +484,7 @@ impl Stage {
         } else {
             // Its first pose is of its own first frame, and the grid of
             // the frames after it stands from there.
-            (self.grid, self.named) = (None, None);
+            (self.grid, self.named, self.shown) = (None, None, None);
             self.flight = Some(Flight {
                 start: Instant::now(),
                 begun: true,
@@ -734,6 +790,14 @@ impl Host {
 
     /// Whether the presenter tells of the scenes it shows (`scene_shown`),
     /// and of the cells (`cells_shown`).
+    /// Whether the terminal says when a stage's scene is on the screen
+    /// (`scene_shown_in`), and not only that it is. A move then stands in
+    /// its first pose until that is said, so that no pose runs ahead of a
+    /// frame that is not out; else it goes on for two frames and waits.
+    pub fn set_tells_shown_time(&mut self, on: bool) {
+        self.tells_time = on;
+    }
+
     pub fn set_tells_shown(&mut self, on: bool) {
         self.tells_shown = on;
         if !on {
@@ -793,6 +857,31 @@ impl Host {
             .values()
             .filter(|s| s.placed && !s.unseen)
             .any(|s| s.motion.as_deref().is_some_and(Stage::moves))
+    }
+
+    /// The scene `sequence` of the stage `name`, or a later one, is on the
+    /// screen `us` microseconds from now, or was that long ago (negative):
+    /// [`Host::scene_shown`] with the time. A move whose first scene it is
+    /// goes on from there, and that scene's pose is the pose of that time:
+    /// the frame after it shows the pose one frame of the display on,
+    /// however long the first took to the screen.
+    ///
+    /// It may come again for the same scene with a better time, and for
+    /// scenes that are no move's first, where it says nothing.
+    pub fn scene_shown_in(&mut self, name: &str, generation: u64, sequence: u64, us: i64) {
+        // No display shows a frame a second after it is made.
+        let off = Duration::from_micros(us.unsigned_abs().min(1_000_000));
+        let now = Instant::now();
+        let shown = if us >= 0 {
+            now + off
+        } else {
+            now.checked_sub(off).unwrap_or(now)
+        };
+        if let Some(stage) = self.surfaces.get_mut(name).and_then(|s| s.motion.as_mut())
+            && stage.retained == generation
+        {
+            stage.first_shown(sequence, shown);
+        }
     }
 
     /// The scene `sequence` of the stage `name`, or a later one, is on the

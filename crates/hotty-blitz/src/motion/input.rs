@@ -437,7 +437,7 @@ impl Stage {
             return false;
         };
         let end = if commit { 1. } else { 0. };
-        (self.grid, self.named) = (None, None);
+        (self.grid, self.named, self.shown) = (None, None, None);
         self.flight = Some(Flight {
             begun: true,
             start: Instant::now(),
@@ -809,7 +809,7 @@ impl Stage {
                     }
                 } else if self.plan.camera.is_some() {
                     if !self.reduced && now.duration_since(d.time) < Duration::from_millis(95) {
-                        (self.grid, self.named) = (None, None);
+                        (self.grid, self.named, self.shown) = (None, None, None);
                         self.coast = Some((now, d.velocity));
                         self.wake();
                     }

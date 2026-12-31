@@ -2941,6 +2941,245 @@ fn a_pose_that_no_call_named_is_of_the_lead_given_at_rest() {
     assert_eq!(s.grid, Some(now + named));
 }
 
+/// A move begins when its first scene is on the screen (SPEC §9.14), and a
+/// terminal says when that is. The first pose was made for a time the host
+/// could only assume; shown at another, it is the pose of that one: the
+/// step from it to the second pose is one frame of the display, however
+/// late or early the first came, the last pose is the plan's, and the
+/// move is as long as it was, begun that much later. Until the terminal
+/// says it, the first pose stands and a name asks for nothing. The same
+/// for a plan that comes in the middle of a move.
+#[test]
+fn a_moves_first_pose_is_of_the_time_its_scene_is_shown() {
+    let (tick, lead) = (Duration::from_micros(8100), Duration::from_millis(8));
+    // The first scene of the move `s`, made at `now`: its pose's time.
+    let first = |s: &mut Stage, now: Instant| {
+        s.advance(now, FRAME, false);
+        let pose = s.grid.expect("it moves");
+        s.flight.as_mut().unwrap().hold = Some(Hold {
+            sequence: 7,
+            pose,
+            at: pose,
+            end: now + HOLD_MAX,
+        });
+        pose
+    };
+    // From the first scene on: shown `off` ms from the time assumed, and
+    // then a name at every frame of the display. The poses' progress.
+    let run = |s: &mut Stage, now: Instant, pose: Instant, off: i64| {
+        let begun = s.flight.as_ref().unwrap().start;
+        let x0 = s.pose[0].r[0];
+        // A frame of the display comes before the terminal has said it.
+        let soon = now + Duration::from_millis(1);
+        assert!(s.frame_at(soon, pose + tick, FRAME / 4));
+        s.advance(soon, FRAME, false);
+        assert_eq!(s.pose[0].r[0], x0, "{off}: nothing runs ahead of it");
+        // Neither an older scene is its first.
+        s.first_shown(6, pose);
+        assert!(s.flight.as_ref().unwrap().hold.is_some());
+        let shown = if off >= 0 {
+            pose + Duration::from_millis(off as u64)
+        } else {
+            pose - Duration::from_millis(-off as u64)
+        };
+        s.first_shown(7, shown);
+        let start = s.flight.as_ref().unwrap().start;
+        if off >= 0 {
+            assert_eq!(start, begun + Duration::from_millis(off as u64));
+        } else {
+            assert_eq!(start, begun - Duration::from_millis(-off as u64));
+        }
+        let mut xs = vec![x0];
+        let mut at = shown;
+        for k in 1..60 {
+            at = shown + tick * k;
+            // The name comes a little before its frame, late or early.
+            let now = at - lead + late(k, 400);
+            assert!(s.frame_at(now, at, FRAME / 4), "{off}: frame {k}");
+            s.advance(now, FRAME, false);
+            xs.push(s.pose[0].r[0]);
+            if s.flight.is_none() {
+                break;
+            }
+        }
+        (xs, start, at)
+    };
+    for off in [0, 5, 12, 40, -5] {
+        // A move of 175 ms from rest.
+        let start = Instant::now();
+        let mut s = mover(start);
+        s.lead = lead;
+        let pose = first(&mut s, start);
+        assert_eq!(pose, start + lead);
+        let (xs, begun, end) = run(&mut s, start, pose, off);
+        for (k, x) in xs.iter().enumerate() {
+            let at = curve_at(lead + tick * k as u32);
+            assert!(
+                (x - at).abs() < 0.05,
+                "{off}: frame {k}: {x}, the curve has {at}"
+            );
+        }
+        assert_eq!(*xs.last().unwrap(), 210., "{off}: the plan's last pose");
+        let length = Duration::from_millis(175);
+        assert!(
+            end >= begun + length && end < begun + length + tick,
+            "{off}"
+        );
+
+        // A second plan 40 ms into a move: a move of its own, from what
+        // is on the screen.
+        let mut s = mover(start);
+        s.lead = lead;
+        let now = start + Duration::from_millis(40);
+        assert!(s.frame_at(now, now + lead, FRAME / 4));
+        s.advance(now, FRAME, false);
+        let from = s.pose.clone();
+        let x = from[0].r[0];
+        let mut to = from.clone();
+        to.iter_mut().for_each(|v| v.r[0] += 100.);
+        s.fly(from, to, [0.; 2], 175, [0., 1.], None, None);
+        let f = s.flight.as_mut().unwrap();
+        (f.begun, f.start) = (true, now);
+        let pose = first(&mut s, now);
+        assert_eq!(pose, now + lead);
+        let (xs, begun, end) = run(&mut s, now, pose, off);
+        let step = |k: u32| 100. * (curve_at(lead + tick * k) / 210.);
+        for (k, got) in xs.iter().enumerate() {
+            let at = x + step(k as u32);
+            assert!(
+                (got - at).abs() < 0.05,
+                "{off}: second plan, frame {k}: {got}, {at}"
+            );
+        }
+        assert!((xs.last().unwrap() - (x + 100.)).abs() < 0.01, "{off}");
+        assert!(
+            end >= begun + length && end < begun + length + tick,
+            "{off}"
+        );
+    }
+}
+
+/// The terminal says when the first scene is shown as it predicts it at
+/// the swap, names the next frame, and a frame later says what the display
+/// did: the last word counts. The move's start and the pose made meanwhile
+/// move by the difference, so a prediction a frame or two off, either way,
+/// costs neither a pose that stands nor one that jumps: every step is one
+/// frame of the display. The time of a scene that is no move's first says
+/// nothing.
+#[test]
+fn a_better_time_for_a_moves_first_scene_moves_what_was_made_since() {
+    let (tick, lead) = (Duration::from_micros(8100), Duration::from_millis(8));
+    for frames_off in [0i32, 1, 2, -1] {
+        let start = Instant::now();
+        let mut s = mover(start);
+        s.lead = lead;
+        s.advance(start, FRAME, false);
+        let pose = s.grid.expect("it moves");
+        s.flight.as_mut().unwrap().hold = Some(Hold {
+            sequence: 7,
+            pose,
+            at: pose,
+            end: start + HOLD_MAX,
+        });
+        let mut xs = vec![s.pose[0].r[0]];
+        // The swap: predicted 3 ms after the time assumed; then the name.
+        let guess = pose + Duration::from_millis(3);
+        s.first_shown(7, guess);
+        let now = start + Duration::from_millis(4);
+        assert!(s.frame_at(now, guess + tick, FRAME / 4));
+        s.advance(now, FRAME, false);
+        xs.push(s.pose[0].r[0]);
+        // A frame on: what the display did, and the name after it.
+        let shown = if frames_off >= 0 {
+            guess + tick * frames_off as u32
+        } else {
+            guess - tick * (-frames_off) as u32
+        };
+        s.first_shown(8, shown + Duration::from_millis(50));
+        s.first_shown(7, shown);
+        let begun = s.flight.as_ref().unwrap().start;
+        assert_eq!(begun + (pose - start), shown, "{frames_off}");
+        assert_eq!(s.grid, Some(shown + tick), "{frames_off}");
+        for k in 2..60 {
+            let at = shown + tick * k;
+            let now = at - lead + late(k, 400);
+            assert!(s.frame_at(now, at, FRAME / 4), "{frames_off}: frame {k}");
+            s.advance(now, FRAME, false);
+            xs.push(s.pose[0].r[0]);
+            if s.flight.is_none() {
+                break;
+            }
+        }
+        for (k, x) in xs.iter().enumerate() {
+            let at = curve_at(lead + tick * k as u32);
+            assert!(
+                (x - at).abs() < 0.05,
+                "{frames_off}: frame {k}: {x}, the curve has {at}"
+            );
+        }
+        assert_eq!(*xs.last().unwrap(), 210.);
+    }
+}
+
+/// A terminal that says when a scene is shown says it for every first
+/// scene: a move then stands in its first pose until it does, and goes on
+/// from the time it names. One that never says it gets a move that goes
+/// on for two frames before it waits.
+#[test]
+fn a_move_stands_in_its_first_pose_for_a_terminal_that_says_when_it_is_shown() {
+    let hold = |h: &Host| {
+        let f = h.surfaces["stage"].motion.as_ref().unwrap().flight.as_ref();
+        let f = f.unwrap();
+        f.hold.as_ref().map(|x| (x.sequence, x.pose, x.at, f.start))
+    };
+    let h = first_frame(true);
+    let (_, pose, at, _) = hold(&h).expect("it waits for its first scene");
+    assert!(at > pose, "two frames on");
+
+    let mut h = parts_host();
+    h.set_tells_shown(true);
+    h.set_tells_shown_time(true);
+    cells_at((5, 3), &mut h);
+    let view = |id: &str| json!([{"id":id,"cells":"grid","part":[0,1,10,2]}]);
+    stage_at((5, 3), &mut h, 1, json!({"ms":0,"views":view("a")}));
+    drawn(&mut h);
+    drawn(&mut h);
+    let plan = json!({"ms":200,"shift":[-40,0],"views":view("b")});
+    stage_at((5, 3), &mut h, 2, plan);
+    h.cells_shown(h.cells_mark());
+    drawn(&mut h);
+    let (first, pose, at, begun) = hold(&h).expect("it waits for its first scene");
+    assert_eq!(at, pose, "it stands in its first pose");
+    let generation = h.surfaces["stage"].motion.as_ref().unwrap().retained;
+    let stood = progress(&h);
+    std::thread::sleep(Duration::from_millis(30));
+    drawn(&mut h);
+    assert_eq!(progress(&h), stood);
+    h.scene_shown_in("stage", generation, first - 1, 0);
+    h.scene_shown_in("stage", generation + 1, first, 0);
+    assert!(hold(&h).is_some(), "neither an older scene nor another's");
+    // Shown 5 ms from now: the pose it has is the pose of that time.
+    let before = Instant::now();
+    h.scene_shown_in("stage", generation, first, 5000);
+    let after = Instant::now();
+    assert!(hold(&h).is_none());
+    let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+    let start = stage.flight.as_ref().unwrap().start;
+    let ms5 = Duration::from_millis(5);
+    assert!(start >= begun + (before + ms5 - pose) && start <= begun + (after + ms5 - pose));
+    let shown = stage.grid.expect("it moves");
+    assert!(shown >= before + ms5 && shown <= after + ms5);
+    // The frame after it is named and made: one frame of the display on.
+    assert!(h.frame_shown_in(ms5 + Duration::from_micros(8100)));
+    assert!(!drawn(&mut h).is_empty());
+    let stage = h.surfaces["stage"].motion.as_ref().unwrap();
+    let step = stage.grid.unwrap() - shown;
+    assert!(
+        step > Duration::from_micros(8000) && step < Duration::from_micros(8300),
+        "{step:?}"
+    );
+}
+
 /// A time that was named and that no render used is of a frame long shown.
 /// The next pose is of its own time, on the grid again, and a move that
 /// begins takes no name from before it.

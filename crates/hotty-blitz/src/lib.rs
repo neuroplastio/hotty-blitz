@@ -418,6 +418,9 @@ pub struct Host {
     /// The presenter says which of a stage's scenes is on the screen
     /// (`scene_shown`), and which of its cells are (`cells_shown`).
     tells_shown: bool,
+    /// The terminal says when a stage's scene is shown, too
+    /// (`Host::set_tells_shown_time`).
+    tells_time: bool,
     /// How far ahead of its making the terminal last said a frame is shown
     /// (`frame_shown_in`); nothing for one that never said.
     lead: std::time::Duration,
@@ -936,6 +939,7 @@ impl Host {
             scene_layers: false,
             scene_swaps: false,
             tells_shown: false,
+            tells_time: false,
             lead: std::time::Duration::ZERO,
             cells_mark: 0,
             cells_behind: Vec::new(),

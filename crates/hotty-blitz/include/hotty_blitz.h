@@ -240,6 +240,31 @@ void hotty_host_set_updating(hotty_host *h, bool open);
 void hotty_host_set_tells_shown(hotty_host *h, bool on);
 /* This scene of views of the surface, or a later one, is on the screen. */
 void hotty_host_scene_shown(hotty_host *h, const char *surface, uint64_t generation, uint64_t sequence);
+/* Whether the terminal says WHEN a scene is on the screen, with the call
+ * below, and not only that it is (hotty_host_set_tells_shown stays on with
+ * it). A move then stands in its first pose until that call comes, so that
+ * no pose runs ahead of a frame that is not out. Off, as it is at first, a
+ * move goes on for two frames and then waits for hotty_host_scene_shown. */
+void hotty_host_set_tells_shown_time(hotty_host *h, bool on);
+/* hotty_host_scene_shown with the time, and in its place: this scene of the
+ * surface, or a later one, is on the screen `us` microseconds from now, or
+ * was that long ago: `us` is signed because the time may lie in the past
+ * (negative), where a terminal learns it only after the frame is presented.
+ * A move begins when its first scene is on the screen (SPEC 9.14): that
+ * scene's pose then counts as the pose of that time, the move's start moves
+ * by what lies between it and the time the pose was made for, either way,
+ * and the frame after it shows the pose one frame of the display on, however
+ * long the first took to the screen. The length stays whole and `landed`
+ * moves along. A plan's first scene in the middle of a move is one too.
+ * Call it as soon as a time is known: at the swap that carries the scene,
+ * with the display's predicted presentation time, before the next
+ * hotty_host_frame_shown_in. It may come again for the same scene with a
+ * better time, what the display did after what was predicted: the last
+ * call counts, and the move's start and the time of the last pose made
+ * move by the difference, so that a prediction a frame off costs neither a
+ * pose that stands nor one that jumps. For a scene that is no move's first
+ * it says nothing, and may be made all the same. */
+void hotty_host_scene_shown_in(hotty_host *h, const char *surface, uint64_t generation, uint64_t sequence, int64_t us);
 /* For a terminal that draws by its display's clock. A frame of the display
  * begins, and what the next hotty_host_render makes is shown `us`
  * microseconds from now (GTK: the frame clock's predicted presentation time

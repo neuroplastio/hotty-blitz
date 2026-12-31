@@ -841,6 +841,39 @@ pub unsafe extern "C" fn hotty_host_scene_shown(
     })
 }
 
+/// Whether the terminal says when a stage's scene is on the screen, with
+/// `hotty_host_scene_shown_in`: a move then stands in its first pose until
+/// it does.
+///
+/// # Safety
+/// `h` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_set_tells_shown_time(h: *mut HottyHost, on: bool) {
+    guard_at(h, (), Home::None, |h| h.host.set_tells_shown_time(on))
+}
+
+/// `hotty_host_scene_shown` with the time: the views of `surface` that came
+/// with this generation and sequence, or later ones, are on the screen
+/// `us` microseconds from now, or were that long ago (negative).
+///
+/// # Safety
+/// `h` must be valid and `surface` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hotty_host_scene_shown_in(
+    h: *mut HottyHost,
+    surface: *const c_char,
+    generation: u64,
+    sequence: u64,
+    us: i64,
+) {
+    let Some(surface) = (unsafe { name(surface) }) else {
+        return;
+    };
+    guard_at(h, (), Home::Named(surface), |h| {
+        h.host.scene_shown_in(surface, generation, sequence, us)
+    })
+}
+
 /// A frame of the display begins, and what the next `hotty_host_render`
 /// makes is shown `us` microseconds from now. A stage that a clock moves
 /// (`hotty_host_stage_moves`) is due at once, and its pose in that render
