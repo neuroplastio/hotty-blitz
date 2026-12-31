@@ -7036,6 +7036,75 @@ mod transition_damage_tests {
         }
     }
 
+    /// The text an element generates beside a change stays: a `text` op on
+    /// an item of a flex or grid row, which keeps its size, leaves the row's
+    /// `::before` and `::after` as a document built from scratch in that
+    /// state shows them, in the frame handed out and in a full repaint. (A
+    /// row constructed again constructs these again, each a box of its own
+    /// there, and nothing laid them out: a full repaint lost a row's
+    /// counter, and the frame kept it only where it did not paint.)
+    #[test]
+    fn a_text_set_keeps_the_generated_text_beside_it() {
+        let rows = [
+            ("display:flex;", ".row::after{content:counter(n)}"),
+            ("display:flex;", ".row::after{content:'7'}"),
+            ("display:flex;", ".row::before{content:counter(n)}"),
+            (
+                "display:grid;grid-template-columns:90px 40px 40px;",
+                ".row::after{content:counter(n)} .row::before{content:'b'}",
+            ),
+            (
+                "display:flex;position:relative;",
+                ".row::after{content:counter(n);position:absolute;right:4px;top:4px}",
+            ),
+            ("", ".row::after{content:counter(n);display:block}"),
+        ];
+        let doc = |row: &str, generated: &str, text: &str| {
+            let mut html = format!(
+                "<style>body{{margin:0;background:#101418;color:#ccc;font:13px sans-serif}} \
+                 #list{{counter-reset:n}} .row{{{row}padding:4px;counter-increment:n}} \
+                 {generated} .lab{{width:80px;margin:2px}}</style><div id=list>"
+            );
+            for r in 0..3 {
+                let t = if r == 1 { text } else { "row" };
+                html.push_str(&format!(
+                    "<div class=row id=r{r}><p class=lab id=l{r}>{t}</p></div>"
+                ));
+            }
+            html.push_str("</div>");
+            html
+        };
+        let keep = |h: &Host| {
+            let f = h.frame("x").unwrap();
+            Frame {
+                width: f.width,
+                height: f.height,
+                rgba: f.rgba.clone(),
+                generation: 0,
+                timings: f.timings,
+            }
+        };
+        for (row, generated) in rows {
+            for by_touch in [false, true] {
+                let scratch = shown(&doc(row, generated, "a row"), "0");
+                let want = keep(&scratch);
+                let mut h = shown(&doc(row, generated, "row"), "0");
+                h.surfaces.get_mut("x").unwrap().by_touch = by_touch;
+                h.handle(&ops(
+                    serde_json::json!([{"op": "text", "t": "l1", "v": "a row"}]),
+                ));
+                // The label's box alone: the text beside it is not painted.
+                let px: u64 = handed(&mut h).iter().sum();
+                assert!(px > 0 && px < 8_000, "{row} {generated}: {px}");
+                let case = format!("{row} {generated}, by touch {by_touch}");
+                assert_eq!(off(&keep(&h), &want), 0, "the frame, {case}");
+                h.repaint();
+                render(&mut h);
+                assert_eq!(off(&keep(&h), &want), 0, "a full repaint, {case}");
+            }
+        }
+    }
+
     /// A surface hidden and placed again as it was keeps its frame, as the
     /// host keeps the picture it took (SPEC §5.4): the first frame of the
     /// new placement says what changed meanwhile and no more, there is no

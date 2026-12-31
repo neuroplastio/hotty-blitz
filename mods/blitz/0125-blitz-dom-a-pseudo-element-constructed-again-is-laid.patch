@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 31 Dec 2026 13:08:08 +0100
+Subject: [PATCH] blitz-dom: a pseudo-element constructed again is laid out
+ again
+
+A container that is constructed again syncs its ::before and ::after,
+which stamps each with all damage, so their boxes are constructed again
+too: one that is a box of its own (an item of a flex or grid container,
+an out-of-flow box) gets a new inline layout, without lines. Damage
+propagation, which clears the layout cache of what it finds damaged,
+ran before that. The pseudo-element kept its cache, and where
+speculative relayout settled its container from the answers of the
+items it knew had changed, nothing laid the pseudo-element out: its
+text was not painted until something else laid the container out. A
+text change in an item of a flex row took the counter of the row's
+::after.
+
+flush_pseudo_elements now evicts the cache of a pseudo-element it
+stamps, as a box that changed itself: speculation asks it again like
+any changed item, and an out-of-flow one stops it, as every changed
+out-of-flow box does.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ packages/blitz-dom/src/layout/construct.rs |  7 +++
+ packages/blitz-dom/src/layout/damage.rs    |  2 +-
+ packages/blitz-dom/src/mutator.rs          | 50 ++++++++++++++++++++++
+ 3 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src/layout/construct.rs
+index 26275ef3..e6133daf 100644
+--- a/packages/blitz-dom/src/layout/construct.rs
++++ b/packages/blitz-dom/src/layout/construct.rs
+@@ -1236,6 +1236,13 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
+             }
+ 
+             doc.nodes[pe_node_id].record_out_of_flow(&pe_style);
++            // With the damage it gets below, the pseudo-element's box is
++            // constructed again, and its text is a new inline layout without
++            // lines. Damage propagation, which clears the layout cache of
++            // what it finds damaged, has run already: a pseudo-element that
++            // is a box of its own (a flex or grid item, an out-of-flow box)
++            // would answer from its cache and never break its lines.
++            doc.evict_layout_cache(pe_node_id, true, false);
+             let mut node_styles = doc.nodes[pe_node_id]
+                 .try_stylo_element_data_mut()
+                 .and_then(|s| s.get_mut());
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index 27317b95..bb1479f5 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -432,7 +432,7 @@ impl BaseDocument {
+     /// Clear a node's layout cache for relayout, keeping the old one for
+     /// `speculate_layout`. `own` says the node itself changed, not only a
+     /// descendant; `own_style`, that its own style did (`STYLE_RELAYOUT`).
+-    fn evict_layout_cache(&mut self, node_id: NodeId, own: bool, own_style: bool) {
++    pub(crate) fn evict_layout_cache(&mut self, node_id: NodeId, own: bool, own_style: bool) {
+         let speculating = self.speculating();
+         let node = &mut self.nodes[node_id];
+         let old = node
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 3dab726b..f6790a62 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -2744,6 +2744,56 @@ mod test {
+         );
+     }
+ 
++    /// The lines that the text of `row`'s `::after` is broken into.
++    fn lines_of_after(doc: &BaseDocument, row: NodeId) -> Option<usize> {
++        let after = doc.get_node(row).unwrap().after().unwrap();
++        doc.get_node(after)
++            .unwrap()
++            .element_data()
++            .unwrap()
++            .inline_layout_data
++            .as_ref()
++            .map(|l| l.layout.len())
++    }
++
++    /// A text change in an item constructs its container again, and with it
++    /// the container's `::after`, a box of its own here: it is laid out again
++    /// too, though the container keeps its layout.
++    #[test]
++    fn text_change_keeps_the_text_of_a_pseudo_element_beside_it() {
++        for row_css in ["display: flex", "display: grid", "display: block"] {
++            let mut doc = BaseDocument::new(DocumentConfig {
++                viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
++                ..Default::default()
++            });
++            doc.add_user_agent_stylesheet(crate::UserAgentStylesheet::parse(&format!(
++                "html, div {{ display: block }} .row {{ {row_css} }} \
++                 .row::after {{ content: 'x'; display: block }} .label {{ width: 80px; height: 20px }}"
++            )));
++            let root_id = doc.root_node().id;
++            let (row, text) = {
++                let mut m = doc.mutate();
++                let html = m.create_element(qual_name!("html"), vec![]);
++                m.append_children(root_id, &[html]);
++                let row = div(&mut m, &[("class", "row")]);
++                let label = div(&mut m, &[("class", "label")]);
++                let text = m.create_text_node("one");
++                m.append_children(label, &[text]);
++                m.append_children(row, &[label]);
++                m.append_children(html, &[row]);
++                (row, text)
++            };
++            doc.resolve(0.0);
++            let first = lines_of_after(&doc, row);
++            // The label keeps its size, so the row's layout is kept.
++            doc.mutate().set_node_text(text, "two");
++            doc.resolve(0.0);
++            let second = lines_of_after(&doc, row);
++            assert_eq!(first, Some(1), "{row_css}");
++            assert_eq!(second, Some(1), "{row_css}");
++        }
++    }
++
+     fn parent_with_children(m: &mut DocumentMutator<'_>, count: usize) -> Vec<NodeId> {
+         let root_id = m.doc.root_element().id;
+         let parent = div(m, &[]);
+-- 
+2.56.1
+
