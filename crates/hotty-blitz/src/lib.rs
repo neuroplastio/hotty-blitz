@@ -7702,48 +7702,58 @@ mod transition_damage_tests {
         stale: Vec<(usize, usize)>,
     }
 
+    /// [`walk`], with what it found printed, and the frames of documents
+    /// sent anew that it must equal checked.
+    fn walk_checked(by_touch: bool, has: bool) -> Walked {
+        let walked = walk(by_touch, has);
+        eprintln!(
+            "WALK has {has} by touch {by_touch}: px {} whole {} wrong {} {:?} stale {:?}",
+            walked.px,
+            walked.whole,
+            walked.wrong.len(),
+            walked
+                .wrong
+                .iter()
+                .map(|w| (w.0, w.1))
+                .take(12)
+                .collect::<Vec<_>>(),
+            walked.stale
+        );
+        assert!(walked.stale.is_empty(), "{:?}", walked.stale);
+        walked
+    }
+
     /// Whatever a delta or a focus changes, on its element or elsewhere,
     /// the frame handed out for it is the one a full repaint paints, and
     /// every tenth step that is the frame of a document sent anew in the
-    /// state the walk has reached. The control is the damage taken from
-    /// the nodes the change was made on: it leaves what a sibling's rule
-    /// changed unpainted, where no `:has()` makes it repaint everything.
+    /// state the walk has reached. Four walks of the same steps, each a
+    /// test, so that they run beside each other: this one without a rule
+    /// through `:has()`,
     #[test]
     fn a_walk_of_changes_paints_what_a_full_repaint_paints() {
-        for has in [false, true] {
-            let control = walk(true, has);
-            let walked = walk(false, has);
-            eprintln!(
-                "WALK has {has} control: px {} whole {} wrong {} {:?} stale {:?}",
-                control.px,
-                control.whole,
-                control.wrong.len(),
-                control
-                    .wrong
-                    .iter()
-                    .map(|w| (w.0, w.1))
-                    .take(12)
-                    .collect::<Vec<_>>(),
-                control.stale
-            );
-            eprintln!(
-                "WALK has {has}: px {} whole {} wrong {} {:?} stale {:?}",
-                walked.px,
-                walked.whole,
-                walked.wrong.len(),
-                walked.wrong.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>(),
-                walked.stale
-            );
-            let wrong = &walked.wrong;
-            assert!(wrong.is_empty(), "{:?}", &wrong[..wrong.len().min(6)]);
-            assert_eq!(
-                control.wrong.is_empty(),
-                has,
-                "the control, with :has() {has}"
-            );
-            assert!(walked.stale.is_empty(), "{:?}", walked.stale);
-            assert!(control.stale.is_empty(), "{:?}", control.stale);
-        }
+        let wrong = walk_checked(false, false).wrong;
+        assert!(wrong.is_empty(), "{:?}", &wrong[..wrong.len().min(6)]);
+    }
+
+    /// and this one with one.
+    #[test]
+    fn a_walk_of_changes_under_has_paints_what_a_full_repaint_paints() {
+        let wrong = walk_checked(false, true).wrong;
+        assert!(wrong.is_empty(), "{:?}", &wrong[..wrong.len().min(6)]);
+    }
+
+    /// The control is the damage taken from the nodes the change was made
+    /// on: it leaves what a sibling's rule changed unpainted,
+    #[test]
+    fn a_walk_by_touch_leaves_what_a_siblings_rule_changed() {
+        assert!(!walk_checked(true, false).wrong.is_empty());
+    }
+
+    /// except where a rule through `:has()` makes it repaint everything.
+    #[test]
+    fn a_walk_by_touch_under_has_paints_what_a_full_repaint_paints() {
+        let wrong = walk_checked(true, true).wrong;
+        assert!(wrong.is_empty(), "{:?}", &wrong[..wrong.len().min(6)]);
     }
 
     /// A list as large as the surface with `animation` on it, shown for

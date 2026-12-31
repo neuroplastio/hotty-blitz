@@ -845,10 +845,24 @@ fn groups_otherwise(
 /// what a change of `id`'s opacity, filter or stacking changes besides its
 /// own extent. Overflow leaves a descendant's shadow out, so the extent of
 /// `id` does not hold it.
-fn ink_within(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) -> Option<DevRect> {
+///
+/// The walk is of everything in `id`, so it ends as soon as it can add
+/// nothing: before it begins where `id`'s own extent, which is damaged
+/// with it, covers the surface of `w` by `h`, and once what it has
+/// gathered does.
+fn ink_within(
+    doc: &blitz_dom::BaseDocument,
+    id: blitz_dom::NodeId,
+    scale: f64,
+    (w, h): (u32, u32),
+) -> Option<DevRect> {
+    let covers = |r: DevRect| r.x0 <= 0.0 && r.y0 <= 0.0 && r.x1 >= w as f64 && r.y1 >= h as f64;
+    if extent(doc, id, scale).is_some_and(covers) {
+        return None;
+    }
     let mut all: Option<DevRect> = None;
     let mut next: Vec<blitz_dom::NodeId> = Vec::new();
-    let mut push = |next: &mut Vec<blitz_dom::NodeId>, n: &blitz_dom::Node| {
+    let push = |next: &mut Vec<blitz_dom::NodeId>, n: &blitz_dom::Node| {
         next.extend(n.children.iter().copied());
         next.extend(n.before());
         next.extend(n.after());
@@ -862,7 +876,11 @@ fn ink_within(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) 
             continue;
         }
         if let Some(r) = extent(doc, n, scale) {
-            all = Some(all.map_or(r, |a| a.union(r)));
+            let gathered = all.map_or(r, |a| a.union(r));
+            all = Some(gathered);
+            if covers(gathered) {
+                break;
+            }
         }
         push(&mut next, node);
     }
@@ -1321,7 +1339,7 @@ impl Tracker {
                 // And what is in it, where its style groups that otherwise:
                 // a child's shadow past the element, which an opacity cuts.
                 if restyle.regroups(doc, n) {
-                    let r = ink_within(doc, n, scale).and_then(|r| r.to_rect(margin, w, h));
+                    let r = ink_within(doc, n, scale, (w, h)).and_then(|r| r.to_rect(margin, w, h));
                     out.extend(r);
                     changed.extend(r);
                 }
@@ -1365,7 +1383,7 @@ impl Tracker {
             // Restyled so that what is in it is grouped otherwise: their
             // ink too, which its extent leaves out.
             if restyles.get(&t).is_some_and(|r| r.regroups(doc, t)) {
-                out.extend(ink_within(doc, t, scale).and_then(|r| r.to_rect(margin, w, h)));
+                out.extend(ink_within(doc, t, scale, (w, h)).and_then(|r| r.to_rect(margin, w, h)));
             }
             let mut n = t;
             let mut first = true;
