@@ -875,7 +875,13 @@ fn ink_within(
         if !node.is_element() && !node.is_anonymous() {
             continue;
         }
-        if let Some(r) = extent(doc, n, scale) {
+        // One without a box of its own, and nothing painted past it (a
+        // shape in an <svg>, a table's row), paints nowhere that its
+        // place tells: that place is no damage.
+        if let Some(r) = extent(doc, n, scale)
+            && r.x1 - r.x0 >= 0.5
+            && r.y1 - r.y0 >= 0.5
+        {
             let gathered = all.map_or(r, |a| a.union(r));
             all = Some(gathered);
             if covers(gathered) {
