@@ -1655,6 +1655,140 @@ pub fn root_bar_strip(doc: &blitz_dom::BaseDocument, vertical: bool) -> DevRect 
     }
 }
 
+/// Where element `id`'s scrollbars can paint, in device pixels, for
+/// damage: along each axis it shows one on, the strip its thumb moves in
+/// (Blitz's `scrollbar_paint_areas`), within what clips the element.
+/// Empty where they paint nothing. None where it cannot be told, and the
+/// element's whole extent is the damage: its position is not known now,
+/// or a filter on it or over it paints a pixel's change past the pixel.
+pub fn bar_strips(
+    doc: &blitz_dom::BaseDocument,
+    id: blitz_dom::NodeId,
+    scale: f64,
+) -> Option<Vec<DevRect>> {
+    if doc.get_node(id).is_none() {
+        return Some(Vec::new());
+    }
+    if !intact(doc, id) || filtered(doc, id) {
+        return None;
+    }
+    let bounds = doc.get_client_bounding_rect(id)?;
+    let clip = clip_over(doc, id, scale)?;
+    let mut strips = Vec::new();
+    for area in doc.scrollbar_paint_areas(id).into_iter().flatten() {
+        // A box is painted on whole device pixels: one more.
+        let d = DevRect {
+            x0: (bounds.x + area.x0) * scale - 1.0,
+            y0: (bounds.y + area.y0) * scale - 1.0,
+            x1: (bounds.x + area.x1) * scale + 1.0,
+            y1: (bounds.y + area.y1) * scale + 1.0,
+        };
+        let d = transformed(doc, id, scale, d)?;
+        let d = DevRect {
+            x0: d.x0.max(clip.x0),
+            y0: d.y0.max(clip.y0),
+            x1: d.x1.min(clip.x1),
+            y1: d.y1.min(clip.y1),
+        };
+        if d.x1 > d.x0 && d.y1 > d.y0 {
+            strips.push(d);
+        }
+    }
+    Some(strips)
+}
+
+/// Whether `id` or a box over it, by its parents or by the boxes that
+/// place it, has a filter.
+fn filtered(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId) -> bool {
+    let has = |n: &blitz_dom::Node| {
+        n.primary_styles()
+            .is_some_and(|s| !s.get_effects().filter.0.is_empty())
+    };
+    for by_parent in [true, false] {
+        let mut cur = Some(id);
+        for _ in 0..4096 {
+            let Some(n) = cur.and_then(|c| doc.get_node(c)) else {
+                break;
+            };
+            if has(n) {
+                return true;
+            }
+            cur = if by_parent {
+                n.parent
+            } else {
+                n.containing_block()
+            };
+        }
+    }
+    false
+}
+
+/// A rectangle that holds everything `id` can paint, in device pixels:
+/// the border boxes of the boxes that clip it, each along the axes it
+/// clips. Blitz paints a box inside the box that places it, and so inside
+/// that one's clip, unless a `z-index` lifts it out to its stacking
+/// context: no clip is counted from there up. None if a box's place
+/// cannot be told.
+fn clip_over(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, scale: f64) -> Option<DevRect> {
+    use style::values::computed::Overflow;
+    const FAR: f64 = 1.0e9;
+    let mut clip = DevRect {
+        x0: -FAR,
+        y0: -FAR,
+        x1: FAR,
+        y1: FAR,
+    };
+    let root = doc.try_root_element().map(|r| r.id);
+    let mut below = doc.get_node(id)?;
+    for _ in 0..4096 {
+        if below.z_index() != 0 {
+            break;
+        }
+        let Some(over) = below.containing_block() else {
+            break;
+        };
+        let node = doc.get_node(over)?;
+        below = node;
+        // The viewport's clip is the surface's edge.
+        if Some(over) == root || doc.propagates_overflow_to_viewport(over) {
+            continue;
+        }
+        let Some(style) = node.primary_styles() else {
+            continue;
+        };
+        let (open_x, open_y) = (
+            style.get_box().overflow_x == Overflow::Visible,
+            style.get_box().overflow_y == Overflow::Visible,
+        );
+        if open_x && open_y {
+            continue;
+        }
+        let r = doc.get_client_bounding_rect(over)?;
+        let d = DevRect {
+            x0: if open_x { -FAR } else { r.x * scale - 1.0 },
+            y0: if open_y { -FAR } else { r.y * scale - 1.0 },
+            x1: if open_x {
+                FAR
+            } else {
+                (r.x + r.width) * scale + 1.0
+            },
+            y1: if open_y {
+                FAR
+            } else {
+                (r.y + r.height) * scale + 1.0
+            },
+        };
+        let d = transformed(doc, over, scale, d)?;
+        clip = DevRect {
+            x0: clip.x0.max(d.x0),
+            y0: clip.y0.max(d.y0),
+            x1: clip.x1.min(d.x1),
+            y1: clip.y1.min(d.y1),
+        };
+    }
+    Some(clip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

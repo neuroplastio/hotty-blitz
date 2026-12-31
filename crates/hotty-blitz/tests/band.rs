@@ -956,10 +956,13 @@ fn a_band_held_still_while_its_content_changes_is_what_a_full_paint_draws() {
             h.handle(&delta_cmd(&[("s", "x")], "remove", Some("r53"), None, ""));
             render(&mut h);
             assert_eq!(differs_from_a_full_paint(&mut h), SAME, "{what}, removed");
-            // A row moves by an animation of its transform.
+            // A row moves by an animation of its transform. Its frames are
+            // due a frame of the display, 16.67 ms, after the one before:
+            // sooner than that nothing is drawn, and a full paint would
+            // show the row further on than the last frame has it.
             class(&mut h, "r58", "go");
             let t0 = now();
-            for t in [16, 33, 50, 120, 250, 450, 700] {
+            for t in [17, 34, 51, 120, 250, 450, 700] {
                 frame(&mut h, t0 + ms(t));
                 assert_eq!(
                     differs_from_a_full_paint(&mut h),

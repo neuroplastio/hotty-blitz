@@ -341,6 +341,10 @@ pub(crate) struct Surface {
     /// restyled, from the nodes a change was made on.
     #[cfg(test)]
     pub(crate) by_touch: bool,
+    /// The tests' control: an element's scrollbars that fade, or that the
+    /// pointer comes over, damage its whole extent, as they did.
+    #[cfg(test)]
+    pub(crate) bars_by_touch: bool,
     /// The root's scroll that `frame` shows, in whole device pixels: a
     /// render that finds it scrolled since moves those pixels rather than
     /// painting them again (`blit`). None: nothing painted to move.
@@ -1185,6 +1189,8 @@ impl Surface {
             resolves: 0,
             #[cfg(test)]
             by_touch: false,
+            #[cfg(test)]
+            bars_by_touch: false,
             shown_scroll: None,
             tracked_scroll: (0.0, 0.0),
             #[cfg(test)]
@@ -6029,7 +6035,47 @@ impl Surface {
             .min()
     }
 
-    /// Paints again the scrollbars that are fading at `now`; true if any.
+    /// The tests' clock for the scrollbars of elements: Blitz paints them
+    /// as of `at`, and with `shown`, those that fade now fade from then.
+    #[cfg(test)]
+    pub(crate) fn bars_time(&mut self, at: Instant, shown: Option<Instant>) {
+        self.doc.set_frame_time(Some(at));
+        if let Some(shown) = shown {
+            for e in &mut self.fading {
+                e.1 = shown;
+            }
+        }
+    }
+
+    /// Element `id`'s scrollbars paint otherwise, by their fade or by the
+    /// pointer over a thumb, and nothing else of it does: the strips they
+    /// paint in are damaged ([`paint::bar_strips`]), or its extent where
+    /// those cannot be told. True if anything on the surface was.
+    fn damage_bars(&mut self, id: NodeId) -> bool {
+        let scale = self.viewport.2 as f64;
+        #[cfg(test)]
+        let strips = (!self.bars_by_touch)
+            .then(|| paint::bar_strips(&self.doc, id, scale))
+            .flatten();
+        #[cfg(not(test))]
+        let strips = paint::bar_strips(&self.doc, id, scale);
+        let Some(strips) = strips else {
+            self.damage.touch(&self.doc, id, scale);
+            return true;
+        };
+        let (w, h) = self.doc.viewport().window_size;
+        let mut any = false;
+        for strip in strips {
+            if strip.to_rect(0.0, w, h).is_some() {
+                self.damage.add(strip);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Paints again the scrollbars that are fading at `now`; true if any
+    /// of them paints on the surface.
     fn fade_scrollbars(&mut self, now: Instant) -> bool {
         let end = scroll::FADE_DELAY + scroll::FADE_DURATION;
         let mut changed = false;
@@ -6044,18 +6090,21 @@ impl Surface {
                 self.root_bar.shown = None;
             }
         }
-        let scale = self.viewport.2 as f64;
+        // A step of a fade that paints nothing, its box scrolled out of
+        // view or with nothing to scroll any more, asks for no frame, and
+        // is a step all the same: the next is due a frame later.
+        let mut due = changed;
         let fading = std::mem::take(&mut self.fading);
         for (id, t) in fading {
             if now >= t + scroll::FADE_DELAY {
-                self.damage.touch(&self.doc, id, scale);
-                changed = true;
+                due = true;
+                changed |= self.damage_bars(id);
             }
             if now < t + end {
                 self.fading.push((id, t));
             }
         }
-        if changed {
+        if due {
             let interval = self.frame_interval;
             self.faded_at = Some(self.faded_at.map_or(now, |p| on_grid(p, now, interval)));
         }
@@ -6341,9 +6390,10 @@ impl Surface {
         }
         let bar_after = self.doc.hovered_scrollbar();
         if bar_before != bar_after {
-            let scale = self.viewport.2 as f64;
+            // A thumb the pointer came over or left takes another colour
+            // and shows in full.
             for b in [bar_before, bar_after].into_iter().flatten() {
-                self.damage.touch(&self.doc, b.node_id, scale);
+                self.damage_bars(b.node_id);
                 self.fade(b.node_id, now);
             }
         }

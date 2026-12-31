@@ -7226,6 +7226,320 @@ mod transition_damage_tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// [`shown`], on a display of `scale` device pixels to a CSS pixel:
+    /// the same 900 by 520 CSS pixels.
+    fn shown_scaled(html: &str, scroll: &str, scale: f32) -> Host {
+        let mut h = Host::new(Config {
+            metrics: Metrics {
+                cell_w: (10.0 * scale) as u32,
+                cell_h: (20.0 * scale) as u32,
+                scale,
+            },
+            ..Config::default()
+        });
+        h.handle(&cmd(&[("a", "doc"), ("s", "x"), ("scroll", scroll)], html));
+        h.handle(&cmd(
+            &[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")],
+            "",
+        ));
+        render(&mut h);
+        render(&mut h);
+        h
+    }
+
+    /// A box of 300 by 200 px that scrolls, 20 px from the surface's corner,
+    /// with `css` and, around it or beside it, `more`.
+    fn scroller(css: &str, more: &str) -> String {
+        let more = if more.contains("{sc}") {
+            more.to_string()
+        } else {
+            format!("{{sc}}{more}")
+        };
+        let sc = "<div id=sc><div id=tall><p id=mark>a mark</p></div></div>";
+        format!(
+            "<style>body{{margin:0;background:#111}} \
+             #sc{{width:300px;height:200px;margin:20px;overflow:auto;background:#234}} \
+             #tall{{height:900px;background:repeating-linear-gradient(90deg,#a44 0 3px,#46a 3px 7px)}} \
+             #mark{{margin:0;padding-top:400px;color:#fff}} {css}</style>{}",
+            more.replace("{sc}", sc)
+        )
+    }
+
+    /// One step of a fade: the pixels handed out for it, and the channels
+    /// of the frame that differ from a full repaint at the same time.
+    type FadeStep = (u64, usize);
+
+    /// The scrollbars of `html`'s elements, shown by `scrolls` and then
+    /// fading, from 400 to 800 ms after: before the fade, at half a
+    /// second, where they are still whole, at three opacities, at the
+    /// fade's end and after it. With `whole`, the
+    /// damage as it was: each element's extent. After `between`, which a
+    /// test may change the document with before the fade begins.
+    fn fade_of(
+        html: &str,
+        scale: f32,
+        scrolls: serde_json::Value,
+        whole: bool,
+        between: Option<serde_json::Value>,
+    ) -> Vec<FadeStep> {
+        let mut h = shown_scaled(html, "3", scale);
+        // Far from the clock: only the steps below fade them.
+        let shown = Instant::now() + Duration::from_secs(1000);
+        let at = |h: &mut Host, t: Instant, shown: Option<Instant>| {
+            h.surfaces.get_mut("x").unwrap().bars_time(t, shown);
+        };
+        h.surfaces.get_mut("x").unwrap().bars_by_touch = whole;
+        at(&mut h, shown, None);
+        h.handle(&ops(scrolls));
+        at(&mut h, shown, Some(shown));
+        render(&mut h);
+        if let Some(between) = between {
+            h.handle(&ops(between));
+            at(&mut h, shown, Some(shown));
+            render(&mut h);
+        }
+        let mut steps = Vec::new();
+        for ms in [400, 500, 550, 600, 650, 700, 800] {
+            let t = shown + Duration::from_millis(ms);
+            at(&mut h, t, None);
+            h.animate(t);
+            let px: u64 = handed(&mut h).iter().sum();
+            let kept = {
+                let f = h.frame("x").unwrap();
+                Frame {
+                    width: f.width,
+                    height: f.height,
+                    rgba: f.rgba.clone(),
+                    generation: f.generation,
+                    timings: f.timings,
+                }
+            };
+            h.repaint();
+            render(&mut h);
+            steps.push((px, off(&kept, h.frame("x").unwrap())));
+        }
+        steps
+    }
+
+    /// An element's scrollbars that fade paint again the strips they are
+    /// in and nothing else of it, and every frame of the fade is the one a
+    /// full repaint paints at that time: with rounded corners, along both
+    /// axes, in another scroller, under a box painted over them, on a
+    /// scaled display and turned. The control is the damage as it was, the
+    /// element's whole extent: it paints the same, and far more.
+    #[test]
+    fn a_fading_scrollbar_paints_its_strip() {
+        let down = || serde_json::json!([{"op": "scroll", "t": "sc", "v": "scroll-down"}]);
+        let both = || {
+            serde_json::json!([
+                {"op": "scroll", "t": "sc", "v": "scroll-down"},
+                {"op": "scroll", "t": "sc", "v": "scroll-right"}
+            ])
+        };
+        let nested = || {
+            serde_json::json!([
+                {"op": "scroll", "t": "sc", "v": "scroll-down"},
+                {"op": "scroll", "t": "out", "v": "scroll-down"}
+            ])
+        };
+        let out = "<div id=out>{sc}<div style='height:900px'></div></div>";
+        let out_css = "#out{height:150px;overflow:auto;background:#321}";
+        let cases: Vec<(&str, String, f32, serde_json::Value)> = vec![
+            ("plain", scroller("", ""), 1.0, down()),
+            (
+                "shown by a reveal",
+                scroller("", ""),
+                1.0,
+                serde_json::json!([{"op": "reveal", "t": "mark", "v": "end"}]),
+            ),
+            (
+                "rounded corners and a border",
+                scroller("#sc{border-radius:24px;border:3px solid #888}", ""),
+                1.0,
+                down(),
+            ),
+            ("both axes", scroller("#tall{width:900px}", ""), 1.0, both()),
+            (
+                "thin, with its own colours",
+                scroller("#sc{scrollbar-width:thin;scrollbar-color:#f0f #040}", ""),
+                1.0,
+                down(),
+            ),
+            ("in another scroller", scroller(out_css, out), 1.0, nested()),
+            (
+                "a sticky box in it and a box over it",
+                scroller(
+                    "#st{position:sticky;top:0;height:30px;background:rgba(255,255,0,.5)} \
+                     #over{position:absolute;left:280px;top:60px;width:80px;height:60px;\
+                     background:rgba(0,255,0,.5)}",
+                    "<div id=over></div>",
+                )
+                .replace("<div id=tall>", "<div id=st></div><div id=tall>"),
+                1.0,
+                down(),
+            ),
+            (
+                "twice the pixels",
+                scroller("#sc{border-radius:24px;border:3px solid #888}", ""),
+                2.0,
+                down(),
+            ),
+            (
+                "one and a half times the pixels, both axes",
+                scroller("#tall{width:900px} #sc{margin:21px 19px}", ""),
+                1.5,
+                both(),
+            ),
+            (
+                "turned",
+                scroller("#sc{transform:rotate(8deg)}", ""),
+                1.0,
+                down(),
+            ),
+            (
+                "moved and made larger",
+                scroller("#sc{transform:translate(40px,30px) scale(1.25)}", ""),
+                1.0,
+                down(),
+            ),
+            (
+                "lifted out of its scroller by a z-index",
+                scroller(
+                    &format!("{out_css} #sc{{position:relative;z-index:2}}"),
+                    out,
+                ),
+                1.0,
+                nested(),
+            ),
+            (
+                "under a filter",
+                scroller("#wrap{filter:blur(1px)}", "<div id=wrap>{sc}</div>"),
+                1.0,
+                down(),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, html, scale, scrolls) in cases {
+            let strips = fade_of(&html, scale, scrolls.clone(), false, None);
+            let whole = fade_of(&html, scale, scrolls, true, None);
+            eprintln!("BAR {name}: strips {strips:?} whole {whole:?}");
+            // Nothing before the fade; whole still at half a second, three
+            // steps of the fade and its end; nothing after it.
+            let fades = |steps: &[FadeStep]| {
+                steps[0] == (0, 0)
+                    && steps[1..6].iter().all(|s| s.0 > 0 && s.1 == 0)
+                    && steps[6] == (0, 0)
+            };
+            if !fades(&strips) || !fades(&whole) {
+                wrong.push((name, strips, whole));
+                continue;
+            }
+            let (a, b): (u64, u64) = (
+                strips.iter().map(|s| s.0).sum(),
+                whole.iter().map(|s| s.0).sum(),
+            );
+            if name == "under a filter" {
+                // Not told apart there: the element's extent, as it was.
+                assert_eq!(a, b, "{name}");
+            } else {
+                assert!(a * 4 < b, "{name}: {a} of {b}");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A step of a fade that changes no pixel asks for no frame: the
+    /// scroller is out of view in the box that clips it, it has nothing to
+    /// scroll any more, or it shows no scrollbar (`scrollbar-width: none`).
+    /// The control paints the element at every step of all three.
+    #[test]
+    fn a_fade_that_shows_nowhere_asks_for_no_frame() {
+        // The outer box scrolls and shows no scrollbar; `far` brought into
+        // view takes the scroller out of it.
+        let html = scroller(
+            "#out{height:150px;overflow:auto;scrollbar-width:none;background:#321} \
+             #far{height:40px}",
+            "<div id=out>{sc}<div style='height:900px'></div><div id=far></div></div>",
+        );
+        let scrolls = serde_json::json!([
+            {"op": "scroll", "t": "sc", "v": "scroll-down"},
+            {"op": "reveal", "t": "far", "v": "end"}
+        ]);
+        let steps = fade_of(&html, 1.0, scrolls.clone(), false, None);
+        let whole = fade_of(&html, 1.0, scrolls, true, None);
+        eprintln!("BAR out of view: strips {steps:?} whole {whole:?}");
+        assert!(steps.iter().all(|s| *s == (0, 0)), "{steps:?}");
+        assert!(whole.iter().all(|s| s.1 == 0), "{whole:?}");
+
+        let scrolls = serde_json::json!([{"op": "scroll", "t": "sc", "v": "scroll-down"}]);
+        let gone = serde_json::json!([{"op": "remove", "t": "tall"}]);
+        let steps = fade_of(
+            &scroller("", ""),
+            1.0,
+            scrolls.clone(),
+            false,
+            Some(gone.clone()),
+        );
+        let whole = fade_of(&scroller("", ""), 1.0, scrolls, true, Some(gone));
+        eprintln!("BAR nothing to scroll: strips {steps:?} whole {whole:?}");
+        assert!(steps.iter().all(|s| *s == (0, 0)), "{steps:?}");
+        assert!(whole.iter().all(|s| s.1 == 0), "{whole:?}");
+
+        let html = scroller("#sc{scrollbar-width:none}", "");
+        let reveal = serde_json::json!([{"op": "reveal", "t": "mark", "v": "end"}]);
+        let steps = fade_of(&html, 1.0, reveal.clone(), false, None);
+        let whole = fade_of(&html, 1.0, reveal, true, None);
+        eprintln!("BAR no scrollbar: strips {steps:?} whole {whole:?}");
+        assert!(steps.iter().all(|s| *s == (0, 0)), "{steps:?}");
+        assert!(whole.iter().all(|s| s.1 == 0), "{whole:?}");
+        assert!(whole[1..6].iter().all(|s| s.0 > 0), "{whole:?}");
+    }
+
+    /// The pointer coming over a thumb and leaving it paints the strip
+    /// again, in the thumb's other colour, and a program's scroll to where
+    /// the document is already paints nothing.
+    #[test]
+    fn a_thumb_under_the_pointer_paints_its_strip() {
+        for whole in [false, true] {
+            let mut h = shown(&scroller("", ""), "3");
+            h.surfaces.get_mut("x").unwrap().bars_by_touch = whole;
+            let shown_at = Instant::now() + Duration::from_secs(1000);
+            let hold = |h: &mut Host| {
+                h.surfaces
+                    .get_mut("x")
+                    .unwrap()
+                    .bars_time(shown_at, Some(shown_at));
+            };
+            hold(&mut h);
+            let end = || ops(serde_json::json!([{"op": "scroll", "t": "sc", "v": "scroll-end"}]));
+            h.handle(&end());
+            hold(&mut h);
+            render(&mut h);
+            // At its end already: nothing is painted for it.
+            let (resolves, dirty, px) = costs(&mut h, &end());
+            eprintln!("BAR a scroll to where it is: resolves {resolves} dirty {dirty} px {px:?}");
+            assert_eq!(px, Vec::<u64>::new(), "whole {whole}");
+            // The thumb is at the foot of the box's right edge.
+            for (x, y) in [(313.0, 200.0), (150.0, 100.0)] {
+                h.pointer("x", PointerKind::Move, x, y, Mods::default());
+                hold(&mut h);
+                let px: u64 = handed(&mut h).iter().sum();
+                let kept = h.frame("x").unwrap().rgba.clone();
+                h.repaint();
+                render(&mut h);
+                let differ = kept
+                    .iter()
+                    .zip(&h.frame("x").unwrap().rgba)
+                    .filter(|(a, b)| a.abs_diff(**b) > 2)
+                    .count();
+                eprintln!("BAR pointer at {x},{y}, whole {whole}: px {px} off {differ}");
+                assert_eq!(differ, 0, "at {x},{y}, whole {whole}");
+                assert!(px > 0, "at {x},{y}, whole {whole}");
+                assert_eq!(px < 10_000, !whole, "at {x},{y}, whole {whole}: {px}");
+            }
+        }
+    }
+
     /// A surface hidden and placed again as it was keeps its frame, as the
     /// host keeps the picture it took (SPEC §5.4): the first frame of the
     /// new placement says what changed meanwhile and no more, there is no
