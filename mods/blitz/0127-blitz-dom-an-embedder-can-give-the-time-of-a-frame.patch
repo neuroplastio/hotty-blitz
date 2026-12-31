@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 31 Dec 2026 16:06:33 +0100
+Subject: [PATCH] blitz-dom: an embedder can give the time of a frame
+
+The fade of overlay scrollbars is timed by the clock, read wherever a
+scrollbar's opacity is asked for. An embedder that paints one frame in
+several parts, or again to compare it with what it kept, gets a
+different opacity each time, and a screenshot of a fade cannot be made
+twice.
+
+BaseDocument::set_frame_time gives the time of the frame being made:
+scrollbars are shown at it and fade by it. Without one the clock is
+read as before.
+---
+ packages/blitz-dom/src/document.rs | 83 ++++++++++++++++++++++++++++--
+ packages/blitz-dom/src/resolve.rs  |  6 ++-
+ 2 files changed, 84 insertions(+), 5 deletions(-)
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index fb3d48fe..e2dd106a 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -324,6 +324,9 @@ pub struct BaseDocument {
+     /// When each scroll container's overlay scrollbars were last shown
+     /// (scrolled, or the pointer left the thumb); drives their fade-out
+     pub(crate) scrollbar_activity: HashMap<NodeId, Instant>,
++    /// The time of the frame being made, where the embedder gives one
++    /// ([`BaseDocument::set_frame_time`]).
++    pub(crate) frame_time: Option<Instant>,
+     /// The `input` and `textarea` elements, whose `:placeholder-shown` follows their text
+     /// ([`BaseDocument::sync_placeholder_shown`])
+     pub(crate) text_fields: std::collections::BTreeSet<NodeId>,
+@@ -660,6 +663,7 @@ impl BaseDocument {
+             drag_mode: DragMode::None,
+             hovered_scrollbar: None,
+             scrollbar_activity: HashMap::new(),
++            frame_time: None,
+             text_fields: Default::default(),
+             scroll_axes: (true, true),
+             scroll_animation: ScrollAnimationState::None,
+@@ -2504,11 +2508,27 @@ impl BaseDocument {
+         {
+             return 1.0;
+         }
++        let now = self.now();
+         self.scrollbar_activity.get(&node_id).map_or(0.0, |last| {
+-            crate::node::scrollbar::opacity_at(last.elapsed())
++            crate::node::scrollbar::opacity_at(now.saturating_duration_since(*last))
+         })
+     }
+ 
++    /// Gives the time of the frame being made. What the document times by
++    /// the clock, the fade of its overlay scrollbars, it then times by this:
++    /// all that is painted for one frame is of one instant, however long the
++    /// painting takes and in however many parts it is done, and a frame can
++    /// be painted again as it was. An embedder with several documents can
++    /// give them all the same time. `None`, the default, is the clock itself.
++    pub fn set_frame_time(&mut self, time: Option<Instant>) {
++        self.frame_time = time;
++    }
++
++    /// Now: the frame's time where the embedder gave one, else the clock's.
++    pub(crate) fn now(&self) -> Instant {
++        self.frame_time.unwrap_or_else(Instant::now)
++    }
++
+     /// Where `node_id`'s overlay scrollbars can paint, in (unscaled) CSS px
+     /// relative to its border-box origin: the vertical one's area, then the
+     /// horizontal one's ([`Node::scrollbar_paint_area`]), each `None` where
+@@ -2530,7 +2550,7 @@ impl BaseDocument {
+     /// fade-out delay.
+     pub(crate) fn show_scrollbars(&mut self, node_id: NodeId) {
+         if cfg!(feature = "scrollbars") {
+-            self.scrollbar_activity.insert(node_id, Instant::now());
++            self.scrollbar_activity.insert(node_id, self.now());
+         }
+     }
+ 
+@@ -2538,9 +2558,10 @@ impl BaseDocument {
+     /// fade-out (so frames must keep rendering until they finish).
+     fn scrollbars_animating(&self) -> bool {
+         use crate::node::scrollbar::{FADE_DELAY, FADE_DURATION};
++        let now = self.now();
+         self.scrollbar_activity
+             .values()
+-            .any(|last| last.elapsed() < FADE_DELAY + FADE_DURATION)
++            .any(|last| now.saturating_duration_since(*last) < FADE_DELAY + FADE_DURATION)
+     }
+ 
+     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
+@@ -5304,3 +5325,59 @@ mod scrollbar_paint_area_tests {
+         assert_eq!(doc.scrollbar_paint_areas(scroller)[0], None);
+     }
+ }
++
++#[cfg(all(test, feature = "scrollbars"))]
++mod frame_time_tests {
++    use super::*;
++    use crate::{Attribute, ScrollBehavior, qual_name};
++    use blitz_traits::shell::ColorScheme;
++    use std::time::Duration;
++
++    /// The scrollbars of a box that was scrolled at the frame's time fade by
++    /// the frame's time, and the same time gives the same frame again.
++    #[test]
++    fn scrollbars_fade_by_the_time_of_the_frame() {
++        let mut doc = BaseDocument::new(DocumentConfig {
++            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
++            ua_stylesheets: vec![UserAgentStylesheet::parse(
++                "html, body, div { display: block } \
++                 .box { height: 100px; overflow: auto } .tall { height: 400px }",
++            )],
++            ..Default::default()
++        });
++        let root_id = doc.root_node().id;
++        let class = |value: &str| {
++            vec![Attribute {
++                name: qual_name!("class"),
++                value: value.to_string(),
++            }]
++        };
++        let mut mutator = doc.mutate();
++        let html = mutator.create_element(qual_name!("html"), vec![]);
++        let body = mutator.create_element(qual_name!("body"), vec![]);
++        let scroller = mutator.create_element(qual_name!("div"), class("box"));
++        let tall = mutator.create_element(qual_name!("div"), class("tall"));
++        mutator.append_children(scroller, &[tall]);
++        mutator.append_children(body, &[scroller]);
++        mutator.append_children(html, &[body]);
++        mutator.append_children(root_id, &[html]);
++        drop(mutator);
++        doc.resolve(0.0);
++
++        let shown = Instant::now();
++        doc.set_frame_time(Some(shown));
++        doc.scroll_to_with_snap(scroller, 0.0, 50.0, ScrollBehavior::Instant, None);
++        assert_eq!(doc.scrollbar_opacity(scroller), 1.0);
++        let ms = Duration::from_millis;
++        for (after, opacity) in [(ms(500), 1.0), (ms(550), 0.75), (ms(600), 0.5), (ms(700), 0.0)] {
++            doc.set_frame_time(Some(shown + after));
++            let first = doc.scrollbar_opacity(scroller);
++            assert!((first - opacity).abs() < 0.001, "{after:?}: {first}");
++            // The clock went on, the frame's time did not.
++            assert_eq!(doc.scrollbar_opacity(scroller), first, "{after:?}");
++        }
++        // A time before the scroll is no time since it.
++        doc.set_frame_time(Some(shown));
++        assert_eq!(doc.scrollbar_opacity(scroller), 1.0);
++    }
++}
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index ae056912..b04b71f2 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -98,8 +98,10 @@ impl BaseDocument {
+         // sheds entries for removed nodes).
+         {
+             use crate::node::scrollbar::{FADE_DELAY, FADE_DURATION};
+-            self.scrollbar_activity
+-                .retain(|_, last| last.elapsed() < FADE_DELAY + FADE_DURATION);
++            let now = self.now();
++            self.scrollbar_activity.retain(|_, last| {
++                now.saturating_duration_since(*last) < FADE_DELAY + FADE_DURATION
++            });
+         }
+ 
+         let root_node_id = self.root_element().id;
+-- 
+2.56.1
+
