@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 31 Dec 2026 16:03:43 +0100
+Subject: [PATCH] blitz-dom: a node says where its scrollbars paint
+
+Overlay scrollbars fade out after a scroll, and a thumb takes another
+colour under the pointer. Nothing else of the scroll container paints
+otherwise then, but an embedder that keeps what it painted, and paints
+again only what changed, had no way to tell where that is: the thumb's
+geometry is there, the stroke around it and which axes show a
+scrollbar are blitz-paint's and the node's own business.
+
+Node::scrollbar_paint_area gives the track a thumb moves in with the
+stroke around it, and BaseDocument::scrollbar_paint_areas gives it for
+both axes of a node, where the node shows a scrollbar.
+---
+ packages/blitz-dom/src/document.rs       | 94 ++++++++++++++++++++++++
+ packages/blitz-dom/src/node/scrollbar.rs | 18 +++++
+ 2 files changed, 112 insertions(+)
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 86332c6b..fb3d48fe 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -2509,6 +2509,23 @@ impl BaseDocument {
+         })
+     }
+ 
++    /// Where `node_id`'s overlay scrollbars can paint, in (unscaled) CSS px
++    /// relative to its border-box origin: the vertical one's area, then the
++    /// horizontal one's ([`Node::scrollbar_paint_area`]), each `None` where
++    /// the node shows no scrollbar in that axis. Nothing else of the node
++    /// paints otherwise while its scrollbars fade or the pointer comes over
++    /// a thumb, so an embedder that keeps what it painted can paint these
++    /// again and leave the rest.
++    pub fn scrollbar_paint_areas(&self, node_id: NodeId) -> [Option<kurbo::Rect>; 2] {
++        use taffy::AbsoluteAxis;
++        [AbsoluteAxis::Vertical, AbsoluteAxis::Horizontal].map(|axis| {
++            let node = self.get_node(node_id)?;
++            (cfg!(feature = "scrollbars") && node.wants_scrollbar(axis) && self.scrolls_along(axis))
++                .then(|| node.scrollbar_paint_area(axis))
++                .flatten()
++        })
++    }
++
+     /// Show `node_id`'s overlay scrollbars at full opacity and restart their
+     /// fade-out delay.
+     pub(crate) fn show_scrollbars(&mut self, node_id: NodeId) {
+@@ -5210,3 +5227,80 @@ fn stylesheet_imports(sheet: &Stylesheet, url: &Url, guard: &SharedRwLockReadGua
+             || matches!(&import.stylesheet, ImportSheet::Sheet(child) if stylesheet_imports(child, url, guard))
+     })
+ }
++
++#[cfg(all(test, feature = "scrollbars"))]
++mod scrollbar_paint_area_tests {
++    use super::*;
++    use crate::{Attribute, ScrollBehavior, qual_name};
++    use blitz_traits::shell::ColorScheme;
++
++    /// A box of 200 by 100 px with a border of 5 px, and in it a child of
++    /// 150 by 400 px: it scrolls down, and not across.
++    fn make_doc(overflow: &str) -> (BaseDocument, NodeId) {
++        let mut doc = BaseDocument::new(DocumentConfig {
++            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
++            ua_stylesheets: vec![UserAgentStylesheet::parse(&format!(
++                "html, body, div {{ display: block }} \
++                 .box {{ box-sizing: border-box; width: 200px; height: 100px; \
++                 border: 5px solid; overflow: {overflow} }} \
++                 .tall {{ width: 150px; height: 400px }}"
++            ))],
++            ..Default::default()
++        });
++        let root_id = doc.root_node().id;
++        let class = |value: &str| {
++            vec![Attribute {
++                name: qual_name!("class"),
++                value: value.to_string(),
++            }]
++        };
++        let mut mutator = doc.mutate();
++        let html = mutator.create_element(qual_name!("html"), vec![]);
++        let body = mutator.create_element(qual_name!("body"), vec![]);
++        let scroller = mutator.create_element(qual_name!("div"), class("box"));
++        let tall = mutator.create_element(qual_name!("div"), class("tall"));
++        mutator.append_children(scroller, &[tall]);
++        mutator.append_children(body, &[scroller]);
++        mutator.append_children(html, &[body]);
++        mutator.append_children(root_id, &[html]);
++        drop(mutator);
++        doc.resolve(0.0);
++        (doc, scroller)
++    }
++
++    #[test]
++    fn the_areas_hold_the_thumbs_wherever_the_box_is_scrolled_to() {
++        use taffy::AbsoluteAxis::{Horizontal, Vertical};
++        let (mut doc, scroller) = make_doc("auto");
++        for y in [0.0, 150.0, 300.0] {
++            doc.scroll_to_with_snap(scroller, 0.0, y, ScrollBehavior::Instant, None);
++            let [down, across] = doc.scrollbar_paint_areas(scroller);
++            // The track down the scrollport's right edge, the stroke around it.
++            let down = down.expect("it scrolls down");
++            assert_eq!((down.y0, down.y1), (4.0, 96.0), "scrolled to {y}");
++            assert!(down.x0 >= 5.0 && down.x1 <= 195.0, "{down:?}");
++            let thumb = doc.get_node(scroller).unwrap().scrollbar_thumb(Vertical);
++            let thumb = thumb.unwrap().inflate(1.0, 1.0);
++            assert_eq!(down.union(thumb), down, "scrolled to {y}");
++            assert_eq!(across, None, "nothing to scroll across");
++        }
++        assert!(
++            doc.get_node(scroller)
++                .unwrap()
++                .scrollbar_thumb(Horizontal)
++                .is_none()
++        );
++    }
++
++    #[test]
++    fn a_box_without_a_scrollbar_has_no_area() {
++        // `hidden` scrolls, and shows no scrollbar.
++        let (doc, scroller) = make_doc("hidden");
++        assert_eq!(doc.scrollbar_paint_areas(scroller), [None, None]);
++        // An axis the document does not scroll along shows none either.
++        let (mut doc, scroller) = make_doc("scroll");
++        assert!(doc.scrollbar_paint_areas(scroller)[0].is_some());
++        doc.set_scroll_axes(true, false);
++        assert_eq!(doc.scrollbar_paint_areas(scroller)[0], None);
++    }
++}
+diff --git a/packages/blitz-dom/src/node/scrollbar.rs b/packages/blitz-dom/src/node/scrollbar.rs
+index 498026fa..da2cc5f9 100644
+--- a/packages/blitz-dom/src/node/scrollbar.rs
++++ b/packages/blitz-dom/src/node/scrollbar.rs
+@@ -172,6 +172,24 @@ impl Node {
+         })
+     }
+ 
++    /// Where the overlay scrollbar of the given axis can paint, in
++    /// (unscaled) CSS px relative to the node's border-box origin: the
++    /// track its thumb moves in, across the scrollport, and the contrast
++    /// stroke blitz-paint draws around the thumb. `None` if there is no
++    /// scrollable overflow in that axis.
++    pub fn scrollbar_paint_area(&self, axis: AbsoluteAxis) -> Option<KurboRect> {
++        // The stroke is one device pixel wide, and centred half of one
++        // outside the thumb: at most one CSS px past it.
++        const STROKE: f64 = 1.0;
++        let thumb = self.scrollbar_thumb(axis)?;
++        let port = self.scrollport();
++        let track = match axis {
++            AbsoluteAxis::Horizontal => KurboRect::new(port.x0, thumb.y0, port.x1, thumb.y1),
++            AbsoluteAxis::Vertical => KurboRect::new(thumb.x0, port.y0, thumb.x1, port.y1),
++        };
++        Some(track.inflate(STROKE, STROKE))
++    }
++
+     /// Content px scrolled per thumb px dragged, for the given axis.
+     pub fn scrollbar_drag_ratio(&self, axis: AbsoluteAxis) -> f64 {
+         let Some(thumb) = self.scrollbar_thumb(axis) else {
+-- 
+2.56.1
+
