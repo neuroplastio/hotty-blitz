@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 31 Dec 2026 04:36:03 +0100
+Subject: [PATCH] blitz-dom: an embedder hears which elements a restyle changed
+
+report_restyled_nodes(true) makes the style traversal keep every element
+it restyles with damage: the element, the damage Stylo found between the
+style it had and the one it has, and the style it had.
+take_restyled_nodes hands the list over, emptied, with the ::before and
+::after boxes those styles carry.
+
+An embedder that paints rectangles of its own choosing can then damage
+what a restyle changed, wherever the mutation that caused it was made: a
+sibling a combinator reaches, a descendant that inherits a custom
+property, an ancestor through :focus-within. And it can leave alone an
+element whose attribute changed where no rule reads it. The style it had
+says how far past its box the element painted before, a shadow or an
+outline that is gone now.
+
+Off by default: nothing is kept for a document whose embedder never
+takes the list.
+---
+ packages/blitz-dom/src/document.rs        | 60 ++++++++++++++++++++++-
+ packages/blitz-dom/src/lib.rs             |  4 +-
+ packages/blitz-dom/src/stylo/traversal.rs | 23 +++++++++
+ 3 files changed, 85 insertions(+), 2 deletions(-)
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index d81f23c7..86332c6b 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -54,7 +54,7 @@ use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::media_queries::MediaType;
+ use style::properties::ComputedValues;
+ use style::properties::style_structs::Font;
+-use style::selector_parser::ServoElementSnapshot;
++use style::selector_parser::{RestyleDamage, ServoElementSnapshot};
+ use style::servo_arc::Arc as ServoArc;
+ use style::values::GenericAtomIdent;
+ use style::values::computed::UserSelect;
+@@ -412,6 +412,12 @@ pub struct BaseDocument {
+     /// Elements whose animated style moved at the last resolve
+     /// (`RecalcStyle::animated_restyled`), for [`Self::take_animated_nodes`].
+     pub(crate) pending_animated_nodes: Vec<NodeId>,
++    /// Whether the style traversal keeps the elements it restyled with
++    /// damage (`Self::report_restyled_nodes`).
++    pub(crate) reports_restyled: bool,
++    /// Those elements, each with its damage, for
++    /// [`Self::take_restyled_nodes`].
++    pub(crate) pending_restyled_nodes: Vec<Restyled>,
+     /// The time the last resolve sampled animations at: a resolve at the
+     /// same time again (a hit test's) has nothing of theirs to restyle.
+     pub(crate) last_animation_time: Option<f64>,
+@@ -478,6 +484,20 @@ bitflags! {
+     }
+ }
+ 
++/// An element a resolve restyled with damage
++/// ([`BaseDocument::take_restyled_nodes`]).
++#[derive(Clone)]
++pub struct Restyled {
++    pub node: NodeId,
++    /// What Stylo found between the style it had and the one it has:
++    /// `REPAINT` alone, or with the stacking context's bit, when it paints
++    /// otherwise in the box it had; more when its overflow or its layout may
++    /// have changed.
++    pub damage: RestyleDamage,
++    /// The style it had.
++    pub before: ServoArc<ComputedValues>,
++}
++
+ impl BaseDocument {
+     /// Create a new (empty) [`BaseDocument`] with the specified configuration
+     pub fn new(config: DocumentConfig) -> Self {
+@@ -616,6 +636,8 @@ impl BaseDocument {
+             pending_style_image_nodes: Vec::new(),
+             pending_placeholder_nodes: Vec::new(),
+             pending_animated_nodes: Vec::new(),
++            reports_restyled: false,
++            pending_restyled_nodes: Vec::new(),
+             last_animation_time: None,
+             clamped_scrollers: Vec::new(),
+             scroll_clamp_held: false,
+@@ -2906,6 +2928,42 @@ impl BaseDocument {
+         out
+     }
+ 
++    /// Whether the document keeps, for [`Self::take_restyled_nodes`], the
++    /// elements each resolve restyles with damage. Off unless an embedder
++    /// asks: one that never takes the list has none kept for it.
++    pub fn report_restyled_nodes(&mut self, on: bool) {
++        self.reports_restyled = on;
++        if !on {
++            self.pending_restyled_nodes.clear();
++        }
++    }
++
++    /// The elements whose computed style the resolves since the last call
++    /// changed in a way that shows ([`Restyled`]), with the
++    /// `::before`/`::after` boxes their style carries. An element restyled
++    /// to the style it had is not among them, nor one styled for the first
++    /// time. Whatever caused the restyle counts: a mutation of the element
++    /// or of another that a selector reads, hover, focus, an animation. An
++    /// embedder that tracks its own damage paints these again and no
++    /// others; the list is empty again after.
++    pub fn take_restyled_nodes(&mut self) -> Vec<Restyled> {
++        let mut out = std::mem::take(&mut self.pending_restyled_nodes);
++        for i in 0..out.len() {
++            let Some(node) = self.nodes.get(out[i].node) else {
++                continue;
++            };
++            for pseudo in [node.before(), node.after()].into_iter().flatten() {
++                let of_pseudo = Restyled {
++                    node: pseudo,
++                    damage: out[i].damage,
++                    before: out[i].before.clone(),
++                };
++                out.push(of_pseudo);
++            }
++        }
++        out
++    }
++
+     /// Record pending [`DeviceChanges`] and request a redraw so that they are
+     /// flushed (via [`Self::flush_pending_device_changes`]) on the next resolve.
+     pub(crate) fn queue_device_changes(&mut self, changes: DeviceChanges) {
+diff --git a/packages/blitz-dom/src/lib.rs b/packages/blitz-dom/src/lib.rs
+index aef32305..5a105022 100644
+--- a/packages/blitz-dom/src/lib.rs
++++ b/packages/blitz-dom/src/lib.rs
+@@ -102,7 +102,9 @@ pub use blitz_traits::node_id::NodeId;
+ // Re-export taffy: it is part of blitz-dom's public API (e.g. `Node::style`,
+ // `Node::final_layout`)
+ pub use config::{DocumentConfig, StyleThreading};
+-pub use document::{BaseDocument, BoundingRect, DocGuard, DocGuardMut, Document, PlainDocument};
++pub use document::{
++    BaseDocument, BoundingRect, DocGuard, DocGuardMut, Document, PlainDocument, Restyled,
++};
+ pub use markup5ever::{
+     LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName, local_name,
+     namespace_prefix, namespace_url, ns,
+diff --git a/packages/blitz-dom/src/stylo/traversal.rs b/packages/blitz-dom/src/stylo/traversal.rs
+index 9ec00997..07e6e22e 100644
+--- a/packages/blitz-dom/src/stylo/traversal.rs
++++ b/packages/blitz-dom/src/stylo/traversal.rs
+@@ -129,6 +129,7 @@ impl crate::document::BaseDocument {
+         if token.should_traverse() {
+             // Style the elements, resolving their data
+             let mut traverser = RecalcStyle::new(context);
++            traverser.restyled = self.reports_restyled.then(Default::default);
+             // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
+             let parallel = matches!(self.style_threading, StyleThreading::Parallel);
+             let _traversal_lock = parallel.then(|| {
+@@ -141,6 +142,9 @@ impl crate::document::BaseDocument {
+             style::driver::traverse_dom(&traverser, token, rayon_pool);
+             self.pending_placeholder_nodes.append(traverser.text_fields_restyled.get_mut().unwrap());
+             self.pending_animated_nodes.append(traverser.animated_restyled.get_mut().unwrap());
++            if let Some(restyled) = traverser.restyled.as_mut() {
++                self.pending_restyled_nodes.append(restyled.get_mut().unwrap());
++            }
+             nodes_needing_style_image_flush =
+                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
+         }
+@@ -265,6 +269,9 @@ pub struct RecalcStyle<'a> {
+     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
+     text_fields_restyled: Mutex<Vec<NodeId>>,
+     animated_restyled: Mutex<Vec<NodeId>>,
++    /// The elements restyled with damage, and the damage, when the document
++    /// keeps them for its embedder (`BaseDocument::report_restyled_nodes`).
++    restyled: Option<Mutex<Vec<crate::document::Restyled>>>,
+ }
+ 
+ impl<'a> RecalcStyle<'a> {
+@@ -274,6 +281,7 @@ impl<'a> RecalcStyle<'a> {
+             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
+             text_fields_restyled: Mutex::new(Vec::new()),
+             animated_restyled: Mutex::new(Vec::new()),
++            restyled: None,
+         }
+     }
+ }
+@@ -289,6 +297,11 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+         if let Some(el) = node.as_element() {
+             // let mut data = el.mutate_data().unwrap();
+             let mut data = unsafe { el.ensure_data() };
++            // The style it has now, if the document keeps what is restyled.
++            let before = self
++                .restyled
++                .as_ref()
++                .and_then(|_| data.styles.get_primary().cloned());
+             recalc_style_at(self, context, el, &mut data, note_child);
+ 
+             sync_pseudo_element_styles(el.0, &data, &self.nodes_needing_style_image_flush);
+@@ -317,6 +330,16 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+                 self.animated_restyled.lock().unwrap().push(el.id);
+             }
+ 
++            if let (Some(restyled), Some(before)) = (&self.restyled, before) {
++                if !data.damage.is_empty() && data.is_restyle() {
++                    restyled.lock().unwrap().push(crate::document::Restyled {
++                        node: el.id,
++                        damage: data.damage,
++                        before,
++                    });
++                }
++            }
++
+             if data.is_restyle() && el.element_data().is_some_and(|el| el.text_input_data().is_some()) {
+                 self.text_fields_restyled.lock().unwrap().push(el.id);
+             }
+-- 
+2.56.1
+
