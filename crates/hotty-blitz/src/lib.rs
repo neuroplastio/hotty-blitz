@@ -6889,7 +6889,10 @@ mod transition_damage_tests {
             }
             let (_, dirty, px) = costs(&mut h, &reveal("r40", ""));
             assert!(dirty && !px.is_empty(), "the control: {dirty} {px:?}");
-            // And where that put it, the same again is nothing.
+            // And where that put it, the same again is nothing. The
+            // scrollbar that the scroll showed fades by the clock: its
+            // frames are not this reveal's.
+            h.surfaces.get_mut("x").unwrap().bars_rest();
             let (_, dirty, px) = costs(&mut h, &reveal("r40", ""));
             assert!(!dirty && px.is_empty(), "again: {dirty} {px:?}");
         }

@@ -6047,6 +6047,15 @@ impl Surface {
         }
     }
 
+    /// For the tests: every scrollbar's fade is over. A fade goes by the
+    /// clock, and a test that counts the frames of something else would
+    /// count the fade's too wherever the machine took half a second.
+    #[cfg(test)]
+    pub(crate) fn bars_rest(&mut self) {
+        self.fading.clear();
+        self.root_bar.shown = None;
+    }
+
     /// Element `id`'s scrollbars paint otherwise, by their fade or by the
     /// pointer over a thumb, and nothing else of it does: the strips they
     /// paint in are damaged ([`paint::bar_strips`]), or its extent where
