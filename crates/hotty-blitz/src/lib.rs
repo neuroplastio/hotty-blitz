@@ -7036,6 +7036,185 @@ mod transition_damage_tests {
         }
     }
 
+    /// A surface hidden and placed again as it was keeps its frame, as the
+    /// host keeps the picture it took (SPEC §5.4): the first frame of the
+    /// new placement says what changed meanwhile and no more, there is no
+    /// frame when nothing did, and what the surface holds then is what a
+    /// full repaint paints. What changes every pixel goes out whole: a
+    /// theme, another size, and a host that asks for the frame again.
+    #[test]
+    fn a_surface_placed_again_delivers_what_changed_while_it_was_hidden() {
+        #[derive(Clone, Copy, Debug)]
+        enum Out {
+            Nothing,
+            Part,
+            Whole,
+        }
+        let html = "<style>body{margin:0} #page{height:520px;background:#234} \
+            #a{margin:20px;width:200px;height:30px;background:#456} #a.on{background:#a33} \
+            #box{margin:20px;padding:10px;width:300px} #box:focus-within{background:#456} \
+            input{width:100px}</style>\
+            <div id=page><div id=a>a</div><p id=p>text</p>\
+            <div id=box><input id=i value=one></div></div>";
+        let hide = cmd(&[("a", "hide"), ("s", "x")], "");
+        let place = |c: &str| cmd(&[("a", "place"), ("s", "x"), ("c", c), ("r", "26")], "");
+        let focus = cmd(&[("a", "focus"), ("s", "x"), ("t", "i")], "");
+        let class =
+            |v: &str| ops(serde_json::json!([{"op": "attr", "t": "a", "k": "class", "v": v}]));
+        let text = |v: &str| ops(serde_json::json!([{"op": "text", "t": "p", "v": v}]));
+        let light = Config {
+            theme: Theme {
+                dark: false,
+                ..Theme::default()
+            },
+            ..host().config.clone()
+        };
+        // What goes before the hide, what while it is hidden, the columns
+        // it is placed at again, and what that placement's frame is.
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, Vec<Message>, Vec<Message>, bool, bool, &str, Out); 9] = [
+            ("nothing", vec![], vec![], false, false, "90", Out::Nothing),
+            (
+                "what is there",
+                vec![],
+                vec![text("text")],
+                false,
+                false,
+                "90",
+                Out::Nothing,
+            ),
+            (
+                "a delta",
+                vec![],
+                vec![class("on"), text("other")],
+                false,
+                false,
+                "90",
+                Out::Part,
+            ),
+            (
+                "two deltas, back",
+                vec![],
+                vec![class(""), class("on")],
+                false,
+                false,
+                "90",
+                Out::Nothing,
+            ),
+            (
+                "the focus it had",
+                vec![focus.clone()],
+                vec![],
+                false,
+                false,
+                "90",
+                Out::Part,
+            ),
+            (
+                "a focus",
+                vec![],
+                vec![focus.clone()],
+                false,
+                false,
+                "90",
+                Out::Part,
+            ),
+            ("a theme", vec![], vec![], true, false, "90", Out::Whole),
+            (
+                "asked for again",
+                vec![],
+                vec![],
+                false,
+                true,
+                "90",
+                Out::Whole,
+            ),
+            (
+                "another size",
+                vec![],
+                vec![],
+                false,
+                false,
+                "80",
+                Out::Whole,
+            ),
+        ];
+        let mut h = shown(html, "0");
+        let t = Instant::now() + Duration::from_secs(1000);
+        for (name, before, hidden, theme, again, cols, want) in cases {
+            for m in &before {
+                h.handle(m);
+            }
+            h.animate(t);
+            render(&mut h);
+            h.handle(&hide);
+            for m in &hidden {
+                h.handle(m);
+            }
+            if theme {
+                h.set_config(light.clone());
+            }
+            h.animate(t);
+            assert_eq!(
+                handed(&mut h),
+                Vec::<u64>::new(),
+                "{name}: hidden, no frame"
+            );
+            let effects = h.handle(&place(cols));
+            assert!(
+                effects.iter().any(|e| matches!(e, Effect::Place { .. })),
+                "{name}: placed"
+            );
+            if again {
+                h.redeliver("x");
+            }
+            h.animate(t);
+            let px = handed(&mut h);
+            let whole = cols.parse::<u64>().unwrap() * 10 * 520;
+            match want {
+                Out::Nothing => assert!(px.is_empty(), "{name}: {px:?}"),
+                Out::Part => assert!(
+                    px.len() == 1 && px[0] > 0 && px[0] < whole / 4,
+                    "{name}: {px:?}"
+                ),
+                Out::Whole => assert_eq!(px, vec![whole], "{name}"),
+            }
+            h.animate(t);
+            assert_eq!(off_a_full_repaint(&mut h), 0, "{name}");
+        }
+    }
+
+    /// An animation goes on while its surface is hidden: placed again, the
+    /// frame paints where the last frame the host took showed it and where
+    /// it is now, and no more.
+    #[test]
+    fn an_animation_that_went_on_while_hidden_paints_where_it_was_and_is() {
+        let html = "<style>body{margin:0} #page{height:520px;background:#234} \
+            @keyframes go{from{transform:none}to{transform:translateX(600px)}} \
+            #m{width:20px;height:20px;background:#fff;animation:go 20s linear forwards}</style>\
+            <div id=page><div id=m></div></div>";
+        let base = Instant::now();
+        let mut h = shown(html, "0");
+        // Five seconds in, drawn there, and hidden.
+        h.animate(base + Duration::from_secs(5));
+        render(&mut h);
+        h.handle(&cmd(&[("a", "hide"), ("s", "x")], ""));
+        h.handle(&cmd(
+            &[("a", "place"), ("s", "x"), ("c", "90"), ("r", "26")],
+            "",
+        ));
+        // Over by the time it is placed again.
+        let t = base + Duration::from_secs(1000);
+        h.animate(t);
+        let px = handed(&mut h);
+        assert!(
+            px.len() == 1 && px[0] > 0 && px[0] < 900 * 520 / 4,
+            "{px:?}"
+        );
+        h.animate(t);
+        assert_eq!(off_a_full_repaint(&mut h), 0);
+    }
+
     /// Rules that read a change far from the element it is made on: the
     /// next sibling and the later ones, an ancestor through `:has()` and
     /// `:focus-within`, the descendants of an attribute's element, a
